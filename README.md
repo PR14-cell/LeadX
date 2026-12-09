@@ -25,18 +25,18 @@ docker run -d --name leadx -p 3000:3000 -v leadx_data:/data leadx
 Open `http://localhost:3000`.
 
 ### 2. Docker Compose — Lightweight Stack (`web` + `api`, SQLite storage)
-Runs the frontend and backend in separate containers without PostgreSQL or Redis:
+Runs the frontend and backend in separate containers using `STANDALONE_MODE=true` and persistent SQLite + encrypted key vault storage on `/data` (no PostgreSQL or Redis required — ideal for **Dockge** or lightweight hosts):
 
 ```bash
 docker compose -f compose.standalone.yaml up -d --build
 ```
 
-### 3. Docker Compose — Full Stack (`web` + `api` + `db` + `redis`)
-Runs the complete multi-container stack with PostgreSQL (`pgvector`) and Redis:
+### 3. Docker Compose / Dockge — Full Stack (`web` + `api` + `db` + `redis`)
+Runs the complete multi-container stack (`name: leadx`) with PostgreSQL (`pgvector`), Redis, FastAPI, Next.js UI, and persistent `leadx_data`, `postgres_data`, and `redis_data` volumes. Working local defaults are built in so `docker compose up -d` or importing into **Dockge** works out of the box even before editing `.env` (for public or production use, copy `.env.example` to `.env` and rotate default passwords first):
 
 ```bash
 cp .env.example .env
-# Edit .env with strong passwords
+# Customize passwords/keys in .env before exposing beyond localhost
 docker compose up -d --build
 ```
 

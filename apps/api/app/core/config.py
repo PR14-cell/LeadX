@@ -1,11 +1,12 @@
+import json
 import os
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 
@@ -58,7 +59,9 @@ class Settings(BaseSettings):
     cache_raw_response_days: int = Field(default=7, ge=1, le=90)
     research_request_timeout_seconds: int = Field(default=10, ge=1, le=60)
     research_max_response_bytes: int = Field(default=2_000_000, ge=1024, le=20_000_000)
-    cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])
+    cors_origins: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["http://localhost:3000"]
+    )
     gemini_api_key: SecretStr | None = Field(default=None, validation_alias="GEMINI_API_KEY")
     gemini_model: str = Field(default="gemini-2.5-flash", validation_alias="GEMINI_MODEL")
     openai_api_key: SecretStr | None = Field(default=None, validation_alias="OPENAI_API_KEY")
@@ -126,9 +129,14 @@ class Settings(BaseSettings):
         )
         is_standalone = str(raw_flag).strip().lower() in {"1", "true", "yes", "on"}
         if is_standalone:
+            runtime_user = (
+                updated.get("database_runtime_user")
+                or updated.get("POSTGRES_APP_USER")
+                or "healthcare_runtime"
+            )
             if not (updated.get("database_url") or updated.get("DATABASE_URL")):
                 updated["database_url"] = (
-                    "postgresql+psycopg://healthcare_runtime:standalone-disabled@127.0.0.1:5432/leadx"
+                    f"postgresql+psycopg://{runtime_user}:standalone-disabled@127.0.0.1:5432/leadx"
                 )
             if not (updated.get("redis_url") or updated.get("REDIS_URL")):
                 updated["redis_url"] = "redis://:standalone-disabled@127.0.0.1:6379/0"
@@ -139,8 +147,11 @@ class Settings(BaseSettings):
     def parse_cors_origins_input(cls, raw: Any) -> Any:
         if isinstance(raw, str):
             trimmed = raw.strip()
-            if not trimmed.startswith("["):
-                return [item.strip() for item in trimmed.split(",") if item.strip()]
+            if not trimmed:
+                return ["http://localhost:3000"]
+            if trimmed.startswith("["):
+                return json.loads(trimmed)
+            return [item.strip() for item in trimmed.split(",") if item.strip()]
         return raw
 
     @field_validator("cors_origins")
@@ -166,6 +177,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_database_role_separation(self) -> "Settings":
+        if self.standalone_mode:
+            return self
         database_username = make_url(self.database_url.get_secret_value()).username
         if self.database_runtime_user == self.database_bootstrap_user:
             raise ValueError("POSTGRES_APP_USER must differ from POSTGRES_USER")

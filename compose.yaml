@@ -1,15 +1,20 @@
 name: leadx
 
+# Full-stack Docker Compose / Dockge definition (PostgreSQL + Redis + FastAPI API + Next.js Web UI).
+# Works out of the box with defaults even before customizing .env; copy .env.example to .env
+# and replace database/Redis passwords before public or shared-network deployment.
+# For zero-Postgres/Redis SQLite hosting, use compose.standalone.yaml or the root Dockerfile.
+
 services:
   db:
     image: pgvector/pgvector:0.8.0-pg16
     restart: unless-stopped
     environment:
-      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
-      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
-      POSTGRES_APP_USER: ${POSTGRES_APP_USER:?Set POSTGRES_APP_USER in .env}
-      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?Set POSTGRES_APP_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-healthcare_leads}
+      POSTGRES_USER: ${POSTGRES_USER:-healthcare_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-leadx-local-bootstrap-password}
+      POSTGRES_APP_USER: ${POSTGRES_APP_USER:-healthcare_runtime}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:-leadx-local-runtime-password}
       POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --auth-local=scram-sha-256
     ports:
       - "${POSTGRES_BIND_ADDRESS:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
@@ -37,7 +42,7 @@ services:
     image: redis:7.4.2-alpine
     restart: unless-stopped
     environment:
-      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-leadx-local-redis-password}
     command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
     ports:
       - "${REDIS_BIND_ADDRESS:-127.0.0.1}:${REDIS_PORT:-6379}:6379"
@@ -66,17 +71,22 @@ services:
       dockerfile: Dockerfile
     restart: unless-stopped
     environment:
-      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
-      REDIS_URL: ${REDIS_URL:?Set REDIS_URL in .env}
-      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
-      POSTGRES_APP_USER: ${POSTGRES_APP_USER:?Set POSTGRES_APP_USER in .env}
+      STANDALONE_MODE: ${STANDALONE_MODE:-false}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://healthcare_runtime:leadx-local-runtime-password@db:5432/healthcare_leads}
+      REDIS_URL: ${REDIS_URL:-redis://:leadx-local-redis-password@redis:6379/0}
+      POSTGRES_USER: ${POSTGRES_USER:-healthcare_app}
+      POSTGRES_APP_USER: ${POSTGRES_APP_USER:-healthcare_runtime}
       APP_ENV: ${APP_ENV:-production}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      CORS_ORIGINS: '${CORS_ORIGINS:-["http://localhost:3000"]}'
-      DISCOVERY_CACHE_PATH: /data/discovery_cache.sqlite
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+      DISCOVERY_CACHE_PATH: ${DISCOVERY_CACHE_PATH:-/data/discovery_cache.sqlite}
+      DISCOVERY_CACHE_TTL_HOURS: ${DISCOVERY_CACHE_TTL_HOURS:-168}
       GOOGLE_MAPS_API_KEY: ${GOOGLE_MAPS_API_KEY:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
     ports:
       - "${API_BIND_ADDRESS:-127.0.0.1}:${API_PORT:-8000}:8000"
     depends_on:
@@ -87,9 +97,14 @@ services:
     volumes:
       - leadx_data:/data
     networks:
-      api-egress:
-        gw_priority: 1
-      app-internal: {}
+      - api-egress
+      - app-internal
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ.get('PORT', '8000') + '/api/v1/health', timeout=2)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     tmpfs:
       - /tmp
     mem_limit: ${API_MEMORY_LIMIT:-512m}
@@ -107,7 +122,7 @@ services:
       dockerfile: Dockerfile
     restart: unless-stopped
     environment:
-      INTERNAL_API_URL: http://api:8000
+      INTERNAL_API_URL: ${INTERNAL_API_URL:-http://api:8000}
       PORT: 3000
     ports:
       - "${WEB_BIND_ADDRESS:-0.0.0.0}:${WEB_PORT:-3000}:3000"
@@ -116,6 +131,12 @@ services:
         condition: service_healthy
     networks:
       - api-egress
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     mem_limit: ${WEB_MEMORY_LIMIT:-512m}
     security_opt:
       - no-new-privileges:true
@@ -133,7 +154,7 @@ services:
     command: ["alembic", "upgrade", "head"]
     restart: "no"
     environment:
-      MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:?Set MIGRATION_DATABASE_URL in .env}
+      MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:-postgresql+psycopg://healthcare_app:leadx-local-bootstrap-password@db:5432/healthcare_leads}
     depends_on:
       db:
         condition: service_healthy
@@ -149,7 +170,7 @@ services:
     restart: unless-stopped
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-local_minio_admin}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-replace-with-a-long-random-password}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-leadx-local-minio-password}
     command: ["server", "/data", "--console-address", ":9001"]
     ports:
       - "${MINIO_BIND_ADDRESS:-127.0.0.1}:${MINIO_API_PORT:-9000}:9000"

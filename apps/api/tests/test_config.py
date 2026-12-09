@@ -68,7 +68,22 @@ def test_standalone_mode_boots_without_external_postgres_or_redis(
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.delenv("REDIS_URL", raising=False)
     monkeypatch.setenv("STANDALONE_MODE", "true")
+    monkeypatch.setenv("CORS_ORIGINS", "https://leadx.example.com,http://localhost:3000")
 
-    s = Settings(_env_file=None, cors_origins="https://leadx.example.com,http://localhost:3000")
+    s = Settings(_env_file=None)
     assert s.standalone_mode is True
     assert s.cors_origins == ["https://leadx.example.com", "http://localhost:3000"]
+
+
+def test_cors_origins_accepts_json_wildcard_and_empty_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("STANDALONE_MODE", "true")
+    monkeypatch.setenv("CORS_ORIGINS", "*")
+    assert Settings(_env_file=None).cors_origins == ["*"]
+
+    monkeypatch.setenv("CORS_ORIGINS", '["https://app.leadx.example"]')
+    assert Settings(_env_file=None).cors_origins == ["https://app.leadx.example"]
+
+    monkeypatch.setenv("CORS_ORIGINS", "")
+    assert Settings(_env_file=None).cors_origins == ["http://localhost:3000"]
