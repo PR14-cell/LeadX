@@ -1,0 +1,57 @@
+"""Relational healthcare intelligence, provenance, cache, and access models."""
+
+from app.models.core import (
+    BusinessContact,
+    Employee,
+    Location,
+    Person,
+    Practice,
+    PracticeSpecialty,
+    Provider,
+    ProviderAffiliation,
+    ProviderSpecialty,
+    Specialty,
+    TaxonomyMapping,
+    WebsiteIntelligence,
+)
+from app.models.research import (
+    DataQualityIssue,
+    DuplicateCandidate,
+    ResearchCacheEntry,
+    ResearchEvidence,
+    ResearchHistory,
+    ResearchJob,
+    ResearchSource,
+    ResearchSubject,
+    VerificationHistory,
+)
+from app.models.security import AuditEvent, Role, User, UserRole, UserSession
+
+__all__ = [
+    "AuditEvent",
+    "BusinessContact",
+    "DataQualityIssue",
+    "DuplicateCandidate",
+    "Employee",
+    "Location",
+    "Person",
+    "Practice",
+    "PracticeSpecialty",
+    "Provider",
+    "ProviderAffiliation",
+    "ProviderSpecialty",
+    "ResearchCacheEntry",
+    "ResearchEvidence",
+    "ResearchHistory",
+    "ResearchJob",
+    "ResearchSource",
+    "ResearchSubject",
+    "Role",
+    "Specialty",
+    "TaxonomyMapping",
+    "User",
+    "UserRole",
+    "UserSession",
+    "VerificationHistory",
+    "WebsiteIntelligence",
+]

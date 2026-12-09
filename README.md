@@ -1,0 +1,74 @@
+# LeadX
+
+**LeadX** is a healthcare lead discovery, verification, and qualification workspace (Next.js + FastAPI). It cross-references Google Maps Places, CMS NPPES Registry, clinic websites (emails, MX DNS validation, social links, EHR detection), Bing/DuckDuckGo directory profiles (Yelp, Doximity, Healthgrades, LinkedIn), and Gemini/OpenAI reasoning—prioritizing newly opened and small independent practices with direct local numbers.
+
+## Key Capabilities
+
+- **Lead Priority Scoring**: Classifies `direct_local` numbers vs. `toll_free` / `likely_ivr` phone trees and flags newly opened practices using CMS NPI `enumeration_date` and Google review footprint.
+- **Private Encrypted Key Vault**: Configure CMS NPPES, Google Maps Places API (New), Google Gemini, and OpenAI / compatible keys directly inside the UI (`API Setup & Private Keys`) with live API connection testing; keys are stored encrypted server-side in `private_vault.dat` (Windows DPAPI / HMAC-CTR), never browser memory.
+- **Persistent Cache, History & Saved Leads**: Discovery queries, domain scrapes, search history, saved leads, and outreach statuses persist in local SQLite (`DISCOVERY_CACHE_PATH`), with explicit **Revalidate** when fresh scraping is needed.
+- **Double-Validation Deduplication**: Merges duplicate branches only when `>= 2` independent identity signals match (`npi`, `phone`, normalized `name`, `address`, `website`).
+- **Multi-Country & Batch Support**: Supports complete state/province/region lists for `US`, `CA`, `UK`, `AU`, and `IN`, comma-separated multi-ZIP/city batches, and CSV upload enrichment.
+
+---
+
+## Hosting & Deployment Options
+
+### 1. Single-Container Docker (Fastest — Zero External DB Required)
+Runs both the Next.js UI and FastAPI API inside one container using persistent `/data` SQLite storage (`STANDALONE_MODE=true`). Ideal for single VPS, **Render**, **Railway**, **Fly.io**, **Google Cloud Run**, and **Coolify**.
+
+```bash
+docker build -t leadx .
+docker run -d --name leadx -p 3000:3000 -v leadx_data:/data leadx
+```
+
+Open `http://localhost:3000`.
+
+### 2. Docker Compose — Lightweight Stack (`web` + `api`, SQLite storage)
+Runs the frontend and backend in separate containers without PostgreSQL or Redis:
+
+```bash
+docker compose -f compose.standalone.yaml up -d --build
+```
+
+### 3. Docker Compose — Full Stack (`web` + `api` + `db` + `redis`)
+Runs the complete multi-container stack with PostgreSQL (`pgvector`) and Redis:
+
+```bash
+cp .env.example .env
+# Edit .env with strong passwords
+docker compose up -d --build
+```
+
+Optional profiles:
+- Database migrations: `docker compose --profile migration run --rm api-migrate`
+- MinIO + Mailpit dev tools: `docker compose --profile devtools up -d`
+
+### 4. Cloud PaaS / Split Hosting
+- **Render**: Connect repo at `https://github.com/PR14-cell/LeadX` using the included [render.yaml](render.yaml) Blueprint (mounts `/data` persistent disk automatically).
+- **Fly.io**: Run `fly volumes create leadx_data --size 1` then `fly deploy` using [fly.toml](fly.toml).
+- **Split Frontend (Vercel) + Backend (`apps/api/Dockerfile`)**:
+  - Deploy `apps/api` to Render / Railway / Cloud Run / Fly.io with `STANDALONE_MODE=true` (or managed Postgres/Redis), `CORS_ORIGINS=https://your-vercel-domain.vercel.app`, and a `/data` volume.
+  - Deploy `apps/web` to Vercel (see [apps/web/vercel.json](apps/web/vercel.json)) and set `INTERNAL_API_URL=https://your-api-url` (or `NEXT_PUBLIC_API_URL=https://your-api-url/api/v1`).
+
+---
+
+## Local Development
+
+```powershell
+# Terminal 1 — FastAPI API
+$env:STANDALONE_MODE = "true"
+apps\api\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir apps/api --host 127.0.0.1 --port 8000
+
+# Terminal 2 — Next.js Web UI
+npm --prefix apps/web run dev
+```
+
+Run checks:
+
+```powershell
+apps\api\.venv\Scripts\python -m ruff check apps/api
+apps\api\.venv\Scripts\python -m pytest apps/api/tests -q
+apps\web\node_modules\.bin\tsc -p apps\web\tsconfig.json --noEmit
+npm --prefix apps\web run build
+```

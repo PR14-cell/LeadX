@@ -1,0 +1,42 @@
+name: leadx-standalone
+
+# Zero-dependency 2-service Compose stack using built-in SQLite cache, history, saved leads, and encrypted vault.
+services:
+  api:
+    build:
+      context: ./apps/api
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      STANDALONE_MODE: "true"
+      APP_ENV: production
+      DISCOVERY_CACHE_PATH: /data/discovery_cache.sqlite
+      CORS_ORIGINS: '${CORS_ORIGINS:-["http://localhost:3000"]}'
+      GOOGLE_MAPS_API_KEY: ${GOOGLE_MAPS_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    ports:
+      - "${API_BIND_ADDRESS:-127.0.0.1}:${API_PORT:-8000}:8000"
+    volumes:
+      - leadx_standalone_data:/data
+    security_opt:
+      - no-new-privileges:true
+
+  web:
+    build:
+      context: ./apps/web
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      INTERNAL_API_URL: http://api:8000
+      PORT: 3000
+    ports:
+      - "${WEB_BIND_ADDRESS:-0.0.0.0}:${WEB_PORT:-3000}:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  leadx_standalone_data:

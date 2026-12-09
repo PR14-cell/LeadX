@@ -1,0 +1,30 @@
+app = "leadx"
+primary_region = "ord"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  STANDALONE_MODE = "true"
+  APP_ENV = "production"
+  DISCOVERY_CACHE_PATH = "/data/discovery_cache.sqlite"
+  PORT = "3000"
+
+[[mounts]]
+  source = "leadx_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 3000
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+  processes = ["app"]
+
+  [[http_service.checks]]
+    grace_period = "20s"
+    interval = "30s"
+    method = "GET"
+    path = "/api/v1/health"
+    timeout = "5s"

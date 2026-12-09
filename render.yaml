@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: leadx
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: STANDALONE_MODE
+        value: "true"
+      - key: APP_ENV
+        value: production
+      - key: DISCOVERY_CACHE_PATH
+        value: /data/discovery_cache.sqlite
+      - key: CORS_ORIGINS
+        value: "*"
+    disk:
+      name: leadx-data
+      mountPath: /data
+      sizeGB: 2

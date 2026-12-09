@@ -1,0 +1,64 @@
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+secrets/
+**/secrets/
+.cache/
+**/.cache/
+.secrets/
+**/.secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Python
+.venv/
+**/.venv/
+venv/
+env/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node and frontend build output
+node_modules/
+**/node_modules/
+.next/
+**/.next/
+out/
+dist/
+build/
+coverage/
+*.tsbuildinfo
+
+# Editors, OS & temporary files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*.tmp
+*.temp
+*.log
+tmp/
+temp/
+
+# Local database backups, SQLite files, and runtime data
+backups/
+*.dump
+*.backup
+*.bak
+*.sql.gz
+*.sqlite
+*.sqlite3
+data/
+
+# Vendored third-party nested repositories (keep third_party/README.md tracked)
+third_party/OpenOutreach/
+third_party/npi-registry-mcp-server/

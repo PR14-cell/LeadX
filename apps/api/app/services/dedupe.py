@@ -1,0 +1,171 @@
+import re
+from typing import Any
+from urllib.parse import urlsplit
+
+_CORE_STOP_WORDS = {
+    "clinic",
+    "medical",
+    "center",
+    "practice",
+    "health",
+    "healthcare",
+    "care",
+    "group",
+    "associates",
+    "partners",
+    "institute",
+    "llc",
+    "inc",
+    "pc",
+    "pllc",
+    "corp",
+    "ltd",
+    "md",
+    "do",
+    "pharmd",
+}
+
+
+def _normalize_phone_digits(phone: str | None) -> str:
+    digits = re.sub(r"\D", "", phone or "")
+    return digits[-10:] if len(digits) >= 7 else ""
+
+
+def _normalize_core_name(name: str | None) -> str:
+    raw_tokens = re.findall(r"[a-z0-9]+", (name or "").lower())
+    tokens = [t for t in raw_tokens if t not in _CORE_STOP_WORDS]
+    return " ".join(tokens or raw_tokens)
+
+
+def _normalize_address_key(address: str | None, city: str | None, postal: str | None) -> str:
+    street = (address or "").split(",")[0].lower().strip()
+    street_tokens = re.findall(r"[a-z0-9]+", street)
+    street_prefix = " ".join(street_tokens[:3])
+    zip_part = re.sub(r"[^a-z0-9]", "", (postal or "").lower())[:5]
+    city_part = re.sub(r"[^a-z0-9]", "", (city or "").lower())
+    if not street_prefix:
+        return ""
+    return f"{street_prefix}|{zip_part or city_part}"
+
+
+def _normalize_domain(url: str | None) -> str:
+    if not url:
+        return ""
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
+        if host.endswith((".example.org", ".example.com")):
+            return ""
+        return host
+    except Exception:
+        return ""
+
+
+def matched_duplicate_signals(a: dict[str, Any], b: dict[str, Any]) -> list[str]:
+    """Return list of matching independent signals between two lead dictionaries.
+
+    Double validation requires >= 2 matching signals before considering leads duplicate.
+    """
+    signals: list[str] = []
+
+    npi_a = str(a.get("npi") or "").strip()
+    npi_b = str(b.get("npi") or "").strip()
+    if npi_a.isdigit() and len(npi_a) == 10 and npi_a == npi_b:
+        signals.append("npi")
+
+    phone_a = _normalize_phone_digits(a.get("phone") or a.get("primary_phone"))
+    phone_b = _normalize_phone_digits(b.get("phone") or b.get("primary_phone"))
+    if phone_a and phone_b and phone_a == phone_b:
+        signals.append("phone")
+
+    name_a = _normalize_core_name(a.get("facility_name") or a.get("name"))
+    name_b = _normalize_core_name(b.get("facility_name") or b.get("name"))
+    if name_a and name_b and (name_a == name_b or (len(name_a) > 6 and name_a in name_b)):
+        signals.append("name")
+
+    addr_a = _normalize_address_key(a.get("address"), a.get("city"), a.get("postal_code"))
+    addr_b = _normalize_address_key(b.get("address"), b.get("city"), b.get("postal_code"))
+    if addr_a and addr_b and addr_a == addr_b:
+        signals.append("address")
+
+    dom_a = _normalize_domain(a.get("website_url"))
+    dom_b = _normalize_domain(b.get("website_url"))
+    if dom_a and dom_b and dom_a == dom_b:
+        signals.append("website")
+
+    return signals
+
+
+def _merge_lead_dicts(primary: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    """Merge non-empty fields from duplicate into the retained primary record."""
+    merged = {**primary}
+    fill_fields = (
+        "provider_name",
+        "email",
+        "website_url",
+        "google_maps_url",
+        "doximity_url",
+        "healthgrades_url",
+        "linkedin_url",
+        "facebook_url",
+        "instagram_url",
+        "rating",
+        "reviews_count",
+        "address",
+        "postal_code",
+        "phone",
+        "primary_phone",
+    )
+    for field in fill_fields:
+        if not merged.get(field) and incoming.get(field):
+            merged[field] = incoming[field]
+
+    # Combine unique emails and EHRs
+    combined_emails = list(
+        dict.fromkeys([*(merged.get("emails") or []), *(incoming.get("emails") or [])])
+    )
+    if combined_emails:
+        merged["emails"] = combined_emails
+        if not merged.get("email"):
+            merged["email"] = combined_emails[0]
+
+    combined_ehr = list(
+        dict.fromkeys([*(merged.get("detected_ehr") or []), *(incoming.get("detected_ehr") or [])])
+    )
+    if combined_ehr:
+        merged["detected_ehr"] = combined_ehr
+
+    if (incoming.get("users_count") or 0) > (merged.get("users_count") or 0):
+        merged["users_count"] = incoming["users_count"]
+    return merged
+
+
+def deduplicate_records(
+    records: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int, list[str]]:
+    """Deduplicate leads using double validation (>= 2 matching independent signals)."""
+    kept: list[dict[str, Any]] = []
+    duplicates_removed = 0
+    reasons: list[str] = []
+
+    for candidate in records:
+        matched_idx: int | None = None
+        matched_sigs: list[str] = []
+
+        for idx, existing in enumerate(kept):
+            sigs = matched_duplicate_signals(existing, candidate)
+            if len(sigs) >= 2:
+                matched_idx = idx
+                matched_sigs = sigs
+                break
+
+        if matched_idx is not None:
+            duplicates_removed += 1
+            kept[matched_idx] = _merge_lead_dicts(kept[matched_idx], candidate)
+            label = candidate.get("facility_name") or candidate.get("name") or "Record"
+            reasons.append(f"{label} ({'+'.join(matched_sigs)})")
+        else:
+            kept.append(candidate)
+
+    return kept, duplicates_removed, reasons

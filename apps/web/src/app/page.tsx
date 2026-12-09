@@ -1,0 +1,308 @@
+"use client";
+
+import React, { useEffect, useState } from "react";
+import { Sidebar, NavTab } from "../components/Sidebar";
+import { ExtractorForm } from "../components/ExtractorForm";
+import { SpreadsheetDataGrid } from "../components/SpreadsheetDataGrid";
+import { HistoryView } from "../components/HistoryView";
+import { BulkEnricher } from "../components/BulkEnricher";
+import { ApiSnippetsView } from "../components/ApiSnippetsView";
+import { LeadDetailPanel } from "../components/LeadDetailPanel";
+import { ApiConnectionsModal } from "../components/ApiConnectionsModal";
+import {
+  Practice,
+  RuntimeApiOverrides,
+  IntegrationsStatus,
+  SecretsStatus,
+  DiscoveryResult,
+  SearchHistoryItem,
+  fetchSavedLeads,
+  upsertSavedLeads,
+  updateSavedLeadStatus,
+  clearSavedLeadsApi,
+  fetchIntegrationsStatus,
+  fetchSearchHistory,
+  loadHistoryRun,
+  deleteHistoryRun,
+  discoverAllSourceLeads,
+  deduplicateLeadsDoubleCheck,
+  downloadExcelReport,
+} from "../lib/api";
+import { Download, KeyRound } from "lucide-react";
+
+export default function App() {
+  const [currentTab, setCurrentTab] = useState<NavTab>("extractor");
+  const [practices, setPractices] = useState<Practice[]>([]);
+  const [historyItems, setHistoryItems] = useState<SearchHistoryItem[]>([]);
+  const [selectedPractice, setSelectedPractice] = useState<Practice | null>(null);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [isConnectionsOpen, setIsConnectionsOpen] = useState(false);
+  const [apiOverrides] = useState<RuntimeApiOverrides>({});
+  const [integrationsStatus, setIntegrationsStatus] = useState<IntegrationsStatus | null>(null);
+
+  const showToast = (msg: string) => {
+    setToastMessage(msg);
+    setTimeout(() => {
+      setToastMessage(null);
+    }, 3500);
+  };
+
+  const refreshHistory = () => {
+    fetchSearchHistory()
+      .then(setHistoryItems)
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    fetchSavedLeads()
+      .then((saved) => setPractices(saved))
+      .catch(() => {});
+    fetchIntegrationsStatus()
+      .then(setIntegrationsStatus)
+      .catch(() => {});
+    refreshHistory();
+  }, []);
+
+  const mergeIntoSavedLeads = async (incoming: Practice[]) => {
+    setPractices((prev) => {
+      const combined = [...incoming, ...prev];
+      const seen = new Set<string>();
+      const out: Practice[] = [];
+      for (const p of combined) {
+        const key = `${(p.facility_name || p.name).toLowerCase()}|${(p.primary_phone || "").replace(/\D/g, "").slice(-10)}|${p.npi || ""}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push(p);
+        }
+      }
+      upsertSavedLeads(out, true);
+      return out;
+    });
+  };
+
+  const handleExtractionComplete = (result: DiscoveryResult) => {
+    mergeIntoSavedLeads(result.items);
+    refreshHistory();
+    const cacheNote = result.from_cache ? " (from cache)" : "";
+    showToast(`Loaded ${result.items.length} leads${cacheNote}`);
+  };
+
+  const handleScoreUpdated = (updatedPractice: Practice) => {
+    setPractices((prev) =>
+      prev.map((p) => (p.id === updatedPractice.id ? { ...p, ...updatedPractice } : p))
+    );
+    if (selectedPractice && selectedPractice.id === updatedPractice.id) {
+      setSelectedPractice(updatedPractice);
+    }
+    showToast(`Updated score for ${updatedPractice.name}`);
+  };
+
+  const handleUpdateOutreachStatus = (id: string, status: Practice["outreach_status"]) => {
+    setPractices((prev) =>
+      prev.map((p) => (p.id === id ? { ...p, outreach_status: status } : p))
+    );
+    updateSavedLeadStatus(id, status);
+  };
+
+  const handleDeduplicate = async () => {
+    const res = await deduplicateLeadsDoubleCheck(practices);
+    setPractices(res.items);
+    upsertSavedLeads(res.items, true);
+    if (res.duplicates_removed > 0) {
+      showToast(
+        `Removed ${res.duplicates_removed} duplicate(s) (${res.matched_rules.slice(0, 2).join(", ")})`
+      );
+    } else {
+      showToast("No duplicates found (double-validation passed)");
+    }
+  };
+
+  const handleClearSavedLeads = async () => {
+    await clearSavedLeadsApi();
+    setPractices([]);
+    showToast("Cleared saved leads");
+  };
+
+  const handleLoadHistoryRun = async (runId: string) => {
+    try {
+      const result = await loadHistoryRun(runId);
+      mergeIntoSavedLeads(result.items);
+      setCurrentTab("leads");
+      showToast(`Loaded ${result.items.length} saved leads from history`);
+    } catch {
+      alert("Could not load saved history entry.");
+    }
+  };
+
+  const handleRevalidateHistoryRun = async (item: SearchHistoryItem) => {
+    try {
+      showToast(`Revalidating "${item.query_summary}"...`);
+      const fresh = await discoverAllSourceLeads({
+        category: item.category,
+        country: item.country,
+        state: item.state,
+        city: item.city || undefined,
+        postal_code: item.postal_code || undefined,
+        office_size: (item.office_size as any) || "any",
+        limit: Math.max(item.total_count, 10),
+        force_refresh: true,
+        sources: {
+          npi: item.country === "US" || item.country === "ALL",
+          google_maps: true,
+          websites: true,
+          search_engines: true,
+          social_media: true,
+          doximity: item.country === "US" || item.country === "ALL",
+          ai_cross_reference: true,
+        },
+        api_overrides: apiOverrides,
+      });
+      mergeIntoSavedLeads(fresh.items);
+      refreshHistory();
+      showToast(`Revalidated ${fresh.items.length} fresh leads`);
+    } catch {
+      alert("Revalidation failed.");
+    }
+  };
+
+  const handleDeleteHistoryRun = async (runId: string) => {
+    await deleteHistoryRun(runId);
+    setHistoryItems((prev) => prev.filter((h) => h.id !== runId));
+    showToast("Removed history entry");
+  };
+
+  const handleExportAll = async () => {
+    const fromApi = await downloadExcelReport(practices);
+    showToast(fromApi ? "Downloaded .xlsx workbook" : "Downloaded .csv file");
+  };
+
+  const cmsNpiActive = Boolean(integrationsStatus?.cms_npi_configured);
+  const googleMapsActive = Boolean(integrationsStatus?.google_maps_configured);
+  const aiBrainActive = Boolean(
+    integrationsStatus?.gemini_configured || integrationsStatus?.openai_configured
+  );
+
+  const tabTitles: Record<NavTab, string> = {
+    extractor: "Search",
+    leads: "Saved leads",
+    history: "History",
+    bulk: "Bulk lookup & CSV",
+    api: "API",
+  };
+
+  return (
+    <div className="flex min-h-screen bg-zinc-50 text-zinc-900 antialiased">
+      {toastMessage && (
+        <div className="fixed bottom-5 right-5 z-50 rounded-md border border-zinc-800 bg-zinc-900 px-3.5 py-2 text-xs font-medium text-white shadow-sm">
+          {toastMessage}
+        </div>
+      )}
+
+      <Sidebar
+        currentTab={currentTab}
+        onSelectTab={setCurrentTab}
+        totalLeadsCount={practices.length}
+        historyCount={historyItems.length}
+        cmsNpiActive={cmsNpiActive}
+        googleMapsActive={googleMapsActive}
+        aiBrainActive={aiBrainActive}
+        onOpenConnections={() => setIsConnectionsOpen(true)}
+      />
+
+      <div className="flex-1 flex flex-col min-w-0 overflow-y-auto">
+        <header className="sticky top-0 z-20 flex h-12 items-center justify-between border-b border-zinc-200 bg-white px-6">
+          <div className="text-xs font-medium text-zinc-500">
+            <span className="text-zinc-900 font-semibold">{tabTitles[currentTab]}</span>
+          </div>
+
+          <div className="flex items-center space-x-2">
+            <button
+              onClick={() => setIsConnectionsOpen(true)}
+              className="hidden sm:inline-flex items-center space-x-1.5 rounded-md border border-zinc-200 bg-white px-2.5 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
+            >
+              <KeyRound className="h-3.5 w-3.5 text-zinc-500" />
+              <span>API Keys</span>
+            </button>
+
+            <button
+              onClick={handleExportAll}
+              className="inline-flex items-center space-x-1.5 rounded-md border border-zinc-200 bg-white px-2.5 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
+            >
+              <Download className="h-3.5 w-3.5 text-zinc-500" />
+              <span>Export</span>
+            </button>
+          </div>
+        </header>
+
+        <main className="flex-1 p-6">
+          {currentTab === "extractor" && (
+            <ExtractorForm
+              onExtractionComplete={handleExtractionComplete}
+              onViewGrid={() => setCurrentTab("leads")}
+              onSelectPractice={(practice) => setSelectedPractice(practice)}
+              apiOverrides={apiOverrides}
+              cmsNpiActive={cmsNpiActive}
+              onOpenConnections={() => setIsConnectionsOpen(true)}
+            />
+          )}
+
+          {currentTab === "leads" && (
+            <SpreadsheetDataGrid
+              practices={practices}
+              onSelectPractice={(practice) => setSelectedPractice(practice)}
+              onUpdateOutreachStatus={handleUpdateOutreachStatus}
+              onDeduplicate={handleDeduplicate}
+              onClearAll={handleClearSavedLeads}
+            />
+          )}
+
+          {currentTab === "history" && (
+            <HistoryView
+              items={historyItems}
+              onLoadRun={handleLoadHistoryRun}
+              onRevalidateRun={handleRevalidateHistoryRun}
+              onDeleteRun={handleDeleteHistoryRun}
+              onRefreshList={refreshHistory}
+            />
+          )}
+
+          {currentTab === "bulk" && (
+            <BulkEnricher
+              onAddLeadsToGrid={(newLeads) => {
+                mergeIntoSavedLeads(newLeads);
+                showToast(`Saved ${newLeads.length} leads`);
+              }}
+              onViewGrid={() => setCurrentTab("leads")}
+            />
+          )}
+
+          {currentTab === "api" && <ApiSnippetsView />}
+        </main>
+      </div>
+
+      <ApiConnectionsModal
+        isOpen={isConnectionsOpen}
+        onClose={() => setIsConnectionsOpen(false)}
+        onSaved={(nextStatus: SecretsStatus) => {
+          setIntegrationsStatus({
+            npi_registry_status: nextStatus.npi_registry_status,
+            npi_registry_url: nextStatus.npi_registry_url,
+            cms_npi_configured: nextStatus.cms_nppes.configured,
+            google_maps_configured: nextStatus.google_maps.configured,
+            gemini_configured: nextStatus.gemini.configured,
+            openai_configured: nextStatus.openai.configured,
+            active_ai_model: nextStatus.active_ai_model,
+          });
+          showToast("API settings saved privately on server");
+        }}
+      />
+
+      <LeadDetailPanel
+        practice={selectedPractice}
+        onClose={() => setSelectedPractice(null)}
+        onScoreUpdated={handleScoreUpdated}
+        apiOverrides={apiOverrides}
+      />
+    </div>
+  );
+}

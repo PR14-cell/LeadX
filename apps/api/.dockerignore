@@ -1,0 +1,11 @@
+.env
+.env.*
+.venv/
+.cache/
+__pycache__/
+*.py[cod]
+*.sqlite*
+.pytest_cache/
+.ruff_cache/
+tests/
+requirements-dev.txt
