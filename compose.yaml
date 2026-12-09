@@ -1,9 +1,9 @@
 name: leadx
 
 # Full-stack Docker Compose / Dockge definition (PostgreSQL + Redis + FastAPI API + Next.js Web UI).
-# Works out of the box with defaults even before customizing .env; copy .env.example to .env
-# and replace database/Redis passwords before public or shared-network deployment.
-# For zero-Postgres/Redis SQLite hosting, use compose.standalone.yaml or the root Dockerfile.
+# Copy-paste directly into Dockge or Docker Compose without cloning the repo locally:
+# api, web, and api-migrate build directly from https://github.com/PR14-cell/LeadX.git (main).
+# Safe local defaults work out of the box; customize passwords/keys in .env before public exposure.
 
 services:
   db:
@@ -16,11 +16,48 @@ services:
       POSTGRES_APP_USER: ${POSTGRES_APP_USER:-healthcare_runtime}
       POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:-leadx-local-runtime-password}
       POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --auth-local=scram-sha-256
+    command:
+      - sh
+      - -c
+      - |
+        set -eu
+        mkdir -p /docker-entrypoint-initdb.d
+        printf '%s\n' 'CREATE EXTENSION IF NOT EXISTS vector;' > /docker-entrypoint-initdb.d/001-enable-pgvector.sql
+        cat <<'INITSH' > /docker-entrypoint-initdb.d/002-create-runtime-role.sh
+        #!/bin/sh
+        set -eu
+        if [ "$$POSTGRES_USER" = "$$POSTGRES_APP_USER" ]; then
+          printf '%s\n' 'Bootstrap and application database users must be different.' >&2
+          exit 1
+        fi
+        PGPASSWORD="$$POSTGRES_PASSWORD" psql --no-password --username="$$POSTGRES_USER" --dbname="$$POSTGRES_DB" --set=ON_ERROR_STOP=1 <<'SQL'
+        \getenv app_user POSTGRES_APP_USER
+        \getenv app_password POSTGRES_APP_PASSWORD
+        \getenv migration_user POSTGRES_USER
+        BEGIN;
+        SELECT EXISTS (SELECT FROM pg_roles WHERE rolname = :'app_user') AS runtime_role_exists \gset
+        \if :runtime_role_exists
+        ALTER ROLE :"app_user" LOGIN PASSWORD :'app_password' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT;
+        \else
+        SELECT format('CREATE ROLE %I LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT', :'app_user', :'app_password') \gexec
+        COMMENT ON ROLE :"app_user" IS 'healthcare-lead-intelligence-runtime';
+        \endif
+        SELECT format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), :'app_user') \gexec
+        REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+        GRANT USAGE ON SCHEMA public TO :"app_user";
+        GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO :"app_user";
+        GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO :"app_user";
+        ALTER DEFAULT PRIVILEGES FOR ROLE :"migration_user" IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO :"app_user";
+        ALTER DEFAULT PRIVILEGES FOR ROLE :"migration_user" IN SCHEMA public GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO :"app_user";
+        COMMIT;
+        SQL
+        INITSH
+        chmod +x /docker-entrypoint-initdb.d/002-create-runtime-role.sh
+        exec docker-entrypoint.sh postgres
     ports:
       - "${POSTGRES_BIND_ADDRESS:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./infrastructure/postgres/init:/docker-entrypoint-initdb.d:ro
     networks:
       - app-internal
     healthcheck:
@@ -67,7 +104,7 @@ services:
 
   api:
     build:
-      context: ./apps/api
+      context: https://github.com/PR14-cell/LeadX.git#main:apps/api
       dockerfile: Dockerfile
     restart: unless-stopped
     environment:
@@ -118,7 +155,7 @@ services:
 
   web:
     build:
-      context: ./apps/web
+      context: https://github.com/PR14-cell/LeadX.git#main:apps/web
       dockerfile: Dockerfile
     restart: unless-stopped
     environment:
@@ -148,7 +185,7 @@ services:
 
   api-migrate:
     build:
-      context: ./apps/api
+      context: https://github.com/PR14-cell/LeadX.git#main:apps/api
       dockerfile: Dockerfile
     profiles: ["migration"]
     command: ["alembic", "upgrade", "head"]
