@@ -47,7 +47,7 @@ Optional profiles:
 ### Accessing the Web UI (Docker Compose & Dockge)
 - **`http://localhost:3000` only works if your browser is on the same machine running Docker.**
 - **From another device or a remote Dockge server (such as `dockge.lan`)**:
-  - Open `http://<docker-host-ip>:3000` (for example `http://192.168.1.50:3000` — `WEB_BIND_ADDRESS=0.0.0.0` exposes `WEB_PORT` on all interfaces by default), or put **Nginx Proxy Manager** / **Cloudflare Tunnel (`cloudflared`)** in front of port `3000`.
+  - Open `http://<docker-host-ip>:3000` (for example `http://192.168.1.50:3000` — Docker binds port `3000` on all host interfaces by default, and Dockge renders a clickable `3000` badge instead of `0.0.0.0:3000`), or put **Nginx Proxy Manager** / **Cloudflare Tunnel (`cloudflared`)** in front of port `3000`.
   - Add every browser URL you access LeadX from to `CORS_ORIGINS` (comma-separated or JSON array), for example:
 
 ```dotenv

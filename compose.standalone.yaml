@@ -55,7 +55,7 @@ services:
       INTERNAL_API_URL: ${INTERNAL_API_URL:-http://api:8000}
       PORT: 3000
     ports:
-      - "${WEB_BIND_ADDRESS:-0.0.0.0}:${WEB_PORT:-3000}:3000"
+      - "${WEB_PORT:-3000}:3000"
     depends_on:
       api:
         condition: service_healthy

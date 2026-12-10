@@ -8,7 +8,7 @@ name: leadx
 # Accessing the Web UI:
 #   - http://localhost:3000 works ONLY when your browser runs on the Docker host itself.
 #   - From another computer, phone, or Dockge host (e.g. dockge.lan), open http://<YOUR_DOCKER_HOST_IP>:3000
-#     (WEB_BIND_ADDRESS defaults to 0.0.0.0) or expose it via Nginx Proxy Manager / Cloudflare Tunnel,
+#     (Docker binds port 3000 on all interfaces by default) or expose it via Nginx Proxy Manager / Cloudflare Tunnel,
 #     and include that URL in CORS_ORIGINS (comma-separated or JSON array).
 
 services:
@@ -170,8 +170,9 @@ services:
       INTERNAL_API_URL: ${INTERNAL_API_URL:-http://api:8000}
       PORT: 3000
     ports:
-      # 0.0.0.0 listens on all host interfaces so LAN browsers / proxies reach http://<docker-host-ip>:3000
-      - "${WEB_BIND_ADDRESS:-0.0.0.0}:${WEB_PORT:-3000}:3000"
+      # Standard short-hand binds 0.0.0.0:3000 so Dockge creates a clickable link to http://<dockge-host>:3000
+      # (Set WEB_PORT=127.0.0.1:3000 in .env only if using a local reverse proxy on the same machine.)
+      - "${WEB_PORT:-3000}:3000"
     depends_on:
       api:
         condition: service_healthy
