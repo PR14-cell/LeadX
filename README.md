@@ -44,6 +44,18 @@ Optional profiles:
 - Database migrations: `docker compose --profile migration run --rm api-migrate`
 - MinIO + Mailpit dev tools: `docker compose --profile devtools up -d`
 
+### Accessing the Web UI (Docker Compose & Dockge)
+- **`http://localhost:3000` only works if your browser is on the same machine running Docker.**
+- **From another device or a remote Dockge server (such as `dockge.lan`)**:
+  - Open `http://<docker-host-ip>:3000` (for example `http://192.168.1.50:3000` — `WEB_BIND_ADDRESS=0.0.0.0` exposes `WEB_PORT` on all interfaces by default), or put **Nginx Proxy Manager** / **Cloudflare Tunnel (`cloudflared`)** in front of port `3000`.
+  - Add every browser URL you access LeadX from to `CORS_ORIGINS` (comma-separated or JSON array), for example:
+
+```dotenv
+CORS_ORIGINS=http://localhost:3000,http://192.168.1.50:3000,http://dockge.lan:3000
+# or JSON array:
+# CORS_ORIGINS=["http://localhost:3000","https://leadx.example.com"]
+```
+
 ### 4. Cloud PaaS / Split Hosting
 - **Render**: Connect repo at `https://github.com/PR14-cell/LeadX` using the included [render.yaml](render.yaml) Blueprint (mounts `/data` persistent disk automatically).
 - **Fly.io**: Run `fly volumes create leadx_data --size 1` then `fly deploy` using [fly.toml](fly.toml).

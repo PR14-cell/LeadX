@@ -4,6 +4,12 @@ name: leadx
 # Copy-paste directly into Dockge or Docker Compose without cloning the repo locally:
 # api, web, and api-migrate build directly from https://github.com/PR14-cell/LeadX.git (main).
 # Safe local defaults work out of the box; customize passwords/keys in .env before public exposure.
+#
+# Accessing the Web UI:
+#   - http://localhost:3000 works ONLY when your browser runs on the Docker host itself.
+#   - From another computer, phone, or Dockge host (e.g. dockge.lan), open http://<YOUR_DOCKER_HOST_IP>:3000
+#     (WEB_BIND_ADDRESS defaults to 0.0.0.0) or expose it via Nginx Proxy Manager / Cloudflare Tunnel,
+#     and include that URL in CORS_ORIGINS (comma-separated or JSON array).
 
 services:
   db:
@@ -115,6 +121,8 @@ services:
       POSTGRES_APP_USER: ${POSTGRES_APP_USER:-healthcare_runtime}
       APP_ENV: ${APP_ENV:-production}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      # Add LAN IP / .lan / reverse-proxy or tunnel URLs (comma-separated or JSON array), e.g.:
+      # CORS_ORIGINS=http://localhost:3000,http://192.168.1.50:3000,https://leadx.example.com
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
       DISCOVERY_CACHE_PATH: ${DISCOVERY_CACHE_PATH:-/data/discovery_cache.sqlite}
       DISCOVERY_CACHE_TTL_HOURS: ${DISCOVERY_CACHE_TTL_HOURS:-168}
@@ -162,6 +170,7 @@ services:
       INTERNAL_API_URL: ${INTERNAL_API_URL:-http://api:8000}
       PORT: 3000
     ports:
+      # 0.0.0.0 listens on all host interfaces so LAN browsers / proxies reach http://<docker-host-ip>:3000
       - "${WEB_BIND_ADDRESS:-0.0.0.0}:${WEB_PORT:-3000}:3000"
     depends_on:
       api:

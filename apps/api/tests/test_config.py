@@ -85,5 +85,26 @@ def test_cors_origins_accepts_json_wildcard_and_empty_env(
     monkeypatch.setenv("CORS_ORIGINS", '["https://app.leadx.example"]')
     assert Settings(_env_file=None).cors_origins == ["https://app.leadx.example"]
 
+    monkeypatch.setenv(
+        "CORS_ORIGINS",
+        "http://localhost:3000,http://192.168.1.50:3000,http://dockge.lan:3000,https://leadx.trycloudflare.com",
+    )
+    assert Settings(_env_file=None).cors_origins == [
+        "http://localhost:3000",
+        "http://192.168.1.50:3000",
+        "http://dockge.lan:3000",
+        "https://leadx.trycloudflare.com",
+    ]
+
+    monkeypatch.setenv(
+        "CORS_ORIGINS",
+        '["http://localhost:3000","http://192.168.1.50:3000","http://dockge.lan:3000"]',
+    )
+    assert Settings(_env_file=None).cors_origins == [
+        "http://localhost:3000",
+        "http://192.168.1.50:3000",
+        "http://dockge.lan:3000",
+    ]
+
     monkeypatch.setenv("CORS_ORIGINS", "")
     assert Settings(_env_file=None).cors_origins == ["http://localhost:3000"]
