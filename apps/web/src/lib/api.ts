@@ -1304,6 +1304,7 @@ export interface DiscoveryResult {
 export interface DiscoveryProgressEvent {
   stage:
     | "init"
+    | "ping"
     | "cache_hit"
     | "sources_fetched"
     | "onsite_progress"
@@ -1446,6 +1447,23 @@ function mapDiscoveryResponse(data: any): DiscoveryResult {
   };
 }
 
+async function extractApiError(res: Response, fallback: string): Promise<string> {
+  try {
+    const data = await res.json();
+    const msg =
+      data?.error?.message ||
+      data?.detail ||
+      data?.error?.detail ||
+      (typeof data?.error === "string" ? data.error : null);
+    if (typeof msg === "string" && msg.trim()) {
+      return `${msg.trim()} (HTTP ${res.status})`;
+    }
+  } catch {
+    // Non-JSON error body
+  }
+  return `${fallback} (HTTP ${res.status})`;
+}
+
 export async function discoverAllSourceLeads(
   payload: DiscoveryRequestPayload,
   options?: { signal?: AbortSignal }
@@ -1461,7 +1479,7 @@ export async function discoverAllSourceLeads(
   });
 
   if (!res.ok) {
-    throw new Error(`Discovery request failed with status ${res.status}`);
+    throw new Error(await extractApiError(res, "Discovery request failed"));
   }
 
   return mapDiscoveryResponse(await res.json());
@@ -1473,6 +1491,8 @@ export async function discoverAllSourceLeadsStream(
   options?: { signal?: AbortSignal }
 ): Promise<DiscoveryResult> {
   const signal = options?.signal;
+  let streamExplicitError: Error | null = null;
+
   try {
     const res = await fetch(`${API_BASE}/research/discover/stream`, {
       method: "POST",
@@ -1484,7 +1504,14 @@ export async function discoverAllSourceLeadsStream(
       signal,
     });
 
-    if (!res.ok || !res.body) {
+    if (!res.ok) {
+      if (res.status === 404 || res.status === 405 || res.status === 501) {
+        return discoverAllSourceLeads(payload, { signal });
+      }
+      throw new Error(await extractApiError(res, "Search request failed"));
+    }
+
+    if (!res.body) {
       return discoverAllSourceLeads(payload, { signal });
     }
 
@@ -1520,11 +1547,13 @@ export async function discoverAllSourceLeadsStream(
           if (!line) continue;
           try {
             const evt: DiscoveryProgressEvent = JSON.parse(line);
+            if (evt.stage === "ping") continue;
             onProgress(evt);
             if (evt.stage === "complete" && evt.response) {
               finalResponse = mapDiscoveryResponse(evt.response);
             } else if (evt.stage === "error") {
-              throw new Error(evt.detail || "Discovery error");
+              streamExplicitError = new Error(evt.detail || "Search failed on backend.");
+              throw streamExplicitError;
             }
           } catch (err) {
             if (err instanceof SyntaxError) continue;
@@ -1538,10 +1567,17 @@ export async function discoverAllSourceLeadsStream(
 
     if (finalResponse) return finalResponse;
   } catch (err) {
-    if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+    if (
+      streamExplicitError ||
+      signal?.aborted ||
+      (err instanceof Error && err.name === "AbortError")
+    ) {
       throw err;
     }
-    // Fallback to standard JSON endpoint only on non-abort stream errors
+    if (err instanceof Error && /\(HTTP \d{3}\)$/.test(err.message)) {
+      throw err;
+    }
+    // Fallback to standard JSON endpoint only on stream transport interruption
   }
   if (signal?.aborted) {
     throw new DOMException("Scraping aborted", "AbortError");

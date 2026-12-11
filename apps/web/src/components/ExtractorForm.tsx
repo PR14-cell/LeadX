@@ -171,6 +171,7 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
   const batchTargetCount = Math.min(Math.max(batchZipCount, batchCityCount), 6);
 
   const [isExtracting, setIsExtracting] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
   const [liveCounters, setLiveCounters] = useState<LiveCounters | null>(null);
   const [stopSummary, setStopSummary] = useState<{
     stage: string;
@@ -326,6 +327,7 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
 
     const startedAt = performance.now();
     setStopSummary(null);
+    setSearchError(null);
     setIsCategoryMenuOpen(false);
     setIsLocationMenuOpen(false);
     setIsExtracting(true);
@@ -455,7 +457,12 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
       ) {
         return;
       }
-      alert("Search failed. Check that the backend server is running.");
+      const msg =
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : "Search failed. Check that the backend server is running.";
+      console.error("[LeadX Search Error]", err);
+      setSearchError(msg);
     } finally {
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null;
@@ -1076,6 +1083,22 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
                 <span>Stop</span>
               </button>
             </div>
+          </div>
+        )}
+
+        {!isExtracting && searchError && (
+          <div className="rounded-md border border-rose-200 bg-rose-50 px-3.5 py-2 flex items-center justify-between gap-2 text-xs text-rose-900">
+            <span>
+              <strong>Search failed:</strong> {searchError}
+            </span>
+            <button
+              type="button"
+              onClick={() => setSearchError(null)}
+              aria-label="Dismiss search error"
+              className="text-rose-700 hover:text-rose-900"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
           </div>
         )}
 

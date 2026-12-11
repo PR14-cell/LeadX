@@ -30,13 +30,20 @@ async function forwardRequest(
   const hasBody = !["GET", "HEAD"].includes(req.method.toUpperCase());
   const bodyBuffer = hasBody ? await req.arrayBuffer() : undefined;
 
+  const ac = new AbortController();
+  const onAbort = () => ac.abort();
+  if (req.signal.aborted) {
+    return new Response(null, { status: 499 });
+  }
+  req.signal.addEventListener("abort", onAbort, { once: true });
+
   try {
     const upstream = await fetch(targetUrl, {
       method: req.method,
       headers: forwardHeaders,
       body: bodyBuffer && bodyBuffer.byteLength > 0 ? bodyBuffer : undefined,
       cache: "no-store",
-      signal: req.signal,
+      signal: ac.signal,
     });
 
     const respHeaders = new Headers();
@@ -56,19 +63,23 @@ async function forwardRequest(
       headers: respHeaders,
     });
   } catch (err) {
-    if (req.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
+    if (ac.signal.aborted || req.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
       return new Response(null, { status: 499 });
     }
+    const detail = err instanceof Error ? err.message : "Connection failed";
+    console.error("[LeadX proxy error]", targetUrl, detail);
     return Response.json(
       {
         error: {
           code: "backend_unreachable",
-          message: `LeadX backend is unreachable at ${resolveBackendBase()}`,
-          detail: err instanceof Error ? err.message : "Connection failed",
+          message: `LeadX backend is unreachable at ${resolveBackendBase()} (${detail})`,
+          detail,
         },
       },
       { status: 502 }
     );
+  } finally {
+    req.signal.removeEventListener("abort", onAbort);
   }
 }
 

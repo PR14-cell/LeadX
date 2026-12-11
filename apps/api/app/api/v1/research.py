@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import json
+import logging
 import uuid
 from datetime import UTC, datetime
 from typing import Annotated, Any
@@ -65,6 +66,7 @@ from app.services.web_research import PracticeNotFoundError as WebPracticeNotFou
 from app.services.web_research import WebResearchError
 
 router = APIRouter(prefix="/research", tags=["Web Research & AI Scoring"])
+logger = logging.getLogger(__name__)
 
 
 @router.post(
@@ -201,19 +203,26 @@ async def discover_leads_stream(
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            await queue.put({"stage": "error", "detail": str(exc)})
+            logger.exception("discover_leads_stream failed")
+            await queue.put({"stage": "error", "detail": str(exc) or type(exc).__name__})
         finally:
             await queue.put(None)
 
     async def _event_generator():
         task = asyncio.create_task(_runner())
+        idle_ticks = 0
         try:
             while True:
                 if await request.is_disconnected():
                     break
                 try:
                     item = await asyncio.wait_for(queue.get(), timeout=0.4)
+                    idle_ticks = 0
                 except TimeoutError:
+                    idle_ticks += 1
+                    if idle_ticks >= 20:
+                        idle_ticks = 0
+                        yield b'{"stage": "ping"}\n'
                     continue
                 if item is None:
                     break

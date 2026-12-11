@@ -44,7 +44,7 @@ COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN sed -i 's/\r$//' /usr/local/bin/docker-entrypoint.sh \
     && chmod +x /usr/local/bin/docker-entrypoint.sh
 
-USER leadx:leadx
+# Entrypoint fixes /data volume ownership on boot if needed, then drops privileges to leadx:leadx.
 VOLUME ["/data"]
 EXPOSE 3000
 
