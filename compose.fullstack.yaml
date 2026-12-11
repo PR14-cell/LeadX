@@ -1,0 +1,289 @@
+name: leadx-fullstack
+
+# Full-stack Docker Compose / Dockge definition (PostgreSQL + Redis + FastAPI API + Next.js Web UI).
+# Use this when you specifically want separate PostgreSQL (pgvector), Redis, API, and Web containers:
+#   docker compose -f compose.fullstack.yaml up -d --build
+# Safe local defaults work out of the box; customize passwords/keys in .env before public exposure.
+
+services:
+  db:
+    image: pgvector/pgvector:0.8.0-pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-healthcare_leads}
+      POSTGRES_USER: ${POSTGRES_USER:-healthcare_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-leadx-local-bootstrap-password}
+      POSTGRES_APP_USER: ${POSTGRES_APP_USER:-healthcare_runtime}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:-leadx-local-runtime-password}
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --auth-local=scram-sha-256
+    command:
+      - sh
+      - -c
+      - |
+        set -eu
+        mkdir -p /docker-entrypoint-initdb.d
+        printf '%s\n' 'CREATE EXTENSION IF NOT EXISTS vector;' > /docker-entrypoint-initdb.d/001-enable-pgvector.sql
+        cat <<'INITSH' > /docker-entrypoint-initdb.d/002-create-runtime-role.sh
+        #!/bin/sh
+        set -eu
+        if [ "$$POSTGRES_USER" = "$$POSTGRES_APP_USER" ]; then
+          printf '%s\n' 'Bootstrap and application database users must be different.' >&2
+          exit 1
+        fi
+        PGPASSWORD="$$POSTGRES_PASSWORD" psql --no-password --username="$$POSTGRES_USER" --dbname="$$POSTGRES_DB" --set=ON_ERROR_STOP=1 <<'SQL'
+        \getenv app_user POSTGRES_APP_USER
+        \getenv app_password POSTGRES_APP_PASSWORD
+        \getenv migration_user POSTGRES_USER
+        BEGIN;
+        SELECT EXISTS (SELECT FROM pg_roles WHERE rolname = :'app_user') AS runtime_role_exists \gset
+        \if :runtime_role_exists
+        ALTER ROLE :"app_user" LOGIN PASSWORD :'app_password' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT;
+        \else
+        SELECT format('CREATE ROLE %I LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT', :'app_user', :'app_password') \gexec
+        COMMENT ON ROLE :"app_user" IS 'healthcare-lead-intelligence-runtime';
+        \endif
+        SELECT format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), :'app_user') \gexec
+        REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+        GRANT USAGE ON SCHEMA public TO :"app_user";
+        GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO :"app_user";
+        GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO :"app_user";
+        ALTER DEFAULT PRIVILEGES FOR ROLE :"migration_user" IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO :"app_user";
+        ALTER DEFAULT PRIVILEGES FOR ROLE :"migration_user" IN SCHEMA public GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES TO :"app_user";
+        COMMIT;
+        SQL
+        INITSH
+        chmod +x /docker-entrypoint-initdb.d/002-create-runtime-role.sh
+        exec docker-entrypoint.sh postgres
+    ports:
+      - "${POSTGRES_BIND_ADDRESS:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - app-internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    mem_limit: ${POSTGRES_MEMORY_LIMIT:-1g}
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  redis:
+    image: redis:7.4.2-alpine
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-leadx-local-redis-password}
+    command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
+    ports:
+      - "${REDIS_BIND_ADDRESS:-127.0.0.1}:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - app-internal
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    mem_limit: ${REDIS_MEMORY_LIMIT:-512m}
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  api:
+    build:
+      context: https://github.com/PR14-cell/LeadX.git#main:apps/api
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      STANDALONE_MODE: ${STANDALONE_MODE:-false}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://healthcare_runtime:leadx-local-runtime-password@db:5432/healthcare_leads}
+      REDIS_URL: ${REDIS_URL:-redis://:leadx-local-redis-password@redis:6379/0}
+      POSTGRES_USER: ${POSTGRES_USER:-healthcare_app}
+      POSTGRES_APP_USER: ${POSTGRES_APP_USER:-healthcare_runtime}
+      APP_ENV: ${APP_ENV:-production}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+      DISCOVERY_CACHE_PATH: ${DISCOVERY_CACHE_PATH:-/data/discovery_cache.sqlite}
+      DISCOVERY_CACHE_TTL_HOURS: ${DISCOVERY_CACHE_TTL_HOURS:-168}
+      GOOGLE_MAPS_API_KEY: ${GOOGLE_MAPS_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      OUTBOUND_API_MAX_CONCURRENCY: ${OUTBOUND_API_MAX_CONCURRENCY:-2}
+      OUTBOUND_WEB_MAX_CONCURRENCY: ${OUTBOUND_WEB_MAX_CONCURRENCY:-1}
+      OUTBOUND_MIN_DELAY_MS: ${OUTBOUND_MIN_DELAY_MS:-350}
+      OUTBOUND_JITTER_MS: ${OUTBOUND_JITTER_MS:-250}
+      OUTBOUND_MAX_RETRIES: ${OUTBOUND_MAX_RETRIES:-2}
+      OUTBOUND_CIRCUIT_FAILURES: ${OUTBOUND_CIRCUIT_FAILURES:-3}
+      OUTBOUND_CIRCUIT_COOLDOWN_SEC: ${OUTBOUND_CIRCUIT_COOLDOWN_SEC:-120}
+      ENABLE_BROWSER_ENRICHMENT: ${ENABLE_BROWSER_ENRICHMENT:-false}
+      BROWSER_WS_ENDPOINT: ${BROWSER_WS_ENDPOINT:-}
+      BROWSER_INSPECT_TIMEOUT_SEC: ${BROWSER_INSPECT_TIMEOUT_SEC:-10}
+      GOOGLE_PLACES_DAILY_QUOTA: ${GOOGLE_PLACES_DAILY_QUOTA:-500}
+      RDAP_LOOKUP_ENABLED: ${RDAP_LOOKUP_ENABLED:-true}
+    ports:
+      - "${API_BIND_ADDRESS:-127.0.0.1}:${API_PORT:-8000}:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - leadx_data:/data
+    networks:
+      - api-egress
+      - app-internal
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ.get('PORT', '8000') + '/api/v1/health', timeout=2)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    tmpfs:
+      - /tmp
+    mem_limit: ${API_MEMORY_LIMIT:-512m}
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  web:
+    build:
+      context: https://github.com/PR14-cell/LeadX.git#main:apps/web
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      INTERNAL_API_URL: ${INTERNAL_API_URL:-http://api:8000}
+      PORT: 3000
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - api-egress
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    mem_limit: ${WEB_MEMORY_LIMIT:-512m}
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  api-migrate:
+    build:
+      context: https://github.com/PR14-cell/LeadX.git#main:apps/api
+      dockerfile: Dockerfile
+    profiles: ["migration"]
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    environment:
+      MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:-postgresql+psycopg://healthcare_app:leadx-local-bootstrap-password@db:5432/healthcare_leads}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - app-internal
+    mem_limit: ${API_MEMORY_LIMIT:-512m}
+    security_opt:
+      - no-new-privileges:true
+
+  minio:
+    image: minio/minio:RELEASE.2025-02-07T23-21-09Z
+    profiles: ["devtools"]
+    restart: unless-stopped
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-local_minio_admin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-leadx-local-minio-password}
+    command: ["server", "/data", "--console-address", ":9001"]
+    ports:
+      - "${MINIO_BIND_ADDRESS:-127.0.0.1}:${MINIO_API_PORT:-9000}:9000"
+      - "${MINIO_BIND_ADDRESS:-127.0.0.1}:${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - minio_data:/data
+    networks:
+      - app-internal
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+    mem_limit: ${MINIO_MEMORY_LIMIT:-1g}
+    security_opt:
+      - no-new-privileges:true
+
+  mailpit:
+    image: axllent/mailpit:v1.22.3
+    profiles: ["devtools"]
+    restart: unless-stopped
+    environment:
+      MP_DATABASE: /data/mailpit.db
+    ports:
+      - "${MAILPIT_BIND_ADDRESS:-127.0.0.1}:${MAILPIT_SMTP_PORT:-1025}:1025"
+      - "${MAILPIT_BIND_ADDRESS:-127.0.0.1}:${MAILPIT_WEB_PORT:-8025}:8025"
+    volumes:
+      - mailpit_data:/data
+    networks:
+      - app-internal
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:8025/livez"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    mem_limit: ${MAILPIT_MEMORY_LIMIT:-256m}
+    security_opt:
+      - no-new-privileges:true
+
+  browser:
+    image: chromedp/headless-shell:latest
+    profiles: ["browser"]
+    restart: unless-stopped
+    shm_size: 2gb
+    command: ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"]
+    networks:
+      - api-egress
+      - app-internal
+    mem_limit: ${BROWSER_MEMORY_LIMIT:-1536m}
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  app-internal:
+    driver: bridge
+    internal: true
+  api-egress:
+    driver: bridge
+
+volumes:
+  leadx_data:
+  postgres_data:
+  redis_data:
+  minio_data:
+  mailpit_data:
