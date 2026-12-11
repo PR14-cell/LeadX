@@ -6,6 +6,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
 
+from app.services import outbound_guard
+
 
 class OutboundPolicyError(ValueError):
     """The requested URL or response violates the outbound research policy."""
@@ -13,6 +15,17 @@ class OutboundPolicyError(ValueError):
 
 class OutboundFetchError(RuntimeError):
     """A permitted outbound request could not be completed safely."""
+
+    def __init__(
+        self,
+        message: str = "Outbound request failed",
+        *,
+        status_code: int | None = None,
+        retry_after_sec: float | None = None,
+    ) -> None:
+        self.status_code = status_code
+        self.retry_after_sec = retry_after_sec
+        super().__init__(message)
 
 
 @dataclass(frozen=True)
@@ -139,6 +152,62 @@ class SafeOutboundClient:
         self._resolver = resolver
         self._connection_factory = connection_factory
         self._ssl_context = ssl.create_default_context()
+        self._use_host_guard = connection_factory is _default_connection_factory
+
+    def _fetch_once(
+        self,
+        current_url: str,
+        safe_headers: dict[str, str],
+    ) -> tuple[SafeResponse | None, str | None]:
+        host, port, pinned_address = validate_https_destination(current_url, self._resolver)
+        parsed = urlsplit(current_url)
+        target = parsed.path or "/"
+        if parsed.query:
+            target = f"{target}?{parsed.query}"
+        connection = self._connection_factory(
+            host, port, pinned_address, self._timeout_seconds, self._ssl_context
+        )
+        try:
+            connection.request("GET", target, headers=safe_headers)
+            response = connection.getresponse()
+            if response.status in {301, 302, 303, 307, 308}:
+                location = response.getheader("Location")
+                response.read(self._max_response_bytes + 1)
+                return None, location
+
+            content_type = (
+                (response.getheader("Content-Type") or "").split(";", 1)[0].strip().casefold()
+            )
+            if response.status != 304 and content_type not in _ALLOWED_CONTENT_TYPES:
+                raise OutboundPolicyError("Response content type is not permitted")
+            content_length = response.getheader("Content-Length")
+            if content_length and int(content_length) > self._max_response_bytes:
+                raise OutboundPolicyError("Response exceeds the configured size limit")
+            body = response.read(self._max_response_bytes + 1)
+            if len(body) > self._max_response_bytes:
+                raise OutboundPolicyError("Response exceeds the configured size limit")
+            if response.status < 200 or response.status >= 400:
+                ra = outbound_guard.parse_retry_after(response.getheader("Retry-After"))
+                raise OutboundFetchError(
+                    f"Source returned HTTP {response.status}",
+                    status_code=response.status,
+                    retry_after_sec=ra,
+                )
+            return (
+                SafeResponse(
+                    status_code=response.status,
+                    content_type=content_type,
+                    body=body,
+                    etag=response.getheader("ETag"),
+                    last_modified=response.getheader("Last-Modified"),
+                    final_url=current_url,
+                ),
+                None,
+            )
+        except (TimeoutError, OSError, http.client.HTTPException) as error:
+            raise OutboundFetchError("Outbound request failed") from error
+        finally:
+            connection.close()
 
     def get(self, url: str, headers: Mapping[str, str] | None = None) -> SafeResponse:
         safe_headers: dict[str, str] = {"Accept": ", ".join(sorted(_ALLOWED_CONTENT_TYPES))}
@@ -149,48 +218,31 @@ class SafeOutboundClient:
 
         current_url = url
         for redirect_count in range(self._max_redirects + 1):
-            host, port, pinned_address = validate_https_destination(current_url, self._resolver)
-            parsed = urlsplit(current_url)
-            target = parsed.path or "/"
-            if parsed.query:
-                target = f"{target}?{parsed.query}"
-            connection = self._connection_factory(
-                host, port, pinned_address, self._timeout_seconds, self._ssl_context
-            )
-            try:
-                connection.request("GET", target, headers=safe_headers)
-                response = connection.getresponse()
-                if response.status in {301, 302, 303, 307, 308}:
-                    location = response.getheader("Location")
-                    response.read(self._max_response_bytes + 1)
-                    if not location or redirect_count >= self._max_redirects:
-                        raise OutboundPolicyError("Redirect limit exceeded")
-                    current_url = urljoin(current_url, location)
-                    continue
+            if self._use_host_guard:
 
-                content_type = (
-                    (response.getheader("Content-Type") or "").split(";", 1)[0].strip().casefold()
-                )
-                if response.status != 304 and content_type not in _ALLOWED_CONTENT_TYPES:
-                    raise OutboundPolicyError("Response content type is not permitted")
-                content_length = response.getheader("Content-Length")
-                if content_length and int(content_length) > self._max_response_bytes:
-                    raise OutboundPolicyError("Response exceeds the configured size limit")
-                body = response.read(self._max_response_bytes + 1)
-                if len(body) > self._max_response_bytes:
-                    raise OutboundPolicyError("Response exceeds the configured size limit")
-                if response.status < 200 or response.status >= 400:
-                    raise OutboundFetchError("Source returned an unsuccessful HTTP status")
-                return SafeResponse(
-                    status_code=response.status,
-                    content_type=content_type,
-                    body=body,
-                    etag=response.getheader("ETag"),
-                    last_modified=response.getheader("Last-Modified"),
-                    final_url=current_url,
-                )
-            except (TimeoutError, OSError, http.client.HTTPException) as error:
-                raise OutboundFetchError("Outbound request failed") from error
-            finally:
-                connection.close()
+                def _classify(exc: BaseException) -> tuple[bool, int | None, str]:
+                    if isinstance(exc, OutboundPolicyError):
+                        return False, None, "policy"
+                    if isinstance(exc, OutboundFetchError):
+                        st = exc.status_code
+                        retryable = st in {429, 502, 503, 504} or st is None
+                        return retryable, st, f"HTTP {st}" if st else str(exc)
+                    return True, None, type(exc).__name__
+
+                try:
+                    safe_resp, location = outbound_guard.run_sync_with_host_guard(
+                        current_url,
+                        lambda u=current_url: self._fetch_once(u, safe_headers),
+                        is_transient_exc=_classify,
+                    )
+                except outbound_guard.CircuitOpenError as err:
+                    raise OutboundFetchError(str(err), status_code=429) from err
+            else:
+                safe_resp, location = self._fetch_once(current_url, safe_headers)
+
+            if safe_resp is not None:
+                return safe_resp
+            if not location or redirect_count >= self._max_redirects:
+                raise OutboundPolicyError("Redirect limit exceeded")
+            current_url = urljoin(current_url, location)
         raise OutboundPolicyError("Redirect limit exceeded")

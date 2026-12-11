@@ -1,11 +1,13 @@
 import asyncio
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
 
+from app.services import outbound_guard
 from app.services.secrets_vault import sanitize_error_message
 
 logger = logging.getLogger(__name__)
@@ -100,6 +102,8 @@ async def search_google_places(
     max_results: int = 10,
     client: httpx.AsyncClient | None = None,
     timeout: float = 6.0,
+    on_page_request: Callable[[], None] | None = None,
+    max_api_pages: int | None = None,
 ) -> list[GooglePlaceRecord]:
     """Search Google Maps Places API (New). Returns [] cleanly if no key or offline."""
     if not api_key or not api_key.strip():
@@ -131,10 +135,20 @@ async def search_google_places(
 
     try:
         for page_idx in range(3):
+            if max_api_pages is not None and page_idx >= max_api_pages:
+                break
             req_body = dict(body)
             if page_token:
                 req_body["pageToken"] = page_token
-            resp = await http_client.post(PLACES_TEXT_SEARCH_URL, headers=headers, json=req_body)
+            if on_page_request is not None:
+                on_page_request()
+            resp = await outbound_guard.guarded_async_request(
+                http_client,
+                "POST",
+                PLACES_TEXT_SEARCH_URL,
+                headers=headers,
+                json=req_body,
+            )
             if resp.status_code != 200:
                 logger.warning("Google Places API returned status %s", resp.status_code)
                 break
@@ -170,7 +184,13 @@ async def verify_google_maps_key(api_key: str, *, timeout: float = 8.0) -> tuple
 
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(PLACES_TEXT_SEARCH_URL, headers=headers, json=body)
+            resp = await outbound_guard.guarded_async_request(
+                client,
+                "POST",
+                PLACES_TEXT_SEARCH_URL,
+                headers=headers,
+                json=body,
+            )
         if resp.status_code == 200:
             places = resp.json().get("places", [])
             return True, f"Places API (New) connected ({len(places)} test place returned)."

@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 
+from app.services import outbound_guard
 from app.services.google_maps import GooglePlaceRecord
 
 logger = logging.getLogger(__name__)
@@ -62,7 +63,9 @@ async def fetch_care_compare_group_counts(
         params["conditions[1][operator]"] = "="
 
     try:
-        resp = await client.get(url, params=params, timeout=timeout)
+        resp = await outbound_guard.guarded_async_request(
+            client, "GET", url, params=params, timeout=timeout
+        )
         if resp.status_code != 200:
             return {}
         data = resp.json()
@@ -97,7 +100,9 @@ async def fetch_uk_cqc_places(
         params["town"] = city
 
     try:
-        resp = await client.get(
+        resp = await outbound_guard.guarded_async_request(
+            client,
+            "GET",
             url,
             params=params,
             headers={"Accept": "application/json"},

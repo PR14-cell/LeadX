@@ -1,3 +1,4 @@
+import pytest
 from fastapi.testclient import TestClient
 
 from app.schemas.research import AICrossReferenceRequest
@@ -890,6 +891,571 @@ def test_priority_newly_opened_small_direct_and_bing_directory_matches(
     assert items[0]["lead_score"] > items[1]["lead_score"]
 
 
+def test_custom_high_limit_above_fifty_and_validation_cap(
+    practice_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    observed_limits: list[str] = []
+
+    async def _fake_cms(params, **_kwargs):
+        observed_limits.append(str(params.get("limit", "")))
+        return {
+            "results": [
+                {
+                    "number": f"1555000{idx:03d}",
+                    "enumeration_type": "NPI-1",
+                    "basic": {"first_name": "Doc", "last_name": f"Lead{idx}", "credential": "MD"},
+                    "taxonomies": [{"primary": True, "desc": "Cardiology"}],
+                    "addresses": [
+                        {
+                            "address_purpose": "LOCATION",
+                            "address_1": f"{100 + idx} State St",
+                            "city": "Chicago",
+                            "state": "IL",
+                            "postal_code": "60611",
+                            "telephone_number": f"312-555-{1000 + idx:04d}",
+                        }
+                    ],
+                }
+                for idx in range(75)
+            ]
+        }
+
+    monkeypatch.setattr("app.services.npi.query_cms_registry", _fake_cms)
+    resp = practice_client.post(
+        "/api/v1/research/discover",
+        json={
+            "category": "Cardiology",
+            "country": "US",
+            "state": "IL",
+            "city": "Chicago",
+            "limit": 75,
+            "sources": {
+                "npi": True,
+                "google_maps": False,
+                "websites": False,
+                "search_engines": False,
+                "social_media": False,
+                "doximity": False,
+                "ai_cross_reference": False,
+            },
+        },
+    )
+    assert resp.status_code == 200
+    assert observed_limits and int(observed_limits[0]) == 75
+    assert len(resp.json()["items"]) == 75
+
+    too_high = practice_client.post(
+        "/api/v1/research/discover",
+        json={"category": "Cardiology", "limit": 501},
+    )
+    assert too_high.status_code == 422
+
+
+def test_new_clinic_low_reviews_minimal_site_and_chain_exclusion(
+    practice_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.services.google_maps import GooglePlaceRecord
+    from app.services.lead_qualifier import (
+        classify_website_footprint,
+        compute_conversion_priority,
+        match_corporate_chain,
+    )
+
+    assert classify_website_footprint("https://linktr.ee/freshclinic")[0] == "minimal_booking"
+    assert classify_website_footprint(None)[0] == "none"
+    assert match_corporate_chain("Concentra Urgent Care") == "Concentra"
+    assert match_corporate_chain("OSF Medical Group - Peoria") == "OSF"
+    assert match_corporate_chain("Oakwood Family Care") is None
+
+    new_score, _ = compute_conversion_priority(
+        priority_mode="new_direct",
+        users_count=1,
+        phone_type="direct_local",
+        is_newly_opened=True,
+        enum_year=2026,
+        recency_note="New clinic (NPI 2026)",
+        has_npi=True,
+        has_phone=True,
+        has_email=True,
+        email_mx_valid=True,
+        has_website=False,
+        rating=None,
+        verified_externals=1,
+        reviews_count=0,
+        website_footprint="minimal_booking",
+        address_provider_density=1,
+    )
+    est_score, _ = compute_conversion_priority(
+        priority_mode="new_direct",
+        users_count=18,
+        phone_type="toll_free",
+        is_newly_opened=False,
+        enum_year=2009,
+        recency_note=None,
+        has_npi=True,
+        has_phone=True,
+        has_email=True,
+        email_mx_valid=True,
+        has_website=True,
+        rating=4.5,
+        verified_externals=2,
+        reviews_count=240,
+        website_footprint="full_site",
+        address_provider_density=14,
+    )
+    assert new_score > est_score
+
+    async def _fake_places(*_args, **_kwargs):
+        return [
+            GooglePlaceRecord(
+                place_id="p_chain",
+                name="CityMD Urgent Care - Loop",
+                city="Chicago",
+                state="IL",
+                postal_code="60601",
+                phone="312-555-0100",
+                website_url="https://www.citymd.com",
+                rating=4.3,
+                reviews_count=410,
+            ),
+            GooglePlaceRecord(
+                place_id="p_new",
+                name="Riverfront Solo Urgent Care",
+                city="Chicago",
+                state="IL",
+                postal_code="60611",
+                phone="312-555-0195",
+                website_url="https://linktr.ee/riverfrontclinic",
+                rating=None,
+                reviews_count=4,
+            ),
+        ]
+
+    async def _empty_cms(*_args, **_kwargs):
+        return {"results": []}
+
+    monkeypatch.setattr("app.services.google_maps.search_google_places", _fake_places)
+    monkeypatch.setattr("app.services.npi.query_cms_registry", _empty_cms)
+    monkeypatch.setattr(
+        "app.services.secrets_vault.resolve_effective_secrets",
+        lambda settings: type(
+            "Eff",
+            (),
+            {
+                "cms_npi_configured": True,
+                "cms_npi_url": "https://npiregistry.cms.hhs.gov/api/",
+                "cms_npi_api_key": None,
+                "google_maps_api_key": "fake-gmaps-key",
+                "gemini_api_key": None,
+                "openai_api_key": None,
+                "ai_provider": "heuristic",
+                "gemini_model": "gemini-2.5-flash",
+                "openai_model": "gpt-4o-mini",
+            },
+        )(),
+    )
+
+    resp = practice_client.post(
+        "/api/v1/research/discover",
+        json={
+            "category": "Urgent Care",
+            "categories": ["Urgent Care", "Primary Care"],
+            "country": "US",
+            "state": "IL",
+            "states": ["IL"],
+            "limit": 25,
+            "max_reviews": 20,
+            "line_filter": "direct_local",
+            "exclude_chains": True,
+            "sources": {
+                "npi": True,
+                "google_maps": True,
+                "websites": False,
+                "search_engines": False,
+                "social_media": False,
+                "doximity": False,
+                "ai_cross_reference": False,
+            },
+        },
+    )
+    assert resp.status_code == 200
+    items = resp.json()["items"]
+    assert len(items) == 1
+    assert items[0]["facility_name"] == "Riverfront Solo Urgent Care"
+    assert items[0]["website_footprint"] == "minimal_booking"
+    assert items[0]["reviews_count"] == 4
+    assert items[0]["is_newly_opened"] is True
+
+
+def test_shared_director_dedupe_and_excel_records_export(practice_client: TestClient) -> None:
+    from app.services.dedupe import deduplicate_records
+
+    rows = [
+        {
+            "facility_name": "North Clinic",
+            "provider_name": "Alex Morgan (Medical Director, MD)",
+            "city": "Chicago",
+            "website_url": "https://northhealth.org",
+            "npi": "1000000001",
+            "phone": "312-555-0111",
+        },
+        {
+            "facility_name": "South Branch Clinic",
+            "provider_name": "Alex Morgan (Medical Director, MD)",
+            "city": "Chicago",
+            "website_url": "https://northhealth.org",
+            "npi": "1000000002",
+            "phone": "312-555-0222",
+        },
+    ]
+    kept, removed, reasons = deduplicate_records(rows, dedupe_shared_directors=True)
+    assert len(kept) == 1
+    assert removed == 1
+    assert "shared_director" in reasons[0]
+
+    excel_resp = practice_client.post(
+        "/api/v1/exports/leads/records/excel",
+        json={
+            "items": [
+                {
+                    "facility_name": "Riverfront Solo Urgent Care",
+                    "provider_name": "Dr. Maya Patel",
+                    "specialty": "Urgent Care",
+                    "npi": "1999999992",
+                    "enumeration_date": "2025-11-01",
+                    "is_newly_opened": True,
+                    "primary_phone": "312-555-0195",
+                    "phone_type": "direct_local",
+                    "website_url": "https://linktr.ee/riverfrontclinic",
+                    "website_footprint": "minimal_booking",
+                    "address_provider_density": 1,
+                    "google_reviews_count": 4,
+                    "lead_score": 91.5,
+                    "outreach_status": "new",
+                }
+            ]
+        },
+    )
+    assert excel_resp.status_code == 200
+    assert "spreadsheetml" in excel_resp.headers["content-type"]
+    assert excel_resp.content[:2] == b"PK"
+
+
+def test_outbound_guard_retry_circuit_breaker_and_reset(practice_client: TestClient) -> None:
+    import asyncio
+
+    from app.services import outbound_guard
+
+    outbound_guard.reset_all_guards()
+    outbound_guard.set_runtime_policy(
+        outbound_guard.HostGuardPolicy(
+            api_max_concurrency=1,
+            web_max_concurrency=1,
+            min_delay_ms=0,
+            jitter_ms=0,
+            max_retries=1,
+            circuit_failures=2,
+            circuit_cooldown_sec=60,
+            backoff_base_ms=10,
+            max_retry_after_sec=0.05,
+        )
+    )
+    try:
+        attempts = {"count": 0}
+
+        class _MockAsyncResp:
+            def __init__(self, status: int, text: str = "", headers=None):
+                self.status_code = status
+                self.text = text
+                self.headers = headers or {}
+
+        class _MockAsyncClient:
+            async def request(self, _method, _url, **_kwargs):
+                attempts["count"] += 1
+                if attempts["count"] == 1:
+                    return _MockAsyncResp(429, headers={"Retry-After": "1"})
+                return _MockAsyncResp(200, "ok")
+
+        async def _run() -> None:
+            client = _MockAsyncClient()
+            res = await outbound_guard.guarded_async_request(
+                client,  # type: ignore[arg-type]
+                "GET",
+                "https://ratelimit.clinic.example/page",
+            )
+            assert res.status_code == 200
+            assert attempts["count"] == 2
+
+            # Challenge page trips breaker immediately
+            class _ChallengeClient:
+                async def request(self, _method, _url, **_kwargs):
+                    return _MockAsyncResp(
+                        200, "<html>Checking your browser before accessing</html>"
+                    )
+
+            with pytest.raises(outbound_guard.CircuitOpenError):
+                await outbound_guard.guarded_async_request(
+                    _ChallengeClient(),  # type: ignore[arg-type]
+                    "GET",
+                    "https://blocked.clinic.example/",
+                    check_challenge_body=True,
+                )
+
+            # Subsequent call fails fast with CircuitOpenError without hitting network
+            with pytest.raises(outbound_guard.CircuitOpenError):
+                await outbound_guard.guarded_async_request(
+                    _ChallengeClient(),  # type: ignore[arg-type]
+                    "GET",
+                    "https://blocked.clinic.example/contact",
+                )
+
+        asyncio.run(_run())
+        warnings = outbound_guard.collect_open_circuit_warnings()
+        assert any("blocked.clinic.example" in w for w in warnings)
+
+        reset_resp = practice_client.post("/api/v1/research/outbound/reset")
+        assert reset_resp.status_code == 200
+        assert all(row["state"] != "open" for row in reset_resp.json()["host_health"])
+    finally:
+        outbound_guard.set_runtime_policy(None)
+        outbound_guard.reset_all_guards()
+
+
+def test_precheck_signals_and_deep_inspect_ssrf_and_safety_vault(
+    practice_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.services.onsite_scraper import parse_onsite_html
+
+    good = parse_onsite_html(
+        "https://newclinic.org",
+        (
+            "<html><head><title>New Care Clinic | Chicago</title></head>"
+            "<body><a href='/book'>Book Appointment Online</a>"
+            "<p>frontdesk@newclinic.org</p></body></html>"
+        ),
+    )
+    assert good.site_status == "ok"
+    assert good.page_title == "New Care Clinic | Chicago"
+    assert good.booking_cta_found is True
+    assert good.email == "frontdesk@newclinic.org"
+
+    chal = parse_onsite_html(
+        "https://protected.org",
+        (
+            "<html><head><title>Attention Required! | Cloudflare</title></head>"
+            "<body>Verify you are human</body></html>"
+        ),
+    )
+    assert chal.site_status == "challenge"
+    assert chal.reachable is False
+
+    # Deep inspect rejects internal/private targets cleanly via SSRF policy
+    ssrf_resp = practice_client.post(
+        "/api/v1/research/deep-inspect",
+        json={"website_url": "https://127.0.0.1/admin"},
+    )
+    assert ssrf_resp.status_code == 200
+    assert ssrf_resp.json()["mode"] == "blocked_policy"
+    assert ssrf_resp.json()["site_status"] == "blocked"
+
+    # Deep inspect falls back gracefully when ENABLE_BROWSER_ENRICHMENT=false
+    async def _fake_scrape(*_args, **_kwargs):
+        return good
+
+    monkeypatch.setattr("app.services.onsite_scraper.scrape_onsite_website", _fake_scrape)
+    monkeypatch.setattr(
+        "app.services.browser_inspector.validate_https_destination",
+        lambda url: ("newclinic.org", 443, "93.184.216.34"),
+    )
+    ok_resp = practice_client.post(
+        "/api/v1/research/deep-inspect",
+        json={"website_url": "https://newclinic.org"},
+    )
+    assert ok_resp.status_code == 200
+    body = ok_resp.json()
+    assert body["mode"] == "http_fallback"
+    assert body["page_title"] == "New Care Clinic | Chicago"
+    assert body["booking_cta_found"] is True
+
+    # Runtime outbound safety settings persist privately in vault
+    save_resp = practice_client.put(
+        "/api/v1/research/secrets",
+        json={
+            "outbound_api_max_concurrency": 3,
+            "outbound_web_max_concurrency": 1,
+            "outbound_min_delay_ms": 450,
+            "outbound_jitter_ms": 150,
+            "outbound_max_retries": 2,
+            "outbound_circuit_failures": 4,
+            "outbound_circuit_cooldown_sec": 90,
+        },
+    )
+    assert save_resp.status_code == 200
+    safety = save_resp.json()["outbound_safety"]
+    assert safety["api_max_concurrency"] == 3
+    assert safety["min_delay_ms"] == 450
+    assert safety["circuit_cooldown_sec"] == 90
+
+
+def test_rdap_domain_age_places_quota_cap_and_warm_cache(
+    practice_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+
+    import httpx
+
+    from app.core.config import get_settings
+    from app.services import lead_qualifier, local_cache, onsite_scraper
+
+    override_fn = practice_client.app.dependency_overrides.get(get_settings)
+    settings = override_fn() if override_fn else get_settings()
+    recent_reg_date = (datetime.now(UTC).date() - timedelta(days=90)).isoformat()
+    rdap_calls = {"count": 0}
+
+    class _FakeRdapClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def request(self, method: str, url: str, **_kwargs):
+            rdap_calls["count"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "events": [
+                        {
+                            "eventAction": "registration",
+                            "eventDate": f"{recent_reg_date}T12:00:00Z",
+                        },
+                        {
+                            "eventAction": "last changed",
+                            "eventDate": f"{recent_reg_date}T13:00:00Z",
+                        },
+                    ]
+                },
+                request=httpx.Request(method, url),
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeRdapClient)
+
+    async def _run_rdap():
+        d1, age1 = await onsite_scraper.check_domain_age_rdap(
+            "https://www.freshsolo.health/contact",
+            cache_db_path=settings.discovery_cache_path,
+        )
+        # Second call hits SQLite cache
+        d2, age2 = await onsite_scraper.check_domain_age_rdap(
+            "https://freshsolo.health",
+            cache_db_path=settings.discovery_cache_path,
+        )
+        return d1, age1, d2, age2
+
+    d1, age1, d2, age2 = asyncio.run(_run_rdap())
+    assert d1 == recent_reg_date
+    assert age1 is not None and 85 <= age1 <= 95
+    assert d2 == recent_reg_date and age2 == age1
+    assert rdap_calls["count"] == 1
+
+    # Older individual NPI (2014) + brand-new domain (< 1 year) flags newly launched clinic
+    is_new, enum_year, note = lead_qualifier.assess_clinic_recency(
+        "2014-05-01", reviews_count=3, users_count=1, domain_age_days=age1
+    )
+    assert is_new is True
+    assert enum_year == 2014
+    assert note == "Brand-new domain (<1y)"
+
+    score, reasons = lead_qualifier.compute_conversion_priority(
+        priority_mode="new_direct",
+        users_count=1,
+        phone_type="direct_local",
+        is_newly_opened=is_new,
+        enum_year=enum_year,
+        recency_note=note,
+        has_npi=True,
+        has_phone=True,
+        has_email=True,
+        email_mx_valid=True,
+        has_website=True,
+        rating=5.0,
+        verified_externals=1,
+        reviews_count=3,
+        domain_age_days=age1,
+    )
+    assert score >= 90.0
+    assert any("domain" in r.lower() for r in reasons)
+
+    # Save daily Google Places quota + RDAP setting in private vault & verify quota enforcement
+    put_resp = practice_client.put(
+        "/api/v1/research/secrets",
+        json={
+            "google_places_daily_quota": 1,
+            "rdap_lookup_enabled": True,
+        },
+    )
+    assert put_resp.status_code == 200
+    assert put_resp.json()["outbound_safety"]["google_places_daily_quota"] == 1
+    assert put_resp.json()["outbound_safety"]["rdap_lookup_enabled"] is True
+
+    # Simulate 1 live Places page call on first query, then verify 2nd query pauses cleanly
+    places_calls = {"count": 0}
+
+    async def _fake_places_once(*_args, **kwargs):
+        places_calls["count"] += 1
+        cb = kwargs.get("on_page_request")
+        if cb:
+            cb()
+        return []
+
+    monkeypatch.setattr("app.services.google_maps.search_google_places", _fake_places_once)
+    payload_disc = {
+        "category": "Cardiology",
+        "country": "US",
+        "state": "IL",
+        "city": "Evanston",
+        "limit": 10,
+        "force_refresh": True,
+        "api_overrides": {"google_maps_api_key": "fake-places-key-quota-test"},
+        "sources": {
+            "npi": False,
+            "google_maps": True,
+            "websites": False,
+            "search_engines": False,
+            "social_media": False,
+            "doximity": False,
+            "ai_cross_reference": False,
+        },
+    }
+    first_resp = practice_client.post("/api/v1/research/discover", json=payload_disc)
+    assert first_resp.status_code == 200
+    assert places_calls["count"] == 1
+    assert local_cache.get_daily_quota_usage(settings.discovery_cache_path, "google_places") == 1
+    assert local_cache.has_daily_quota(settings.discovery_cache_path, "google_places", 1) is False
+
+    second_resp = practice_client.post("/api/v1/research/discover", json=payload_disc)
+    assert second_resp.status_code == 200
+    disc_data = second_resp.json()
+    assert places_calls["count"] == 1
+    assert any("daily quota reached" in w.lower() for w in disc_data["warnings"])
+
+    status_resp = practice_client.get("/api/v1/research/secrets")
+    assert status_resp.status_code == 200
+    assert status_resp.json()["outbound_safety"]["places_requests_today"] >= 1
+
+    # Warm cache endpoint re-runs recent unique history safely & cleanly
+    warm_resp = practice_client.post(
+        "/api/v1/research/history/warm-cache",
+        json={"limit": 1},
+    )
+    assert warm_resp.status_code == 200
+    warm_data = warm_resp.json()
+    assert warm_data["warmed_count"] == 1
+    assert warm_data["stopped_early"] is False
 
 
 

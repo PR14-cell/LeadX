@@ -56,6 +56,18 @@ CORS_ORIGINS=http://localhost:3000,http://192.168.1.50:3000,http://dockge.lan:30
 # CORS_ORIGINS=["http://localhost:3000","https://leadx.example.com"]
 ```
 
+### Optional Headless Browser Sidecar (`--profile browser`)
+LeadX keeps its default `api` image tiny (`512m` RAM) using fast HTTP pre-checks first. If you want Playwright JS inspection on JavaScript-only clinic websites without bloating `api`, enable the optional `browser` CDP sidecar profile:
+
+```bash
+# In .env:
+ENABLE_BROWSER_ENRICHMENT=true
+BROWSER_WS_ENDPOINT=http://browser:9222
+
+# Start stack with optional browser sidecar:
+docker compose --profile browser up -d
+```
+
 ### 4. Cloud PaaS / Split Hosting
 - **Render**: Connect repo at `https://github.com/PR14-cell/LeadX` using the included [render.yaml](render.yaml) Blueprint (mounts `/data` persistent disk automatically).
 - **Fly.io**: Run `fly volumes create leadx_data --size 1` then `fly deploy` using [fly.toml](fly.toml).

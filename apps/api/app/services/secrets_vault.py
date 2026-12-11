@@ -33,6 +33,15 @@ class VaultPayload:
     openai_model: str | None = None
     openai_base_url: str | None = None
     ai_provider: AIProviderChoice = "auto"
+    outbound_api_max_concurrency: int | None = None
+    outbound_web_max_concurrency: int | None = None
+    outbound_min_delay_ms: int | None = None
+    outbound_jitter_ms: int | None = None
+    outbound_max_retries: int | None = None
+    outbound_circuit_failures: int | None = None
+    outbound_circuit_cooldown_sec: int | None = None
+    google_places_daily_quota: int | None = None
+    rdap_lookup_enabled: bool | None = None
 
 
 @dataclass
@@ -197,8 +206,23 @@ def _serialize_vault(payload: VaultPayload) -> bytes:
         "openai_model": payload.openai_model,
         "openai_base_url": payload.openai_base_url,
         "ai_provider": payload.ai_provider,
+        "outbound_api_max_concurrency": payload.outbound_api_max_concurrency,
+        "outbound_web_max_concurrency": payload.outbound_web_max_concurrency,
+        "outbound_min_delay_ms": payload.outbound_min_delay_ms,
+        "outbound_jitter_ms": payload.outbound_jitter_ms,
+        "outbound_max_retries": payload.outbound_max_retries,
+        "outbound_circuit_failures": payload.outbound_circuit_failures,
+        "outbound_circuit_cooldown_sec": payload.outbound_circuit_cooldown_sec,
+        "google_places_daily_quota": payload.google_places_daily_quota,
+        "rdap_lookup_enabled": payload.rdap_lookup_enabled,
     }
     return json.dumps(data).encode("utf-8")
+
+
+def _clean_int(val: object, min_v: int, max_v: int) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return max(min_v, min(max_v, val))
+    return None
 
 
 def _deserialize_vault(raw_bytes: bytes) -> VaultPayload:
@@ -222,6 +246,23 @@ def _deserialize_vault(raw_bytes: bytes) -> VaultPayload:
         openai_model=_clean_opt(parsed.get("openai_model")),
         openai_base_url=_clean_opt(parsed.get("openai_base_url")),
         ai_provider=provider,
+        outbound_api_max_concurrency=_clean_int(parsed.get("outbound_api_max_concurrency"), 1, 10),
+        outbound_web_max_concurrency=_clean_int(parsed.get("outbound_web_max_concurrency"), 1, 6),
+        outbound_min_delay_ms=_clean_int(parsed.get("outbound_min_delay_ms"), 0, 10000),
+        outbound_jitter_ms=_clean_int(parsed.get("outbound_jitter_ms"), 0, 10000),
+        outbound_max_retries=_clean_int(parsed.get("outbound_max_retries"), 0, 5),
+        outbound_circuit_failures=_clean_int(parsed.get("outbound_circuit_failures"), 1, 20),
+        outbound_circuit_cooldown_sec=_clean_int(
+            parsed.get("outbound_circuit_cooldown_sec"), 10, 3600
+        ),
+        google_places_daily_quota=_clean_int(
+            parsed.get("google_places_daily_quota"), 0, 100000
+        ),
+        rdap_lookup_enabled=(
+            parsed.get("rdap_lookup_enabled")
+            if isinstance(parsed.get("rdap_lookup_enabled"), bool)
+            else None
+        ),
     )
 
 

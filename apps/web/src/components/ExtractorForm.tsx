@@ -1,7 +1,17 @@
 "use client";
 
-import React, { useState } from "react";
-import { Search, ArrowRight, Download, RefreshCw } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import {
+  Search,
+  ArrowRight,
+  Download,
+  RefreshCw,
+  Square,
+  X,
+  ChevronDown,
+  Check,
+  ShieldBan,
+} from "lucide-react";
 import {
   Practice,
   RuntimeApiOverrides,
@@ -22,7 +32,7 @@ interface ExtractorFormProps {
   onOpenConnections: () => void;
 }
 
-const SPECIALTY_PRESETS = [
+const CATEGORY_CATALOG = [
   "Cardiology",
   "Primary Care",
   "Dental",
@@ -31,7 +41,46 @@ const SPECIALTY_PRESETS = [
   "Pediatrics",
   "Urgent Care",
   "MedSpa",
+  "Family Medicine",
+  "Internal Medicine",
+  "Ophthalmology",
+  "OB/GYN",
+  "Physical Therapy",
+  "Chiropractic",
+  "Psychiatry",
+  "Podiatry",
+  "ENT",
+  "Sports Medicine",
+  "Pain Management",
+  "Endocrinology",
 ];
+
+const CATEGORY_GROUPS: { name: string; items: string[] }[] = [
+  {
+    name: "New Direct-Pay Clinics",
+    items: ["MedSpa", "Dermatology", "Cardiology"],
+  },
+  {
+    name: "Independent Outpatient & Primary",
+    items: ["Primary Care", "Family Medicine", "Dental", "Physical Therapy"],
+  },
+  {
+    name: "Walk-In & Specialty Clinics",
+    items: ["Urgent Care", "Pediatrics", "Podiatry", "Chiropractic"],
+  },
+];
+
+const QUICK_TRY_SPECIALTIES = [
+  "Cardiology",
+  "Primary Care",
+  "Dental",
+  "Dermatology",
+  "Urgent Care",
+  "MedSpa",
+];
+
+const DEFAULT_EXCLUDED_BRANDS_TEXT =
+  "Concentra, GoHealth, CityMD, FastMed, AFC, Advocate, OSF, Aspen Dental, MinuteClinic";
 
 interface LiveCounters {
   stage: string;
@@ -52,28 +101,64 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
   cmsNpiActive,
   onOpenConnections,
 }) => {
-  const [category, setCategory] = useState("Cardiology");
-  const [customKeyword, setCustomKeyword] = useState("");
+  // Multi-category & custom keyword
+  const [selectedCategories, setSelectedCategories] = useState<string[]>(["Cardiology"]);
+  const [categorySearch, setCategorySearch] = useState("");
+  const [customKeywordInput, setCustomKeywordInput] = useState("");
+  const [isCategoryMenuOpen, setIsCategoryMenuOpen] = useState(false);
+  const [categoryTab, setCategoryTab] = useState<"categories" | "groups">("categories");
+
+  // Multi-location (country + multi-state checkboxes + city/zip)
   const [country, setCountry] = useState("US");
-  const [selectedState, setSelectedState] = useState("IL");
+  const [selectedStates, setSelectedStates] = useState<string[]>(["IL"]);
+  const [stateSearch, setStateSearch] = useState("");
+  const [isLocationMenuOpen, setIsLocationMenuOpen] = useState(false);
   const [city, setCity] = useState("");
   const [postalCode, setPostalCode] = useState("");
   const [officeSize, setOfficeSize] = useState<"any" | "solo" | "small" | "medium" | "enterprise">(
     "any"
   );
+
+  // Results limit & All Available toggle
+  const [limitInput, setLimitInput] = useState("25");
+  const [allAvailable, setAllAvailable] = useState(false);
+
+  // Priority, new-clinic & corporate chain filters
   const [priorityMode, setPriorityMode] = useState<"new_direct" | "balanced" | "enterprise">(
     "new_direct"
   );
-  const [limit, setLimit] = useState(25);
+  const [lineFilter, setLineFilter] = useState<"any" | "direct_local" | "new_small_direct">("any");
+  const [maxReviewsOption, setMaxReviewsOption] = useState<string>("any");
+  const [excludeChains, setExcludeChains] = useState(true);
+  const [customExcludedBrands, setCustomExcludedBrands] = useState(DEFAULT_EXCLUDED_BRANDS_TEXT);
+  const [showBrandEditor, setShowBrandEditor] = useState(false);
+  const [dedupeSharedDirectors, setDedupeSharedDirectors] = useState(false);
 
+  // Sources
   const [scrapeGoogleMaps, setScrapeGoogleMaps] = useState(true);
   const [scrapeNpi, setScrapeNpi] = useState(cmsNpiActive);
   const [scrapeOnsite, setScrapeOnsite] = useState(true);
   const [crossReferenceAi, setCrossReferenceAi] = useState(true);
 
-  React.useEffect(() => {
+  useEffect(() => {
     setScrapeNpi(cmsNpiActive);
   }, [cmsNpiActive]);
+
+  const categoryBoxRef = useRef<HTMLDivElement | null>(null);
+  const locationBoxRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const onDocMouseDown = (evt: MouseEvent) => {
+      if (categoryBoxRef.current && !categoryBoxRef.current.contains(evt.target as Node)) {
+        setIsCategoryMenuOpen(false);
+      }
+      if (locationBoxRef.current && !locationBoxRef.current.contains(evt.target as Node)) {
+        setIsLocationMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocMouseDown);
+    return () => document.removeEventListener("mousedown", onDocMouseDown);
+  }, []);
 
   const batchZipCount = postalCode
     .split(/[,;]+/)
@@ -87,6 +172,16 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
 
   const [isExtracting, setIsExtracting] = useState(false);
   const [liveCounters, setLiveCounters] = useState<LiveCounters | null>(null);
+  const [stopSummary, setStopSummary] = useState<{
+    stage: string;
+    mapsFound: number;
+    nppesFound: number;
+    sitesChecked: number;
+    sitesTotal: number;
+  } | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const stoppedByUserRef = useRef(false);
+
   const [completedJob, setCompletedJob] = useState<{
     count: number;
     title: string;
@@ -96,11 +191,24 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
     duplicatesRemoved: number;
     emailsFound: number;
     aiModelUsed: string;
+    warnings: string[];
     leads: Practice[];
   } | null>(null);
 
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
+
   const countryMeta = getCountryMeta(country);
-  const regionOptions = getRegionsForCountry(country);
+  const allRegionOptions = getRegionsForCountry(country);
+  const selectableRegions = allRegionOptions.filter((r) => r.code !== "ALL");
+  const isAllStatesSelected =
+    selectedStates.includes("ALL") ||
+    selectedStates.length === 0 ||
+    (selectableRegions.length > 0 && selectedStates.length >= selectableRegions.length);
+
   const activeSourcesCount = [
     scrapeGoogleMaps,
     scrapeNpi,
@@ -108,16 +216,118 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
     crossReferenceAi,
   ].filter(Boolean).length;
 
+  const resolveEffectiveLimit = (): number => {
+    if (allAvailable) return 500;
+    const parsed = Number.parseInt(limitInput, 10);
+    if (Number.isNaN(parsed)) return 25;
+    return Math.min(500, Math.max(1, parsed));
+  };
+
   const handleCountryChange = (nextCountry: string) => {
     setCountry(nextCountry);
     const meta = getCountryMeta(nextCountry);
-    setSelectedState(meta.defaultRegion);
+    setSelectedStates([meta.defaultRegion]);
+  };
+
+  const toggleCategory = (cat: string) => {
+    setSelectedCategories((prev) => {
+      if (prev.includes(cat)) {
+        const next = prev.filter((c) => c !== cat);
+        return next.length > 0 ? next : [cat];
+      }
+      return [...prev, cat];
+    });
+  };
+
+  const addCustomCategory = () => {
+    const clean = customKeywordInput.trim();
+    if (!clean) return;
+    setSelectedCategories((prev) => (prev.includes(clean) ? prev : [...prev, clean]));
+    setCustomKeywordInput("");
+  };
+
+  const toggleStateCode = (code: string) => {
+    setSelectedStates((prev) => {
+      const cleaned = prev.filter((s) => s !== "ALL");
+      if (cleaned.includes(code)) {
+        const next = cleaned.filter((s) => s !== code);
+        return next;
+      }
+      return [...cleaned, code];
+    });
+  };
+
+  const handleSelectAllStates = () => {
+    if (isAllStatesSelected) {
+      setSelectedStates([countryMeta.defaultRegion]);
+    } else {
+      setSelectedStates(["ALL"]);
+    }
+  };
+
+  const formatStatesButtonLabel = () => {
+    if (country === "ALL") return "All countries";
+    if (isAllStatesSelected) {
+      return `All ${country} ${countryMeta.regionLabel.toLowerCase()}s (${selectableRegions.length || 1})`;
+    }
+    if (selectedStates.length <= 2) {
+      return selectedStates
+        .map((c) => allRegionOptions.find((r) => r.code === c)?.name || c)
+        .join(", ");
+    }
+    return `${selectedStates.slice(0, 2).join(", ")} +${selectedStates.length - 2} more`;
+  };
+
+  const handleStopSearch = () => {
+    stoppedByUserRef.current = true;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setIsExtracting(false);
+    setStopSummary(
+      liveCounters
+        ? {
+            stage: liveCounters.stage,
+            mapsFound: liveCounters.mapsFound,
+            nppesFound: liveCounters.nppesFound,
+            sitesChecked: liveCounters.sitesChecked,
+            sitesTotal: liveCounters.sitesTotal,
+          }
+        : {
+            stage: "Cancelled by user",
+            mapsFound: 0,
+            nppesFound: 0,
+            sitesChecked: 0,
+            sitesTotal: 0,
+          }
+    );
   };
 
   const runSearch = async (forceRefresh: boolean) => {
     if (activeSourcesCount === 0) return;
 
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    stoppedByUserRef.current = false;
+
+    const effectiveLimit = resolveEffectiveLimit();
+    if (!allAvailable) {
+      setLimitInput(String(effectiveLimit));
+    }
+
+    const categoriesPayload =
+      selectedCategories.length > 0 ? selectedCategories : ["Cardiology"];
+    const statesPayload = isAllStatesSelected ? ["ALL"] : selectedStates;
+    const maxReviewsNum = maxReviewsOption === "any" ? null : Number(maxReviewsOption);
+    const parsedExcludedBrands = customExcludedBrands
+      .split(/[,;]+/)
+      .map((b) => b.trim())
+      .filter(Boolean);
+
     const startedAt = performance.now();
+    setStopSummary(null);
+    setIsCategoryMenuOpen(false);
+    setIsLocationMenuOpen(false);
     setIsExtracting(true);
     setLiveCounters({
       stage: forceRefresh ? "Revalidating sources..." : "Checking cache & sources...",
@@ -130,9 +340,8 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
       dupesRemoved: 0,
     });
 
-    const effectiveCategory = customKeyword.trim() || category;
-
     const handleProgress = (evt: DiscoveryProgressEvent) => {
+      if (controller.signal.aborted) return;
       setLiveCounters((prev) => {
         const base = prev || {
           stage: "Running...",
@@ -188,14 +397,22 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
     try {
       const apiResponse = await discoverAllSourceLeadsStream(
         {
-          category: effectiveCategory,
+          category: categoriesPayload[0],
+          categories: categoriesPayload,
           country,
-          state: selectedState,
+          state: statesPayload[0],
+          states: statesPayload,
           city: city.trim() || undefined,
           postal_code: postalCode.trim() || undefined,
           office_size: officeSize,
           priority_mode: priorityMode,
-          limit,
+          limit: effectiveLimit,
+          all_available: allAvailable,
+          max_reviews: maxReviewsNum,
+          line_filter: lineFilter,
+          exclude_chains: excludeChains,
+          excluded_brands: excludeChains ? parsedExcludedBrands : [],
+          dedupe_shared_directors: dedupeSharedDirectors,
           force_refresh: forceRefresh,
           sources: {
             npi: scrapeNpi,
@@ -208,8 +425,13 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
           },
           api_overrides: apiOverrides,
         },
-        handleProgress
+        handleProgress,
+        { signal: controller.signal }
       );
+
+      if (controller.signal.aborted || stoppedByUserRef.current) {
+        return;
+      }
 
       const elapsedSec = ((performance.now() - startedAt) / 1000).toFixed(1);
       onExtractionComplete(apiResponse);
@@ -222,14 +444,34 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
         duplicatesRemoved: apiResponse.duplicates_removed,
         emailsFound: apiResponse.emails_found,
         aiModelUsed: apiResponse.ai_model_used,
+        warnings: apiResponse.warnings || [],
         leads: apiResponse.items,
       });
-    } catch {
+    } catch (err) {
+      if (
+        stoppedByUserRef.current ||
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return;
+      }
       alert("Search failed. Check that the backend server is running.");
     } finally {
-      setIsExtracting(false);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+        setIsExtracting(false);
+      }
     }
   };
+
+  const filteredCatalog = CATEGORY_CATALOG.filter((c) =>
+    c.toLowerCase().includes(categorySearch.trim().toLowerCase())
+  );
+  const filteredRegions = selectableRegions.filter(
+    (r) =>
+      r.name.toLowerCase().includes(stateSearch.trim().toLowerCase()) ||
+      r.code.toLowerCase().includes(stateSearch.trim().toLowerCase())
+  );
 
   return (
     <div className="space-y-5 max-w-6xl">
@@ -238,8 +480,8 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-zinc-900">Search practices</h1>
           <p className="mt-1 text-[13px] text-zinc-500">
-            Filter by country, state, specialty, ZIP/area code, and office size. Cached queries
-            skip repeat scraping until you revalidate.
+            Target newly opened &amp; independent clinics across multi-state locations, filter out
+            corporate chains, and verify direct lines via CMS NPPES + Google Maps.
           </p>
         </div>
 
@@ -252,7 +494,7 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
         </button>
       </div>
 
-      {/* Search Form */}
+      {/* Outscraper-style Search Builder */}
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -260,47 +502,190 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
         }}
         className="rounded-lg border border-zinc-200 bg-white p-5 space-y-4"
       >
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-xs text-zinc-500 mr-1">Common:</span>
-          {SPECIALTY_PRESETS.map((preset) => {
-            const isSelected = category === preset && !customKeyword;
-            return (
+        {/* Row 1: Categories Multi-Select + Quick Try Links */}
+        <div className="space-y-1.5" ref={categoryBoxRef}>
+          <div className="flex items-center justify-between">
+            <label className="block text-xs font-medium text-zinc-700">
+              Categories / Specialties
+            </label>
+            <span className="text-[11px] text-zinc-400">
+              {selectedCategories.length} selected (max 4 fanned out per run)
+            </span>
+          </div>
+
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setIsCategoryMenuOpen((v) => !v);
+                setIsLocationMenuOpen(false);
+              }}
+              aria-label="Select or enter categories"
+              className="w-full rounded-md border border-zinc-300 bg-white px-3 py-2 text-left text-[13px] text-zinc-900 flex items-center justify-between gap-2 hover:border-zinc-400 focus:border-zinc-900 focus:outline-none"
+            >
+              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                {selectedCategories.map((cat) => (
+                  <span
+                    key={cat}
+                    className="inline-flex items-center gap-1 rounded bg-zinc-100 border border-zinc-200 px-2 py-0.5 text-xs font-medium text-zinc-800"
+                  >
+                    <span>{cat}</span>
+                    {selectedCategories.length > 1 && (
+                      <span
+                        role="button"
+                        tabIndex={0}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleCategory(cat);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.stopPropagation();
+                            toggleCategory(cat);
+                          }
+                        }}
+                        className="text-zinc-400 hover:text-zinc-800 cursor-pointer"
+                        aria-label={`Remove ${cat}`}
+                      >
+                        <X className="h-3 w-3" />
+                      </span>
+                    )}
+                  </span>
+                ))}
+              </div>
+              <ChevronDown className="h-4 w-4 text-zinc-400 shrink-0" />
+            </button>
+
+            {isCategoryMenuOpen && (
+              <div className="absolute left-0 right-0 z-30 mt-1 rounded-md border border-zinc-200 bg-white shadow-lg overflow-hidden">
+                <div className="grid grid-cols-2 border-b border-zinc-200 text-xs font-medium">
+                  <button
+                    type="button"
+                    onClick={() => setCategoryTab("categories")}
+                    className={`py-2 text-center border-b-2 transition-colors ${
+                      categoryTab === "categories"
+                        ? "border-zinc-900 text-zinc-900 bg-zinc-50/70"
+                        : "border-transparent text-zinc-500 hover:text-zinc-800"
+                    }`}
+                  >
+                    Categories
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCategoryTab("groups")}
+                    className={`py-2 text-center border-b-2 transition-colors ${
+                      categoryTab === "groups"
+                        ? "border-zinc-900 text-zinc-900 bg-zinc-50/70"
+                        : "border-transparent text-zinc-500 hover:text-zinc-800"
+                    }`}
+                  >
+                    Groups
+                  </button>
+                </div>
+
+                {categoryTab === "categories" ? (
+                  <div className="p-2.5 space-y-2">
+                    <div className="flex items-center gap-2">
+                      <div className="relative flex-1">
+                        <Search className="absolute left-2.5 top-2 h-3.5 w-3.5 text-zinc-400" />
+                        <input
+                          type="text"
+                          value={categorySearch}
+                          onChange={(e) => setCategorySearch(e.target.value)}
+                          placeholder="Search specialties..."
+                          className="w-full rounded border border-zinc-200 py-1.5 pl-8 pr-2 text-xs text-zinc-900 focus:border-zinc-900 focus:outline-none"
+                        />
+                      </div>
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="text"
+                          value={customKeywordInput}
+                          onChange={(e) => setCustomKeywordInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              addCustomCategory();
+                            }
+                          }}
+                          placeholder="Add custom..."
+                          className="w-32 rounded border border-zinc-200 py-1.5 px-2 text-xs text-zinc-900 focus:border-zinc-900 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={addCustomCategory}
+                          className="rounded border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100"
+                        >
+                          Add
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="max-h-48 overflow-y-auto divide-y divide-zinc-100">
+                      {filteredCatalog.map((cat) => {
+                        const checked = selectedCategories.includes(cat);
+                        return (
+                          <label
+                            key={cat}
+                            className="flex items-center space-x-2.5 px-2 py-1.5 text-xs text-zinc-800 hover:bg-zinc-50 cursor-pointer"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleCategory(cat)}
+                              className="rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900"
+                            />
+                            <span>{cat}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="p-2.5 space-y-1.5 max-h-56 overflow-y-auto">
+                    {CATEGORY_GROUPS.map((grp) => (
+                      <button
+                        key={grp.name}
+                        type="button"
+                        onClick={() => {
+                          setSelectedCategories(grp.items);
+                          setIsCategoryMenuOpen(false);
+                        }}
+                        className="w-full rounded-md border border-zinc-200 px-3 py-2 text-left hover:bg-zinc-50 transition"
+                      >
+                        <div className="text-xs font-medium text-zinc-900">{grp.name}</div>
+                        <div className="text-[11px] text-zinc-500 mt-0.5">
+                          {grp.items.join(", ")}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-500">
+            <span>Try:</span>
+            {QUICK_TRY_SPECIALTIES.map((preset) => (
               <button
                 key={preset}
                 type="button"
-                onClick={() => {
-                  setCategory(preset);
-                  setCustomKeyword("");
-                }}
-                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
-                  isSelected
-                    ? "bg-zinc-900 text-white"
-                    : "bg-zinc-100 text-zinc-600 hover:bg-zinc-200/70 hover:text-zinc-900"
+                onClick={() => setSelectedCategories([preset])}
+                className={`underline underline-offset-2 transition-colors ${
+                  selectedCategories.length === 1 && selectedCategories[0] === preset
+                    ? "text-zinc-900 font-medium decoration-zinc-900"
+                    : "text-zinc-600 hover:text-zinc-900 decoration-zinc-300"
                 }`}
               >
                 {preset}
               </button>
-            );
-          })}
+            ))}
+          </div>
         </div>
 
-        {/* Country -> State -> City -> ZIP -> Size -> Specialty */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
-          <div>
-            <label className="block text-xs font-medium text-zinc-700 mb-1">Specialty</label>
-            <div className="relative">
-              <Search className="absolute left-2.5 top-2.5 h-3.5 w-3.5 text-zinc-400" />
-              <input
-                type="text"
-                placeholder={category}
-                value={customKeyword}
-                onChange={(e) => setCustomKeyword(e.target.value)}
-                className="w-full rounded-md border border-zinc-300 bg-white py-1.5 pl-8 pr-2.5 text-[13px] text-zinc-900 placeholder-zinc-400 focus:border-zinc-900 focus:outline-none"
-              />
-            </div>
-          </div>
-
-          <div>
+        {/* Row 2: Locations (Country + Multi-State Selector + Cities + ZIPs + Office Size) */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3" ref={locationBoxRef}>
+          <div className="lg:col-span-3">
             <label className="block text-xs font-medium text-zinc-700 mb-1">Country</label>
             <select
               value={country}
@@ -315,35 +700,97 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
             </select>
           </div>
 
-          <div>
+          <div className="lg:col-span-3 relative">
             <label className="block text-xs font-medium text-zinc-700 mb-1">
-              {countryMeta.regionLabel}
+              {countryMeta.regionLabel}s
             </label>
-            <select
-              value={selectedState}
-              onChange={(e) => setSelectedState(e.target.value)}
-              className="w-full rounded-md border border-zinc-300 bg-white py-1.5 px-2.5 text-[13px] text-zinc-900 focus:border-zinc-900 focus:outline-none"
+            <button
+              type="button"
+              onClick={() => {
+                setIsLocationMenuOpen((v) => !v);
+                setIsCategoryMenuOpen(false);
+              }}
+              aria-label="Select states or regions"
+              className="w-full rounded-md border border-zinc-300 bg-white py-1.5 px-2.5 text-left text-[13px] text-zinc-900 flex items-center justify-between hover:border-zinc-400 focus:border-zinc-900 focus:outline-none"
             >
-              {regionOptions.map((st) => (
-                <option key={st.code} value={st.code}>
-                  {st.name}
-                </option>
-              ))}
-            </select>
+              <span className="truncate">{formatStatesButtonLabel()}</span>
+              <ChevronDown className="h-3.5 w-3.5 text-zinc-400 shrink-0 ml-1" />
+            </button>
+
+            {isLocationMenuOpen && country !== "ALL" && (
+              <div className="absolute left-0 right-0 sm:min-w-[260px] z-30 mt-1 rounded-md border border-zinc-200 bg-white shadow-lg p-2 space-y-2">
+                <div className="relative">
+                  <Search className="absolute left-2 top-2 h-3.5 w-3.5 text-zinc-400" />
+                  <input
+                    type="text"
+                    value={stateSearch}
+                    onChange={(e) => setStateSearch(e.target.value)}
+                    placeholder={`Filter ${countryMeta.regionLabel.toLowerCase()}s...`}
+                    className="w-full rounded border border-zinc-200 py-1.5 pl-7 pr-2 text-xs text-zinc-900 focus:border-zinc-900 focus:outline-none"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between border-b border-zinc-100 pb-1.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={handleSelectAllStates}
+                    className="font-medium text-zinc-800 hover:underline inline-flex items-center gap-1"
+                  >
+                    {isAllStatesSelected && <Check className="h-3 w-3 text-zinc-900" />}
+                    <span>{isAllStatesSelected ? "Unselect all" : "Select All"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedStates([countryMeta.defaultRegion])}
+                    className="text-zinc-500 hover:text-zinc-800"
+                  >
+                    Reset
+                  </button>
+                </div>
+
+                <div className="max-h-52 overflow-y-auto space-y-0.5">
+                  {filteredRegions.map((st) => {
+                    const checked = isAllStatesSelected || selectedStates.includes(st.code);
+                    return (
+                      <label
+                        key={st.code}
+                        className="flex items-center space-x-2 px-1.5 py-1 rounded text-xs text-zinc-800 hover:bg-zinc-50 cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => {
+                            if (isAllStatesSelected) {
+                              setSelectedStates([st.code]);
+                            } else {
+                              toggleStateCode(st.code);
+                            }
+                          }}
+                          className="rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900"
+                        />
+                        <span>{st.name}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
-          <div>
+          <div className="lg:col-span-2">
             <label className="block text-xs font-medium text-zinc-700 mb-1">City / cities</label>
             <input
               type="text"
-              placeholder={country === "CA" ? "Toronto or Toronto, Ottawa" : "Chicago or Chicago, Evanston"}
+              placeholder={
+                country === "CA" ? "Toronto or Toronto, Ottawa" : "Chicago or Chicago, Evanston"
+              }
               value={city}
               onChange={(e) => setCity(e.target.value)}
               className="w-full rounded-md border border-zinc-300 bg-white py-1.5 px-2.5 text-[13px] text-zinc-900 placeholder-zinc-400 focus:border-zinc-900 focus:outline-none"
             />
           </div>
 
-          <div>
+          <div className="lg:col-span-2">
             <label className="block text-xs font-medium text-zinc-700 mb-1">
               ZIP / postal batch
             </label>
@@ -357,7 +804,7 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
             />
           </div>
 
-          <div>
+          <div className="lg:col-span-2">
             <label className="block text-xs font-medium text-zinc-700 mb-1">Office size</label>
             <select
               value={officeSize}
@@ -373,8 +820,114 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
           </div>
         </div>
 
+        {/* Row 3: Maximum Results Limit, All Available, & New-Clinic / Chain Filters */}
+        <div className="rounded-md border border-zinc-200 bg-zinc-50/70 px-3.5 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3 text-xs">
+            <div className="flex items-center space-x-2">
+              <label className="font-medium text-zinc-700" htmlFor="max-results-input">
+                Max results
+              </label>
+              <input
+                id="max-results-input"
+                type="number"
+                min={1}
+                max={500}
+                step={1}
+                disabled={allAvailable}
+                value={allAvailable ? "500" : limitInput}
+                onChange={(e) => setLimitInput(e.target.value)}
+                onBlur={() => setLimitInput(String(resolveEffectiveLimit()))}
+                className="w-20 rounded border border-zinc-300 bg-white px-2 py-1 text-xs font-medium text-zinc-900 tabular-nums disabled:bg-zinc-100 disabled:text-zinc-400 focus:border-zinc-900 focus:outline-none"
+              />
+              <label className="inline-flex items-center space-x-1.5 cursor-pointer text-zinc-700">
+                <input
+                  type="checkbox"
+                  checked={allAvailable}
+                  onChange={(e) => setAllAvailable(e.target.checked)}
+                  className="rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900"
+                />
+                <span>All available</span>
+              </label>
+            </div>
+
+            <span className="hidden sm:inline text-zinc-300">|</span>
+
+            <select
+              value={maxReviewsOption}
+              onChange={(e) => setMaxReviewsOption(e.target.value)}
+              aria-label="Maximum Google reviews"
+              className="rounded border border-zinc-300 bg-white py-1 px-2 text-xs font-medium text-zinc-700"
+            >
+              <option value="any">Reviews: Any</option>
+              <option value="0">Reviews: 0 / None</option>
+              <option value="10">Reviews: &le; 10</option>
+              <option value="20">Reviews: &le; 20 (Newer)</option>
+              <option value="50">Reviews: &le; 50</option>
+            </select>
+
+            <select
+              value={lineFilter}
+              onChange={(e) => setLineFilter(e.target.value as any)}
+              aria-label="Phone connectivity filter"
+              className="rounded border border-zinc-300 bg-white py-1 px-2 text-xs font-medium text-zinc-700"
+            >
+              <option value="any">Lines: All</option>
+              <option value="direct_local">Lines: Direct local only</option>
+              <option value="new_small_direct">Lines: New / small + direct</option>
+            </select>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 text-xs text-zinc-700">
+            <label className="inline-flex items-center space-x-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={excludeChains}
+                onChange={(e) => setExcludeChains(e.target.checked)}
+                className="rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900"
+              />
+              <ShieldBan className="h-3.5 w-3.5 text-zinc-500" />
+              <span>Exclude chains</span>
+            </label>
+            {excludeChains && (
+              <button
+                type="button"
+                onClick={() => setShowBrandEditor((v) => !v)}
+                className="text-[11px] text-zinc-500 hover:text-zinc-900 underline decoration-zinc-300"
+              >
+                {showBrandEditor ? "Hide brands" : "Edit brands"}
+              </button>
+            )}
+
+            <label
+              className="inline-flex items-center space-x-1.5 cursor-pointer"
+              title="Collapse multiple branches sharing the same authorized medical director & city/domain"
+            >
+              <input
+                type="checkbox"
+                checked={dedupeSharedDirectors}
+                onChange={(e) => setDedupeSharedDirectors(e.target.checked)}
+                className="rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900"
+              />
+              <span>Collapse shared directors</span>
+            </label>
+          </div>
+        </div>
+
+        {excludeChains && showBrandEditor && (
+          <div className="rounded-md border border-zinc-200 bg-white px-3 py-2 flex flex-col sm:flex-row sm:items-center gap-2 text-xs">
+            <span className="font-medium text-zinc-700 shrink-0">Excluded chain keywords:</span>
+            <input
+              type="text"
+              value={customExcludedBrands}
+              onChange={(e) => setCustomExcludedBrands(e.target.value)}
+              placeholder="Concentra, GoHealth, CityMD, FastMed, AFC, Advocate, OSF..."
+              className="flex-1 rounded border border-zinc-300 px-2 py-1 text-xs text-zinc-800 focus:border-zinc-900 focus:outline-none"
+            />
+          </div>
+        )}
+
         {/* Footer Controls */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pt-3 border-t border-zinc-100">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pt-2 border-t border-zinc-100">
           <div className="flex flex-wrap items-center gap-4 text-xs text-zinc-700">
             <label className="inline-flex items-center space-x-1.5 cursor-pointer">
               <input
@@ -440,7 +993,7 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
             </label>
           </div>
 
-          <div className="flex items-center space-x-2">
+          <div className="flex flex-wrap items-center gap-2">
             {batchTargetCount > 1 && (
               <span className="rounded bg-zinc-100 border border-zinc-200 px-2 py-1 text-[11px] font-medium text-zinc-700 tabular-nums">
                 Batch: {batchTargetCount} targets
@@ -457,24 +1010,34 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
               <option value="enterprise">Priority: Large groups</option>
             </select>
 
-            <select
-              value={limit}
-              onChange={(e) => setLimit(Number(e.target.value))}
-              aria-label="Result limit"
-              className="rounded-md border border-zinc-300 bg-white py-1.5 px-2.5 text-xs font-medium text-zinc-700"
-            >
-              <option value={10}>10 rows</option>
-              <option value={25}>25 rows</option>
-              <option value={50}>50 rows</option>
-            </select>
-
-            <button
-              type="submit"
-              disabled={isExtracting || activeSourcesCount === 0}
-              className="rounded-md bg-zinc-900 px-4 py-1.5 text-xs font-medium text-white hover:bg-zinc-800 disabled:opacity-50 transition-colors"
-            >
-              {isExtracting ? "Scraping..." : "Search"}
-            </button>
+            {isExtracting ? (
+              <>
+                <button
+                  type="button"
+                  disabled
+                  className="rounded-md bg-zinc-200 px-3 py-1.5 text-xs font-medium text-zinc-600 cursor-not-allowed"
+                >
+                  Scraping...
+                </button>
+                <button
+                  type="button"
+                  onClick={handleStopSearch}
+                  aria-label="Stop scraping"
+                  className="inline-flex items-center space-x-1.5 rounded-md bg-rose-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-rose-700 transition-colors"
+                >
+                  <Square className="h-3 w-3 fill-current" />
+                  <span>Stop</span>
+                </button>
+              </>
+            ) : (
+              <button
+                type="submit"
+                disabled={activeSourcesCount === 0}
+                className="rounded-md bg-zinc-900 px-4 py-1.5 text-xs font-medium text-white hover:bg-zinc-800 disabled:opacity-50 transition-colors"
+              >
+                Search
+              </button>
+            )}
           </div>
         </div>
 
@@ -504,7 +1067,36 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
               <span>
                 Dupes removed: <strong className="text-zinc-900">{liveCounters.dupesRemoved}</strong>
               </span>
+              <button
+                type="button"
+                onClick={handleStopSearch}
+                className="inline-flex items-center space-x-1 rounded border border-rose-200 bg-white px-2 py-0.5 text-[11px] font-medium text-rose-700 hover:bg-rose-50"
+              >
+                <Square className="h-2.5 w-2.5 fill-current" />
+                <span>Stop</span>
+              </button>
             </div>
+          </div>
+        )}
+
+        {!isExtracting && stopSummary && (
+          <div className="rounded-md border border-amber-200 bg-amber-50/70 px-3.5 py-2 flex items-center justify-between gap-2 text-xs text-amber-900">
+            <div className="flex flex-wrap items-center gap-2 tabular-nums">
+              <span className="font-medium">Scraping stopped</span>
+              <span className="text-amber-700">
+                ({stopSummary.stage} &middot; Maps: {stopSummary.mapsFound} &middot; NPPES:{" "}
+                {stopSummary.nppesFound} &middot; Sites: {stopSummary.sitesChecked}/
+                {stopSummary.sitesTotal})
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setStopSummary(null)}
+              aria-label="Dismiss stop notice"
+              className="text-amber-700 hover:text-amber-900"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
           </div>
         )}
       </form>
@@ -561,6 +1153,12 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
             </div>
           </div>
 
+          {completedJob.warnings && completedJob.warnings.length > 0 && (
+            <div className="border-b border-amber-200 bg-amber-50/70 px-4 py-2 text-[11px] text-amber-800">
+              {completedJob.warnings.join(" ")}
+            </div>
+          )}
+
           <div className="overflow-x-auto">
             <table className="min-w-full divide-y divide-zinc-200 text-left text-xs">
               <thead className="bg-zinc-50/50 text-[11px] font-medium uppercase tracking-wider text-zinc-500">
@@ -568,9 +1166,9 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
                   <th className="px-4 py-2.5">Facility</th>
                   <th className="px-4 py-2.5">Provider</th>
                   <th className="px-4 py-2.5">Phone &amp; Email</th>
-                  <th className="px-4 py-2.5">Address</th>
+                  <th className="px-4 py-2.5">Address &amp; Signals</th>
                   <th className="px-4 py-2.5">Users</th>
-                  <th className="px-4 py-2.5">Rating</th>
+                  <th className="px-4 py-2.5">Reviews</th>
                   <th className="px-4 py-2.5">Score</th>
                 </tr>
               </thead>
@@ -585,11 +1183,38 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span>{lead.facility_name || lead.name}</span>
                         {lead.is_newly_opened && (
-                          <span className="rounded bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
+                          <span
+                            title={
+                              lead.enumeration_date
+                                ? `NPI enumerated ${lead.enumeration_date}`
+                                : "Newly opened clinic signal"
+                            }
+                            className="rounded bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700"
+                          >
                             New
                           </span>
                         )}
+                        {lead.website_footprint === "none" && (
+                          <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[10px] text-zinc-500">
+                            No site
+                          </span>
+                        )}
+                        {lead.website_footprint === "minimal_booking" && (
+                          <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] text-amber-700">
+                            Minimal site
+                          </span>
+                        )}
                       </div>
+                      {lead.enumeration_date && (
+                        <div className="text-[10px] font-normal text-zinc-400 mt-0.5">
+                          NPI {lead.enumeration_date}
+                        </div>
+                      )}
+                      {lead.domain_registered_date && (
+                        <div className="text-[10px] font-normal text-zinc-400 mt-0.5">
+                          Domain {lead.domain_registered_date.slice(0, 4)}
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-2.5 text-zinc-600">{lead.provider_name || "—"}</td>
                     <td className="px-4 py-2.5 text-zinc-700">
@@ -627,15 +1252,28 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
                       )}
                     </td>
                     <td className="px-4 py-2.5 text-zinc-600">
-                      {lead.address || `${lead.city}, ${lead.state}`}
+                      <div>{lead.address || `${lead.city}, ${lead.state}`}</div>
+                      <div className="flex flex-wrap gap-2 text-[10px] text-zinc-400">
+                        {(lead.address_provider_density ?? 1) > 1 && (
+                          <span>{lead.address_provider_density} at addr</span>
+                        )}
+                        {(lead.shared_director_count ?? 1) > 1 && (
+                          <span className="text-amber-700">
+                            Director x{lead.shared_director_count}
+                          </span>
+                        )}
+                        {lead.booking_cta_found && <span>Booking CTA</span>}
+                      </div>
                     </td>
                     <td className="px-4 py-2.5 text-zinc-700 tabular-nums">
                       {lead.users_count ?? lead.provider_count ?? 1}
                     </td>
                     <td className="px-4 py-2.5 text-zinc-700 tabular-nums whitespace-nowrap">
                       {lead.google_rating
-                        ? `${lead.google_rating} (${lead.google_reviews_count || 0})`
-                        : "—"}
+                        ? `${lead.google_rating} (${lead.google_reviews_count ?? 0})`
+                        : lead.google_reviews_count === 0
+                          ? "0 reviews"
+                          : "No rating"}
                     </td>
                     <td className="px-4 py-2.5 text-zinc-900 font-medium tabular-nums">
                       {Math.round(lead.lead_score ?? 80)}

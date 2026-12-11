@@ -1,15 +1,17 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { X, ExternalLink, RefreshCw, Send, Check } from "lucide-react";
+import { X, ExternalLink, RefreshCw, Send, Check, Globe } from "lucide-react";
 import {
   Practice,
   PracticeEnrichment,
   RuntimeApiOverrides,
+  DeepInspectResult,
   fetchPracticeEnrichment,
   calculatePracticeScore,
   syncLeadToCRM,
   crossReferenceLead,
+  deepInspectLeadSite,
   AICrossReferenceResult,
 } from "../lib/api";
 
@@ -35,15 +37,19 @@ export const LeadDetailPanel: React.FC<LeadDetailPanelProps> = ({
   );
   const [isCrossReferencing, setIsCrossReferencing] = useState(false);
   const [crossRefResult, setCrossRefResult] = useState<AICrossReferenceResult | null>(null);
+  const [isInspectingSite, setIsInspectingSite] = useState(false);
+  const [inspectResult, setInspectResult] = useState<DeepInspectResult | null>(null);
 
   useEffect(() => {
     if (!practice) {
       setEnrichment(null);
       setCrossRefResult(null);
+      setInspectResult(null);
       setCrmSuccessMsg(null);
       return;
     }
     setCrossRefResult(null);
+    setInspectResult(null);
     setCrmSuccessMsg(null);
     let isMounted = true;
 
@@ -146,6 +152,30 @@ export const LeadDetailPanel: React.FC<LeadDetailPanelProps> = ({
     }
   };
 
+  const handleDeepInspect = async () => {
+    if (!practice?.website_url) return;
+    setIsInspectingSite(true);
+    try {
+      const res = await deepInspectLeadSite(practice.website_url);
+      setInspectResult(res);
+      onScoreUpdated({
+        ...practice,
+        primary_email: res.email || practice.primary_email,
+        emails: res.emails.length > 0 ? res.emails : practice.emails,
+        email_mx_valid:
+          res.email_mx_valid !== undefined ? res.email_mx_valid : practice.email_mx_valid,
+        site_status: res.site_status,
+        page_title: res.page_title || practice.page_title,
+        booking_cta_found: res.booking_cta_found || practice.booking_cta_found,
+        users_count: Math.max(practice.users_count ?? 1, res.estimated_providers_onsite || 1),
+      });
+    } catch {
+      alert("Site inspection request failed.");
+    } finally {
+      setIsInspectingSite(false);
+    }
+  };
+
   const score = enrichment?.score ?? practice.lead_score ?? 75;
   const users = practice.users_count ?? enrichment?.provider_count ?? practice.provider_count ?? 1;
   const fullAddr =
@@ -211,6 +241,18 @@ export const LeadDetailPanel: React.FC<LeadDetailPanelProps> = ({
                   </>
                 )}
 
+                {practice.domain_registered_date && (
+                  <>
+                    <span className="text-zinc-500">Domain age</span>
+                    <span className="col-span-2 text-zinc-900 tabular-nums">
+                      {practice.domain_registered_date}
+                      {typeof practice.domain_age_days === "number"
+                        ? ` (${practice.domain_age_days} days)`
+                        : ""}
+                    </span>
+                  </>
+                )}
+
                 {practice.priority_reasons && practice.priority_reasons.length > 0 && (
                   <>
                     <span className="text-zinc-500">Priority signals</span>
@@ -245,87 +287,157 @@ export const LeadDetailPanel: React.FC<LeadDetailPanelProps> = ({
                   )}
                 </span>
 
+                {practice.website_url && (
+                  <>
+                    <span className="text-zinc-500">Web footprint</span>
+                    <span className="col-span-2 text-zinc-700">
+                      {practice.website_footprint === "minimal_booking"
+                        ? "Minimal / booking-only link"
+                        : practice.website_footprint === "full_site"
+                          ? "Dedicated website"
+                          : "No live website"}
+                    </span>
+                  </>
+                )}
+
+                <span className="text-zinc-500">Address density</span>
+                <span className="col-span-2 text-zinc-700 tabular-nums">
+                  {practice.address_provider_density ?? 1}{" "}
+                  {(practice.address_provider_density ?? 1) === 1
+                    ? "provider at this street address"
+                    : "providers at this street address"}
+                  {(practice.shared_director_count ?? 1) > 1
+                    ? ` · Director across ${practice.shared_director_count} clinics`
+                    : ""}
+                  {practice.chain_matched ? ` · Chain: ${practice.chain_matched}` : ""}
+                </span>
+
+                {(practice.site_status && practice.site_status !== "no_site") && (
+                  <>
+                    <span className="text-zinc-500">Site pre-check</span>
+                    <span className="col-span-2 text-zinc-700">
+                      {practice.site_status}
+                      {practice.booking_cta_found ? " · Booking/contact CTA found" : ""}
+                      {practice.page_title ? ` · "${practice.page_title}"` : ""}
+                    </span>
+                  </>
+                )}
+
                 <span className="text-zinc-500">Google rating</span>
                 <span className="col-span-2 text-zinc-900 tabular-nums">
                   {practice.google_rating
-                    ? `${practice.google_rating} ★ (${practice.google_reviews_count || 0} reviews)`
-                    : "Not available"}
+                    ? `${practice.google_rating} ★ (${practice.google_reviews_count ?? 0} reviews)`
+                    : practice.google_reviews_count === 0
+                      ? "0 reviews (early clinic signal)"
+                      : "No rating yet (early clinic signal)"}
                 </span>
               </div>
 
               {/* External Profile Links */}
-              <div className="pt-2 border-t border-zinc-100 flex flex-wrap gap-3 text-[11px] font-medium text-zinc-600">
-                {practice.google_maps_url && (
-                  <a
-                    href={practice.google_maps_url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="hover:text-zinc-900 underline decoration-zinc-300"
+              <div className="pt-2 border-t border-zinc-100 flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium text-zinc-600">
+                <div className="flex flex-wrap gap-3">
+                  {practice.google_maps_url && (
+                    <a
+                      href={practice.google_maps_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="hover:text-zinc-900 underline decoration-zinc-300"
+                    >
+                      Google Maps
+                    </a>
+                  )}
+                  {practice.clinical_directories?.yelp_url && (
+                    <a
+                      href={practice.clinical_directories.yelp_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="hover:text-zinc-900 underline decoration-zinc-300"
+                    >
+                      Yelp
+                    </a>
+                  )}
+                  {practice.clinical_directories?.doximity_url && (
+                    <a
+                      href={practice.clinical_directories.doximity_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="hover:text-zinc-900 underline decoration-zinc-300"
+                    >
+                      Doximity
+                    </a>
+                  )}
+                  {practice.clinical_directories?.healthgrades_url && (
+                    <a
+                      href={practice.clinical_directories.healthgrades_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="hover:text-zinc-900 underline decoration-zinc-300"
+                    >
+                      Healthgrades
+                    </a>
+                  )}
+                  {practice.social_profiles?.linkedin && (
+                    <a
+                      href={practice.social_profiles.linkedin}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="hover:text-zinc-900 underline decoration-zinc-300"
+                    >
+                      LinkedIn
+                    </a>
+                  )}
+                  {practice.social_profiles?.facebook && (
+                    <a
+                      href={practice.social_profiles.facebook}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="hover:text-zinc-900 underline decoration-zinc-300"
+                    >
+                      Facebook
+                    </a>
+                  )}
+                  {practice.social_profiles?.instagram && (
+                    <a
+                      href={practice.social_profiles.instagram}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="hover:text-zinc-900 underline decoration-zinc-300"
+                    >
+                      Instagram
+                    </a>
+                  )}
+                </div>
+
+                {practice.website_url && (
+                  <button
+                    type="button"
+                    onClick={handleDeepInspect}
+                    disabled={isInspectingSite}
+                    className="inline-flex items-center space-x-1 rounded border border-zinc-200 bg-white px-2 py-1 text-[11px] font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
                   >
-                    Google Maps
-                  </a>
-                )}
-                {practice.clinical_directories?.yelp_url && (
-                  <a
-                    href={practice.clinical_directories.yelp_url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="hover:text-zinc-900 underline decoration-zinc-300"
-                  >
-                    Yelp
-                  </a>
-                )}
-                {practice.clinical_directories?.doximity_url && (
-                  <a
-                    href={practice.clinical_directories.doximity_url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="hover:text-zinc-900 underline decoration-zinc-300"
-                  >
-                    Doximity
-                  </a>
-                )}
-                {practice.clinical_directories?.healthgrades_url && (
-                  <a
-                    href={practice.clinical_directories.healthgrades_url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="hover:text-zinc-900 underline decoration-zinc-300"
-                  >
-                    Healthgrades
-                  </a>
-                )}
-                {practice.social_profiles?.linkedin && (
-                  <a
-                    href={practice.social_profiles.linkedin}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="hover:text-zinc-900 underline decoration-zinc-300"
-                  >
-                    LinkedIn
-                  </a>
-                )}
-                {practice.social_profiles?.facebook && (
-                  <a
-                    href={practice.social_profiles.facebook}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="hover:text-zinc-900 underline decoration-zinc-300"
-                  >
-                    Facebook
-                  </a>
-                )}
-                {practice.social_profiles?.instagram && (
-                  <a
-                    href={practice.social_profiles.instagram}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="hover:text-zinc-900 underline decoration-zinc-300"
-                  >
-                    Instagram
-                  </a>
+                    <Globe className={`h-3 w-3 ${isInspectingSite ? "animate-pulse" : ""}`} />
+                    <span>{isInspectingSite ? "Inspecting..." : "Inspect live site"}</span>
+                  </button>
                 )}
               </div>
+
+              {inspectResult && (
+                <div className="rounded border border-zinc-200 bg-zinc-50 p-2.5 text-[11px] space-y-1 text-zinc-700">
+                  <div className="flex items-center justify-between font-medium text-zinc-900">
+                    <span>Site inspection ({inspectResult.mode})</span>
+                    <span
+                      className={
+                        inspectResult.reachable ? "text-emerald-700" : "text-amber-700"
+                      }
+                    >
+                      {inspectResult.site_status}
+                    </span>
+                  </div>
+                  {inspectResult.page_title && <div>Title: {inspectResult.page_title}</div>}
+                  {inspectResult.email && <div>Email found: {inspectResult.email}</div>}
+                  <div className="text-zinc-500">{inspectResult.note}</div>
+                </div>
+              )}
             </div>
 
             {/* Verification Check */}

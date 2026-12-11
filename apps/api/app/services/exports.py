@@ -206,3 +206,119 @@ def generate_leads_excel(
     wb.save(output)
     output.seek(0)
     return output
+
+
+def generate_discovered_leads_excel(items: Sequence[dict]) -> io.BytesIO:
+    """Generate a formatted Excel workbook from discovered/saved lead dicts."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "LeadX Leads"
+
+    cols = [
+        "Facility Name",
+        "Provider / Official Name",
+        "Specialty",
+        "NPI",
+        "Enumeration / Opened Date",
+        "Domain Registered Date",
+        "Domain Age (Days)",
+        "Newly Opened",
+        "Phone",
+        "Line Type",
+        "Primary Email",
+        "MX Valid",
+        "Website",
+        "Website Footprint",
+        "Site Status",
+        "Page Title",
+        "Booking CTA",
+        "Address",
+        "City",
+        "State",
+        "ZIP",
+        "Country",
+        "Users / Providers",
+        "Address Density",
+        "Shared Director Clinics",
+        "Google Rating",
+        "Reviews Count",
+        "Priority Reasons",
+        "Lead Score",
+        "Match Confidence %",
+        "EHR Detected",
+        "Chain Flag",
+        "Outreach Status",
+        "Google Maps",
+        "LinkedIn",
+        "Yelp",
+        "Doximity",
+    ]
+    _style_header_row(ws, cols)
+
+    for item in items:
+        raw_ai = item.get("ai_verification")
+        ai_ver = raw_ai if isinstance(raw_ai, dict) else {}
+        raw_soc = item.get("social_profiles")
+        social = raw_soc if isinstance(raw_soc, dict) else {}
+        raw_dir = item.get("clinical_directories")
+        dirs = raw_dir if isinstance(raw_dir, dict) else {}
+        raw_tech = item.get("detected_technologies")
+        tech = raw_tech if isinstance(raw_tech, dict) else {}
+        ehr_list = item.get("detected_ehr") or tech.get("ehr") or []
+        reasons_list = item.get("priority_reasons") or []
+        mx_flag = item.get("email_mx_valid")
+        mx_label = "Yes" if mx_flag is True else ("No" if mx_flag is False else "")
+        rating_val = item.get("google_rating")
+        if rating_val is None:
+            rating_val = item.get("rating")
+        reviews_val = item.get("google_reviews_count")
+        if reviews_val is None:
+            reviews_val = item.get("reviews_count")
+
+        ws.append(
+            [
+                item.get("facility_name") or item.get("name") or "",
+                item.get("provider_name") or "",
+                item.get("specialty") or "General",
+                item.get("npi") or "",
+                item.get("enumeration_date") or "",
+                item.get("domain_registered_date") or "",
+                item.get("domain_age_days") if item.get("domain_age_days") is not None else "",
+                "Yes" if item.get("is_newly_opened") else "No",
+                item.get("primary_phone") or item.get("phone") or "",
+                item.get("phone_type") or "unknown",
+                item.get("primary_email") or item.get("email") or "",
+                mx_label,
+                item.get("website_url") or "",
+                item.get("website_footprint") or "none",
+                item.get("site_status") or "",
+                item.get("page_title") or "",
+                "Yes" if item.get("booking_cta_found") else "No",
+                item.get("address") or "",
+                item.get("city") or "",
+                item.get("state") or "",
+                item.get("postal_code") or "",
+                item.get("country") or "US",
+                item.get("users_count") or item.get("provider_count") or 1,
+                item.get("address_provider_density") or 1,
+                item.get("shared_director_count") or 1,
+                rating_val,
+                reviews_val,
+                "; ".join(str(r) for r in reasons_list),
+                item.get("lead_score") or "",
+                ai_ver.get("confidence") if ai_ver else item.get("verification_confidence") or "",
+                "; ".join(str(e) for e in ehr_list),
+                item.get("chain_matched") or "",
+                item.get("outreach_status") or "new",
+                item.get("google_maps_url") or "",
+                social.get("linkedin") or item.get("linkedin_url") or "",
+                dirs.get("yelp_url") or item.get("yelp_url") or "",
+                dirs.get("doximity_url") or item.get("doximity_url") or "",
+            ]
+        )
+
+    _autofit_columns(ws)
+    output = io.BytesIO()
+    wb.save(output)
+    output.seek(0)
+    return output

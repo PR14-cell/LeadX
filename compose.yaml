@@ -132,6 +132,18 @@ services:
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      OUTBOUND_API_MAX_CONCURRENCY: ${OUTBOUND_API_MAX_CONCURRENCY:-2}
+      OUTBOUND_WEB_MAX_CONCURRENCY: ${OUTBOUND_WEB_MAX_CONCURRENCY:-1}
+      OUTBOUND_MIN_DELAY_MS: ${OUTBOUND_MIN_DELAY_MS:-350}
+      OUTBOUND_JITTER_MS: ${OUTBOUND_JITTER_MS:-250}
+      OUTBOUND_MAX_RETRIES: ${OUTBOUND_MAX_RETRIES:-2}
+      OUTBOUND_CIRCUIT_FAILURES: ${OUTBOUND_CIRCUIT_FAILURES:-3}
+      OUTBOUND_CIRCUIT_COOLDOWN_SEC: ${OUTBOUND_CIRCUIT_COOLDOWN_SEC:-120}
+      ENABLE_BROWSER_ENRICHMENT: ${ENABLE_BROWSER_ENRICHMENT:-false}
+      BROWSER_WS_ENDPOINT: ${BROWSER_WS_ENDPOINT:-}
+      BROWSER_INSPECT_TIMEOUT_SEC: ${BROWSER_INSPECT_TIMEOUT_SEC:-10}
+      GOOGLE_PLACES_DAILY_QUOTA: ${GOOGLE_PLACES_DAILY_QUOTA:-500}
+      RDAP_LOOKUP_ENABLED: ${RDAP_LOOKUP_ENABLED:-true}
     ports:
       - "${API_BIND_ADDRESS:-127.0.0.1}:${API_PORT:-8000}:8000"
     depends_on:
@@ -256,6 +268,22 @@ services:
       retries: 5
       start_period: 10s
     mem_limit: ${MAILPIT_MEMORY_LIMIT:-256m}
+    security_opt:
+      - no-new-privileges:true
+
+  browser:
+    # Opt-in headless Chromium CDP sidecar for deep JS site checks on low-RAM hosts:
+    # Run `docker compose --profile browser up -d` and set ENABLE_BROWSER_ENRICHMENT=true,
+    # BROWSER_WS_ENDPOINT=http://browser:9222
+    image: chromedp/headless-shell:latest
+    profiles: ["browser"]
+    restart: unless-stopped
+    shm_size: 2gb
+    command: ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"]
+    networks:
+      - api-egress
+      - app-internal
+    mem_limit: ${BROWSER_MEMORY_LIMIT:-1536m}
     security_opt:
       - no-new-privileges:true
 

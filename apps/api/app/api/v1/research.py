@@ -1,10 +1,11 @@
 import asyncio
+import contextlib
 import json
 import uuid
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -24,9 +25,13 @@ from app.schemas.research import (
     CsvEnrichRequest,
     DeduplicateRequest,
     DeduplicateResponse,
+    DeepInspectRequest,
+    DeepInspectResponse,
+    HostHealthItem,
     IntegrationsStatusResponse,
     KeySlotStatus,
     LeadScoreBreakdown,
+    OutboundSafetySettings,
     PracticeEnrichmentResponse,
     SavedLeadStatusPatch,
     SavedLeadsUpsertRequest,
@@ -35,15 +40,24 @@ from app.schemas.research import (
     SecretsStatusResponse,
     VerifySecretRequest,
     VerifySecretResponse,
+    WarmCacheRequest,
+    WarmCacheResponse,
     WebsiteIntelligenceRead,
     WebsiteResearchRequest,
 )
-from app.services import ai_reasoning as ai_service
+from app.services import (
+    ai_reasoning as ai_service,
+)
+from app.services import (
+    browser_inspector,
+    local_cache,
+    outbound_guard,
+    secrets_vault,
+)
 from app.services import dedupe as dedupe_service
 from app.services import discovery as discovery_service
 from app.services import google_maps as gmaps_service
 from app.services import lead_scoring as scoring_service
-from app.services import local_cache, secrets_vault
 from app.services import npi as npi_service
 from app.services import web_research as web_service
 from app.services.lead_scoring import PracticeNotFoundError as ScoringPracticeNotFoundError
@@ -170,6 +184,7 @@ async def discover_leads(
     summary="Stream live counters during healthcare lead discovery",
 )
 async def discover_leads_stream(
+    request: Request,
     payload: AllSourceDiscoveryRequest,
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> StreamingResponse:
@@ -183,6 +198,8 @@ async def discover_leads_stream(
             await discovery_service.discover_all_sources(
                 payload, settings=settings, on_progress=_on_progress
             )
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             await queue.put({"stage": "error", "detail": str(exc)})
         finally:
@@ -192,13 +209,20 @@ async def discover_leads_stream(
         task = asyncio.create_task(_runner())
         try:
             while True:
-                item = await queue.get()
+                if await request.is_disconnected():
+                    break
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=0.4)
+                except TimeoutError:
+                    continue
                 if item is None:
                     break
                 yield (json.dumps(item) + "\n").encode("utf-8")
         finally:
             if not task.done():
                 task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
 
     return StreamingResponse(
         _event_generator(),
@@ -268,6 +292,85 @@ def delete_history_run(
 
 
 @router.post(
+    "/history/warm-cache",
+    response_model=WarmCacheResponse,
+    summary="Slowly refresh the most recent cached search queries sequentially",
+)
+async def warm_history_cache(
+    payload: WarmCacheRequest,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> WarmCacheResponse:
+    rows = local_cache.list_history(settings.discovery_cache_path, limit=30)
+    unique_runs: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for row in rows:
+        key = str(row.get("cache_key") or "")
+        if key and key in seen_keys:
+            continue
+        if key:
+            seen_keys.add(key)
+        unique_runs.append(row)
+        if len(unique_runs) >= payload.limit:
+            break
+
+    if not unique_runs:
+        return WarmCacheResponse(warmed_count=0, skipped_count=0)
+
+    # Temporarily enforce extra-gentle pacing (min 1000ms delay + 400ms jitter, single-threaded web)
+    base_policy = discovery_service._apply_outbound_policy(settings)
+    slow_policy = outbound_guard.HostGuardPolicy(
+        api_max_concurrency=1,
+        web_max_concurrency=1,
+        min_delay_ms=max(1000, base_policy.min_delay_ms),
+        jitter_ms=max(400, base_policy.jitter_ms),
+        max_retries=base_policy.max_retries,
+        circuit_failures=base_policy.circuit_failures,
+        circuit_cooldown_sec=base_policy.circuit_cooldown_sec,
+    )
+    outbound_guard.set_runtime_policy(slow_policy)
+
+    warmed_queries: list[str] = []
+    warnings: list[str] = []
+    stopped_early = False
+    try:
+        for entry in unique_runs:
+            office_val = str(entry.get("office_size") or "any")
+            if office_val not in {"any", "solo", "small", "medium", "enterprise"}:
+                office_val = "any"
+            raw_count = int(entry.get("total_count") or 25)
+            req = AllSourceDiscoveryRequest(
+                category=str(entry.get("category") or "Cardiology"),
+                country=str(entry.get("country") or "US"),
+                state=str(entry.get("state") or "IL"),
+                city=entry.get("city"),
+                postal_code=entry.get("postal_code"),
+                office_size=office_val,  # type: ignore[arg-type]
+                limit=max(10, min(500, raw_count)),
+                force_refresh=True,
+            )
+            res = await discovery_service.discover_all_sources(
+                req, settings, preserve_policy=True
+            )
+            warmed_queries.append(res.query_summary)
+            for w in res.warnings:
+                if w not in warnings:
+                    warnings.append(w)
+            if outbound_guard.collect_open_circuit_warnings():
+                stopped_early = True
+                break
+    finally:
+        discovery_service._apply_outbound_policy(settings)
+
+    return WarmCacheResponse(
+        warmed_count=len(warmed_queries),
+        skipped_count=max(0, len(unique_runs) - len(warmed_queries)),
+        stopped_early=stopped_early,
+        warnings=warnings,
+        warmed_queries=warmed_queries,
+    )
+
+
+@router.post(
     "/crm-sync",
     response_model=CRMSyncResponse,
     summary="Sync an enriched healthcare lead into HubSpot, Salesforce, or Webhook with AI notes",
@@ -300,8 +403,11 @@ def get_integrations_status(
 
 
 def _build_secrets_status(settings: Settings) -> SecretsStatusResponse:
+    discovery_service._apply_outbound_policy(settings)
+    vault = secrets_vault.load_vault(settings)
     eff = secrets_vault.resolve_effective_secrets(settings)
     integ = discovery_service.get_integrations_status(settings)
+    health_rows = [HostHealthItem(**r) for r in outbound_guard.get_host_health_report()]
     return SecretsStatusResponse(
         npi_registry_status="live" if eff.cms_npi_configured else "unconfigured",
         npi_registry_url=eff.cms_npi_url,
@@ -331,6 +437,51 @@ def _build_secrets_status(settings: Settings) -> SecretsStatusResponse:
             model=eff.openai_model,
             base_url=eff.openai_base_url,
         ),
+        outbound_safety=OutboundSafetySettings(
+            api_max_concurrency=(
+                vault.outbound_api_max_concurrency or settings.outbound_api_max_concurrency
+            ),
+            web_max_concurrency=(
+                vault.outbound_web_max_concurrency or settings.outbound_web_max_concurrency
+            ),
+            min_delay_ms=(
+                vault.outbound_min_delay_ms
+                if vault.outbound_min_delay_ms is not None
+                else settings.outbound_min_delay_ms
+            ),
+            jitter_ms=(
+                vault.outbound_jitter_ms
+                if vault.outbound_jitter_ms is not None
+                else settings.outbound_jitter_ms
+            ),
+            max_retries=(
+                vault.outbound_max_retries
+                if vault.outbound_max_retries is not None
+                else settings.outbound_max_retries
+            ),
+            circuit_failures=(
+                vault.outbound_circuit_failures or settings.outbound_circuit_failures
+            ),
+            circuit_cooldown_sec=(
+                vault.outbound_circuit_cooldown_sec or settings.outbound_circuit_cooldown_sec
+            ),
+            enable_browser_enrichment=settings.enable_browser_enrichment,
+            browser_ws_configured=bool(settings.browser_ws_endpoint),
+            google_places_daily_quota=(
+                vault.google_places_daily_quota
+                if vault.google_places_daily_quota is not None
+                else settings.google_places_daily_quota
+            ),
+            places_requests_today=local_cache.get_daily_quota_usage(
+                settings.discovery_cache_path, "google_places"
+            ),
+            rdap_lookup_enabled=(
+                vault.rdap_lookup_enabled
+                if vault.rdap_lookup_enabled is not None
+                else settings.rdap_lookup_enabled
+            ),
+        ),
+        host_health=health_rows,
     )
 
 
@@ -396,8 +547,56 @@ def update_private_secrets(
     if payload.ai_provider is not None:
         current.ai_provider = payload.ai_provider
 
+    if payload.outbound_api_max_concurrency is not None:
+        current.outbound_api_max_concurrency = payload.outbound_api_max_concurrency
+    if payload.outbound_web_max_concurrency is not None:
+        current.outbound_web_max_concurrency = payload.outbound_web_max_concurrency
+    if payload.outbound_min_delay_ms is not None:
+        current.outbound_min_delay_ms = payload.outbound_min_delay_ms
+    if payload.outbound_jitter_ms is not None:
+        current.outbound_jitter_ms = payload.outbound_jitter_ms
+    if payload.outbound_max_retries is not None:
+        current.outbound_max_retries = payload.outbound_max_retries
+    if payload.outbound_circuit_failures is not None:
+        current.outbound_circuit_failures = payload.outbound_circuit_failures
+    if payload.outbound_circuit_cooldown_sec is not None:
+        current.outbound_circuit_cooldown_sec = payload.outbound_circuit_cooldown_sec
+    if payload.google_places_daily_quota is not None:
+        current.google_places_daily_quota = payload.google_places_daily_quota
+    if payload.rdap_lookup_enabled is not None:
+        current.rdap_lookup_enabled = payload.rdap_lookup_enabled
+
     secrets_vault.save_vault(settings, current)
     return _build_secrets_status(settings)
+
+
+@router.post(
+    "/outbound/reset",
+    response_model=SecretsStatusResponse,
+    summary="Reset open host circuit breakers and inspect live outbound health",
+)
+def reset_outbound_circuit_breakers(
+    settings: Annotated[Settings, Depends(get_settings)],
+    host: str | None = None,
+) -> SecretsStatusResponse:
+    outbound_guard.reset_host_circuit(host)
+    return _build_secrets_status(settings)
+
+
+@router.post(
+    "/deep-inspect",
+    response_model=DeepInspectResponse,
+    summary="Opt-in per-lead site inspection via browser (when enabled) or safe HTTP fallback",
+)
+async def deep_inspect_lead_site(
+    payload: DeepInspectRequest,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> DeepInspectResponse:
+    discovery_service._apply_outbound_policy(settings)
+    result = await browser_inspector.inspect_site_with_browser(
+        payload.website_url, settings=settings
+    )
+    return DeepInspectResponse(**result)
 
 
 @router.post(

@@ -18,6 +18,7 @@ from app.schemas.npi import (
     NPISearchRequest,
     NPISearchResponse,
 )
+from app.services import outbound_guard
 from app.services.normalization import normalize_address, normalize_name, normalize_phone
 
 CMS_API_URL = "https://npiregistry.cms.hhs.gov/api/"
@@ -181,10 +182,16 @@ async def query_cms_registry(
         should_close = True
 
     try:
-        response = await http_client.get(target_url, params=query_params, headers=headers)
+        response = await outbound_guard.guarded_async_request(
+            http_client,
+            "GET",
+            target_url,
+            params=query_params,
+            headers=headers,
+        )
         response.raise_for_status()
         return response.json()
-    except httpx.HTTPError as error:
+    except (httpx.HTTPError, outbound_guard.CircuitOpenError) as error:
         raise NPIRegistryAPIError(f"CMS NPI Registry API request failed: {error}") from error
     finally:
         if should_close:

@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, quote_plus, unquote, urlsplit
 
 import httpx
 
-from app.services import local_cache
+from app.services import local_cache, outbound_guard
 
 logger = logging.getLogger(__name__)
 
@@ -263,11 +263,19 @@ async def find_official_website(
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
             for search_url in (bing_url, ddg_url):
                 try:
-                    resp = await client.get(search_url, headers=_SEARCH_HEADERS)
+                    resp = await outbound_guard.guarded_async_request(
+                        client,
+                        "GET",
+                        search_url,
+                        headers=_SEARCH_HEADERS,
+                        check_challenge_body=True,
+                    )
                     if resp.status_code == 200:
                         resolved = extract_candidate_website_from_html(resp.text, clean_name)
                         if resolved:
                             break
+                except outbound_guard.CircuitOpenError:
+                    continue
                 except Exception:
                     continue
     except Exception as exc:
@@ -318,7 +326,13 @@ async def verify_public_profiles(
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
             for engine_label, search_url in (("Bing", bing_url), ("DuckDuckGo", ddg_url)):
                 try:
-                    resp = await client.get(search_url, headers=_SEARCH_HEADERS)
+                    resp = await outbound_guard.guarded_async_request(
+                        client,
+                        "GET",
+                        search_url,
+                        headers=_SEARCH_HEADERS,
+                        check_challenge_body=True,
+                    )
                     if resp.status_code == 200:
                         found = extract_directory_profiles_from_html(
                             resp.text, clean_name, engine_label=engine_label
@@ -326,6 +340,8 @@ async def verify_public_profiles(
                         combined = _merge_profile_matches(combined, found)
                         if len(combined.verified_sources) >= 2:
                             break
+                except outbound_guard.CircuitOpenError:
+                    continue
                 except Exception:
                     continue
     except Exception as exc:

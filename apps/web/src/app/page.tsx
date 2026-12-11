@@ -24,6 +24,7 @@ import {
   fetchSearchHistory,
   loadHistoryRun,
   deleteHistoryRun,
+  warmHistoryCache,
   discoverAllSourceLeads,
   deduplicateLeadsDoubleCheck,
   downloadExcelReport,
@@ -35,6 +36,7 @@ export default function App() {
   const [practices, setPractices] = useState<Practice[]>([]);
   const [historyItems, setHistoryItems] = useState<SearchHistoryItem[]>([]);
   const [selectedPractice, setSelectedPractice] = useState<Practice | null>(null);
+  const [warmingCache, setWarmingCache] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [isConnectionsOpen, setIsConnectionsOpen] = useState(false);
   const [apiOverrides] = useState<RuntimeApiOverrides>({});
@@ -171,6 +173,24 @@ export default function App() {
     showToast("Removed history entry");
   };
 
+  const handleWarmHistoryCache = async () => {
+    setWarmingCache(true);
+    try {
+      showToast("Slowly refreshing recent cached queries...");
+      const res = await warmHistoryCache(3);
+      refreshHistory();
+      if (res.stopped_early) {
+        showToast(`Warmed ${res.warmed_count} queries; paused early due to rate limits.`);
+      } else {
+        showToast(`Warmed ${res.warmed_count} recent queries into cache`);
+      }
+    } catch {
+      alert("Slow cache warmup failed.");
+    } finally {
+      setWarmingCache(false);
+    }
+  };
+
   const handleExportAll = async () => {
     const fromApi = await downloadExcelReport(practices);
     showToast(fromApi ? "Downloaded .xlsx workbook" : "Downloaded .csv file");
@@ -259,10 +279,12 @@ export default function App() {
           {currentTab === "history" && (
             <HistoryView
               items={historyItems}
+              warmingCache={warmingCache}
               onLoadRun={handleLoadHistoryRun}
               onRevalidateRun={handleRevalidateHistoryRun}
               onDeleteRun={handleDeleteHistoryRun}
               onRefreshList={refreshHistory}
+              onWarmCache={handleWarmHistoryCache}
             />
           )}
 

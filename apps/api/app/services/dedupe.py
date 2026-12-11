@@ -141,10 +141,19 @@ def _merge_lead_dicts(primary: dict[str, Any], incoming: dict[str, Any]) -> dict
     return merged
 
 
+def _normalize_director_name(provider_name: str | None) -> str:
+    raw = re.sub(r"\([^)]*\)", "", (provider_name or "")).strip().lower()
+    raw = re.sub(r"\b(?:md|do|dds|dmd|np|pa|pa-c|pharmd|dr)\b", "", raw)
+    tokens = re.findall(r"[a-z]+", raw)
+    return " ".join(tokens)
+
+
 def deduplicate_records(
     records: list[dict[str, Any]],
+    *,
+    dedupe_shared_directors: bool = False,
 ) -> tuple[list[dict[str, Any]], int, list[str]]:
-    """Deduplicate leads using double validation (>= 2 matching independent signals)."""
+    """Deduplicate leads using double validation (>= 2 signals, or optional shared director)."""
     kept: list[dict[str, Any]] = []
     duplicates_removed = 0
     reasons: list[str] = []
@@ -153,12 +162,31 @@ def deduplicate_records(
         matched_idx: int | None = None
         matched_sigs: list[str] = []
 
+        cand_director = (
+            _normalize_director_name(candidate.get("provider_name"))
+            if dedupe_shared_directors
+            else ""
+        )
+        cand_dom = _normalize_domain(candidate.get("website_url"))
+        cand_city = (candidate.get("city") or "").strip().lower()
+
         for idx, existing in enumerate(kept):
             sigs = matched_duplicate_signals(existing, candidate)
             if len(sigs) >= 2:
                 matched_idx = idx
                 matched_sigs = sigs
                 break
+            if dedupe_shared_directors and cand_director:
+                ex_director = _normalize_director_name(existing.get("provider_name"))
+                ex_dom = _normalize_domain(existing.get("website_url"))
+                ex_city = (existing.get("city") or "").strip().lower()
+                if ex_director and ex_director == cand_director and (
+                    (cand_dom and ex_dom and cand_dom == ex_dom)
+                    or (cand_city and ex_city and cand_city == ex_city)
+                ):
+                    matched_idx = idx
+                    matched_sigs = ["shared_director"]
+                    break
 
         if matched_idx is not None:
             duplicates_removed += 1

@@ -151,17 +151,29 @@ class DiscoverySourcesConfig(BaseModel):
 
 
 class AllSourceDiscoveryRequest(BaseModel):
-    category: str = Field(min_length=1, max_length=160)
+    category: str = Field(default="Cardiology", min_length=1, max_length=160)
+    categories: list[str] = Field(default_factory=list)
     country: str = Field(default="US", max_length=10)
     state: str = Field(default="IL", max_length=20)
-    city: str | None = Field(default=None, max_length=100)
-    postal_code: str | None = Field(default=None, max_length=15)
+    states: list[str] = Field(default_factory=list)
+    city: str | None = Field(default=None, max_length=160)
+    postal_code: str | None = Field(default=None, max_length=80)
     office_size: Literal["any", "solo", "small", "medium", "enterprise"] = "any"
     priority_mode: Literal["new_direct", "balanced", "enterprise"] = "new_direct"
-    limit: int = Field(default=10, ge=1, le=50)
+    limit: int = Field(default=25, ge=1, le=500)
+    all_available: bool = False
+    max_reviews: int | None = Field(default=None, ge=0, le=10000)
+    line_filter: Literal["any", "direct_local", "new_small_direct"] = "any"
+    exclude_chains: bool = False
+    excluded_brands: list[str] = Field(default_factory=list)
+    dedupe_shared_directors: bool = False
     force_refresh: bool = False
     sources: DiscoverySourcesConfig = Field(default_factory=DiscoverySourcesConfig)
     api_overrides: RuntimeApiOverrides | None = None
+
+
+class RecordsExcelExportRequest(BaseModel):
+    items: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class DiscoveredLeadItem(BaseModel):
@@ -178,6 +190,8 @@ class DiscoveredLeadItem(BaseModel):
     postal_code: str | None = None
     npi: str
     enumeration_date: str | None = None
+    domain_registered_date: str | None = None
+    domain_age_days: int | None = None
     is_newly_opened: bool = False
     phone: str | None = None
     primary_phone: str | None = None
@@ -188,7 +202,14 @@ class DiscoveredLeadItem(BaseModel):
     emails: list[str] = Field(default_factory=list)
     email_mx_valid: bool | None = None
     website_url: str | None = None
+    website_footprint: Literal["none", "minimal_booking", "full_site"] = "none"
+    site_status: str = "no_site"
+    page_title: str | None = None
+    booking_cta_found: bool = False
     users_count: int = Field(default=1, ge=1)
+    address_provider_density: int = Field(default=1, ge=1)
+    shared_director_count: int = Field(default=1, ge=1)
+    chain_matched: str | None = None
     office_size_label: str = "Solo (1 user)"
     rating: float | None = None
     reviews_count: int | None = None
@@ -228,6 +249,7 @@ class AllSourceDiscoveryResponse(BaseModel):
     duplicates_removed: int = 0
     emails_found: int = 0
     total_count: int
+    warnings: list[str] = Field(default_factory=list)
     items: list[DiscoveredLeadItem] = Field(default_factory=list)
 
 
@@ -280,6 +302,33 @@ class KeySlotStatus(BaseModel):
     base_url: str | None = None
 
 
+class OutboundSafetySettings(BaseModel):
+    api_max_concurrency: int = Field(default=2, ge=1, le=10)
+    web_max_concurrency: int = Field(default=1, ge=1, le=6)
+    min_delay_ms: int = Field(default=350, ge=0, le=10000)
+    jitter_ms: int = Field(default=250, ge=0, le=10000)
+    max_retries: int = Field(default=2, ge=0, le=5)
+    circuit_failures: int = Field(default=3, ge=1, le=20)
+    circuit_cooldown_sec: int = Field(default=120, ge=10, le=3600)
+    enable_browser_enrichment: bool = False
+    browser_ws_configured: bool = False
+    google_places_daily_quota: int = Field(default=500, ge=0, le=100000)
+    places_requests_today: int = 0
+    rdap_lookup_enabled: bool = True
+
+
+class HostHealthItem(BaseModel):
+    host: str
+    state: Literal["healthy", "degraded", "open"]
+    cooldown_remaining_sec: float = 0.0
+    consecutive_failures: int = 0
+    total_requests: int = 0
+    total_retries: int = 0
+    total_blocked: int = 0
+    last_status: int | None = None
+    last_reason: str | None = None
+
+
 class SecretsStatusResponse(BaseModel):
     npi_registry_status: Literal["live", "unconfigured"] = "unconfigured"
     npi_registry_url: str
@@ -289,6 +338,8 @@ class SecretsStatusResponse(BaseModel):
     google_maps: KeySlotStatus
     gemini: KeySlotStatus
     openai: KeySlotStatus
+    outbound_safety: OutboundSafetySettings = Field(default_factory=OutboundSafetySettings)
+    host_health: list[HostHealthItem] = Field(default_factory=list)
 
 
 class SaveSecretsRequest(BaseModel):
@@ -306,6 +357,38 @@ class SaveSecretsRequest(BaseModel):
     clear_google_maps: bool = False
     clear_gemini: bool = False
     clear_openai: bool = False
+    outbound_api_max_concurrency: int | None = Field(default=None, ge=1, le=10)
+    outbound_web_max_concurrency: int | None = Field(default=None, ge=1, le=6)
+    outbound_min_delay_ms: int | None = Field(default=None, ge=0, le=10000)
+    outbound_jitter_ms: int | None = Field(default=None, ge=0, le=10000)
+    outbound_max_retries: int | None = Field(default=None, ge=0, le=5)
+    outbound_circuit_failures: int | None = Field(default=None, ge=1, le=20)
+    outbound_circuit_cooldown_sec: int | None = Field(default=None, ge=10, le=3600)
+    google_places_daily_quota: int | None = Field(default=None, ge=0, le=100000)
+    rdap_lookup_enabled: bool | None = None
+
+
+class DeepInspectRequest(BaseModel):
+    website_url: str = Field(min_length=3, max_length=2048)
+
+
+class DeepInspectResponse(BaseModel):
+    website_url: str
+    mode: str
+    reachable: bool
+    site_status: str
+    page_title: str | None = None
+    booking_cta_found: bool = False
+    email: str | None = None
+    emails: list[str] = Field(default_factory=list)
+    email_mx_valid: bool | None = None
+    linkedin_url: str | None = None
+    facebook_url: str | None = None
+    instagram_url: str | None = None
+    detected_ehr: list[str] = Field(default_factory=list)
+    detected_portal: str | None = None
+    estimated_providers_onsite: int = 0
+    note: str
 
 
 class VerifySecretRequest(BaseModel):
@@ -346,6 +429,18 @@ class CsvEnrichRequest(BaseModel):
     rows: list[CsvEnrichRow] = Field(min_length=1, max_length=100)
     scrape_websites: bool = True
     ai_cross_reference: bool = True
+
+
+class WarmCacheRequest(BaseModel):
+    limit: int = Field(default=3, ge=1, le=10)
+
+
+class WarmCacheResponse(BaseModel):
+    warmed_count: int
+    skipped_count: int = 0
+    stopped_early: bool = False
+    warnings: list[str] = Field(default_factory=list)
+    warmed_queries: list[str] = Field(default_factory=list)
 
 
 

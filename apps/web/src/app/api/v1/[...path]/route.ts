@@ -36,6 +36,7 @@ async function forwardRequest(
       headers: forwardHeaders,
       body: bodyBuffer && bodyBuffer.byteLength > 0 ? bodyBuffer : undefined,
       cache: "no-store",
+      signal: req.signal,
     });
 
     const respHeaders = new Headers();
@@ -55,6 +56,9 @@ async function forwardRequest(
       headers: respHeaders,
     });
   } catch (err) {
+    if (req.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
+      return new Response(null, { status: 499 });
+    }
     return Response.json(
       {
         error: {

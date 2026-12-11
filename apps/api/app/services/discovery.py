@@ -21,7 +21,7 @@ from app.services import ai_reasoning as ai_service
 from app.services import dedupe as dedupe_service
 from app.services import google_maps as gmaps_service
 from app.services import lead_qualifier as qualifier_service
-from app.services import local_cache, secrets_vault
+from app.services import local_cache, outbound_guard, secrets_vault
 from app.services import npi as npi_service
 from app.services import onsite_scraper as onsite_service
 from app.services import public_registries as registry_service
@@ -377,16 +377,75 @@ def _parse_batch_targets(
     return targets
 
 
+def _apply_outbound_policy(settings: Settings) -> outbound_guard.HostGuardPolicy:
+    """Sync active rate-limit, jitter, and circuit-breaker policy from vault/settings."""
+    vault = secrets_vault.load_vault(settings)
+    is_test = settings.app_environment == "test"
+    default_delay = 0 if is_test else settings.outbound_min_delay_ms
+    default_jitter = 0 if is_test else settings.outbound_jitter_ms
+    policy = outbound_guard.HostGuardPolicy(
+        api_max_concurrency=(
+            vault.outbound_api_max_concurrency or settings.outbound_api_max_concurrency
+        ),
+        web_max_concurrency=(
+            vault.outbound_web_max_concurrency or settings.outbound_web_max_concurrency
+        ),
+        min_delay_ms=(
+            vault.outbound_min_delay_ms
+            if vault.outbound_min_delay_ms is not None
+            else default_delay
+        ),
+        jitter_ms=(
+            vault.outbound_jitter_ms
+            if vault.outbound_jitter_ms is not None
+            else default_jitter
+        ),
+        max_retries=(
+            vault.outbound_max_retries
+            if vault.outbound_max_retries is not None
+            else settings.outbound_max_retries
+        ),
+        circuit_failures=(
+            vault.outbound_circuit_failures or settings.outbound_circuit_failures
+        ),
+        circuit_cooldown_sec=(
+            vault.outbound_circuit_cooldown_sec or settings.outbound_circuit_cooldown_sec
+        ),
+    )
+    outbound_guard.set_runtime_policy(policy)
+    return policy
+
+
 async def discover_all_sources(
     request: AllSourceDiscoveryRequest,
     settings: Settings,
     *,
     on_progress: ProgressCallback | None = None,
+    preserve_policy: bool = False,
 ) -> AllSourceDiscoveryResponse:
     """Discover leads across Google Maps, CMS NPPES, open search, and onsite websites."""
-    category = request.category.strip()
+    if not preserve_policy:
+        _apply_outbound_policy(settings)
+    effective_categories = list(
+        dict.fromkeys(
+            c.strip() for c in (request.categories or [request.category]) if c and c.strip()
+        )
+    )[:4] or [request.category.strip()]
+    category = effective_categories[0]
+    category_display = (
+        category
+        if len(effective_categories) == 1
+        else f"{effective_categories[0]} (+{len(effective_categories) - 1})"
+    )
+
     country_code = (request.country or "US").strip().upper()
-    state_code = (request.state or "ALL").strip().upper()
+    effective_states = list(
+        dict.fromkeys(
+            s.strip().upper() for s in (request.states or [request.state]) if s and s.strip()
+        )
+    )[:10] or [(request.state or "ALL").strip().upper()]
+    state_code = effective_states[0] if len(effective_states) == 1 else "MULTI"
+    effective_limit = 500 if request.all_available else request.limit
 
     batch_targets = _parse_batch_targets(request.city, request.postal_code)
     city_clean = batch_targets[0][0]
@@ -402,13 +461,19 @@ async def discover_all_sources(
     )
 
     country_label = region_service.resolve_country_name(country_code)
-    loc_label = country_label if state_code == "ALL" else f"{state_code}, {country_code}"
+    if state_code == "ALL":
+        loc_label = country_label
+    elif state_code == "MULTI":
+        suffix = "..." if len(effective_states) > 3 else ""
+        loc_label = f"{', '.join(effective_states[:3])}{suffix}, {country_code}"
+    else:
+        loc_label = f"{state_code}, {country_code}"
     loc_bits = [loc_label]
     if raw_city_display:
         loc_bits.insert(0, raw_city_display)
     if raw_zip_display:
         loc_bits.append(f"#{raw_zip_display}")
-    query_summary = f"{category} in {', '.join(loc_bits)}"
+    query_summary = f"{category_display} in {', '.join(loc_bits)}"
 
     effective_secrets = secrets_vault.resolve_effective_secrets(settings)
     vault_raw = secrets_vault.load_vault(settings)
@@ -443,13 +508,19 @@ async def discover_all_sources(
 
     cache_key = local_cache.build_query_cache_key(
         {
-            "category": category.lower(),
+            "categories": [c.lower() for c in effective_categories],
             "country": country_code,
-            "state": state_code,
+            "states": effective_states,
             "city": (raw_city_display or "").lower(),
             "postal_code": (raw_zip_display or "").lower(),
             "office_size": request.office_size,
-            "limit": request.limit,
+            "limit": effective_limit,
+            "all_available": request.all_available,
+            "max_reviews": request.max_reviews,
+            "line_filter": request.line_filter,
+            "exclude_chains": request.exclude_chains,
+            "excluded_brands": [b.lower() for b in request.excluded_brands],
+            "dedupe_shared_directors": request.dedupe_shared_directors,
             "npi": request.sources.npi,
             "google_maps": request.sources.google_maps,
             "gmaps_connected": google_maps_connected,
@@ -504,6 +575,24 @@ async def discover_all_sources(
             await _emit(on_progress, {"stage": "complete", "response": resp_obj.model_dump()})
             return resp_obj
 
+    places_daily_quota = (
+        vault_raw.google_places_daily_quota
+        if vault_raw.google_places_daily_quota is not None
+        else settings.google_places_daily_quota
+    )
+    rdap_enabled = (
+        vault_raw.rdap_lookup_enabled
+        if vault_raw.rdap_lookup_enabled is not None
+        else settings.rdap_lookup_enabled
+    )
+    places_used_today = local_cache.get_daily_quota_usage(cache_path, "google_places")
+    places_quota_paused = bool(
+        google_maps_connected and places_daily_quota > 0 and places_used_today >= places_daily_quota
+    )
+    remaining_places_budget = (
+        max(0, places_daily_quota - places_used_today) if places_daily_quota > 0 else None
+    )
+
     nppes_eligible = request.sources.npi and cms_allowed and country_code in {"US", "ALL"}
 
     sources_scraped: list[str] = []
@@ -524,79 +613,124 @@ async def discover_all_sources(
     if request.sources.ai_cross_reference:
         sources_scraped.append("Verification Check")
 
+    # Expand (category, state, city, zip) query combinations cleanly (<= 12 targets)
+    query_combos: list[tuple[str, str, str | None, str | None]] = []
+    for cat_item in effective_categories:
+        for st_item in effective_states:
+            for t_city, t_zip in batch_targets:
+                query_combos.append((cat_item, st_item, t_city, t_zip))
+                if len(query_combos) >= 12:
+                    break
+            if len(query_combos) >= 12:
+                break
+        if len(query_combos) >= 12:
+            break
+
     # 1. Fetch Google Maps Places, CMS NPPES, and Care Compare / UK CQC across batch targets
     gmaps_places: list[gmaps_service.GooglePlaceRecord] = []
     raw_npi_results: list[dict] = []
     care_compare_counts: dict[str, int] = {}
 
     async with httpx.AsyncClient(timeout=8.0) as client:
-        per_target_limit = max(5, min(request.limit, 25))
+        target_divisor = max(1, len(query_combos))
+        per_target_limit = (
+            max(5, min(effective_limit, 400))
+            if target_divisor == 1
+            else max(5, min((effective_limit + target_divisor - 1) // target_divisor + 5, 100))
+        )
         gmaps_tasks = []
         npi_tasks = []
         uk_cqc_task = None
         cc_task = None
 
-        region_full = region_service.resolve_region_name(country_code, state_code)
-        taxonomy_candidates = registry_service.resolve_cms_taxonomies(category)
+        for q_cat, q_state, t_city, t_zip in query_combos:
+            region_full = region_service.resolve_region_name(country_code, q_state)
+            taxonomy_candidates = registry_service.resolve_cms_taxonomies(q_cat)
 
-        for t_city, t_zip in batch_targets:
-            if google_maps_connected:
-                q_parts = [category, "clinic", t_city or ""]
-                if region_full:
-                    q_parts.append(region_full)
-                elif state_code != "ALL":
-                    q_parts.append(state_code)
-                if country_code != "ALL":
-                    q_parts.append(region_service.resolve_country_name(country_code))
-                if t_zip:
-                    q_parts.append(t_zip)
-                gmaps_q = " ".join(p for p in q_parts if p)
-                gmaps_max = request.limit if len(batch_targets) == 1 else per_target_limit
-                gmaps_tasks.append(
-                    gmaps_service.search_google_places(
-                        gmaps_q,
-                        api_key=gmaps_key,
-                        region_code=country_code if country_code != "ALL" else None,
-                        max_results=gmaps_max,
-                        client=client,
+            if google_maps_connected and not places_quota_paused:
+                pages_allowed: int | None = None
+                if remaining_places_budget is not None:
+                    if remaining_places_budget <= 0:
+                        places_quota_paused = True
+                    else:
+                        pages_allowed = min(3, remaining_places_budget)
+                        remaining_places_budget -= pages_allowed
+
+                if not places_quota_paused:
+                    q_parts = [q_cat, "clinic", t_city or ""]
+                    if region_full:
+                        q_parts.append(region_full)
+                    elif q_state != "ALL":
+                        q_parts.append(q_state)
+                    if country_code != "ALL":
+                        q_parts.append(region_service.resolve_country_name(country_code))
+                    if t_zip:
+                        q_parts.append(t_zip)
+                    gmaps_q = " ".join(p for p in q_parts if p)
+                    gmaps_max = effective_limit if len(query_combos) == 1 else per_target_limit
+                    gmaps_tasks.append(
+                        gmaps_service.search_google_places(
+                            gmaps_q,
+                            api_key=gmaps_key,
+                            region_code=country_code if country_code != "ALL" else None,
+                            max_results=gmaps_max,
+                            client=client,
+                            max_api_pages=pages_allowed,
+                            on_page_request=lambda: local_cache.increment_daily_quota(
+                                cache_path, "google_places", 1
+                            ),
+                        )
                     )
-                )
 
             if nppes_eligible:
 
                 async def _fetch_cms_target(
-                    city_val: str | None = t_city, zip_val: str | None = t_zip
+                    cat_val: str = q_cat,
+                    st_val: str = q_state,
+                    tax_list: list[str] = taxonomy_candidates,
+                    city_val: str | None = t_city,
+                    zip_val: str | None = t_zip,
                 ) -> list[dict]:
                     collected_rows: list[dict] = []
                     five_zip = bool(zip_val and len(zip_val) >= 5 and zip_val[:5].isdigit())
-                    base_params: dict[str, str] = {"limit": str(per_target_limit)}
-                    if state_code != "ALL":
-                        base_params["state"] = state_code[:2]
+                    page_limit = min(per_target_limit, 200)
+                    base_params: dict[str, str] = {"limit": str(page_limit)}
+                    if st_val != "ALL":
+                        base_params["state"] = st_val[:2]
                     if city_val:
                         base_params["city"] = city_val
                     if five_zip and zip_val:
                         base_params["postal_code"] = zip_val[:5]
 
-                    for tax in taxonomy_candidates[:2]:
-                        try:
-                            data = await npi_service.query_cms_registry(
-                                {**base_params, "taxonomy_description": tax},
-                                client=client,
-                                timeout=5.0,
-                                base_url=effective_secrets.cms_npi_url,
-                                api_key=effective_secrets.cms_npi_api_key,
-                            )
-                            collected_rows.extend(data.get("results", []))
-                        except Exception as exc:
-                            logger.info(
-                                "CMS NPPES unavailable (%s), falling back.", type(exc).__name__
-                            )
+                    for tax in tax_list[:2]:
+                        skip_offsets = [0, 200] if per_target_limit > 200 else [0]
+                        for skip_val in skip_offsets:
+                            try:
+                                req_params = {**base_params, "taxonomy_description": tax}
+                                if skip_val > 0:
+                                    req_params["skip"] = str(skip_val)
+                                data = await npi_service.query_cms_registry(
+                                    req_params,
+                                    client=client,
+                                    timeout=5.0,
+                                    base_url=effective_secrets.cms_npi_url,
+                                    api_key=effective_secrets.cms_npi_api_key,
+                                )
+                                page_rows = data.get("results", [])
+                                collected_rows.extend(page_rows)
+                                if len(page_rows) < page_limit:
+                                    break
+                            except Exception as exc:
+                                logger.info(
+                                    "CMS NPPES unavailable (%s), falling back.", type(exc).__name__
+                                )
+                                break
                         if len(collected_rows) >= per_target_limit:
                             break
 
                     if not collected_rows:
                         try:
-                            org_params = {**base_params, "organization_name": f"{category}*"}
+                            org_params = {**base_params, "organization_name": f"{cat_val}*"}
                             data = await npi_service.query_cms_registry(
                                 org_params,
                                 client=client,
@@ -619,18 +753,19 @@ async def discover_all_sources(
             uk_cqc_task = registry_service.fetch_uk_cqc_places(
                 city=city_clean,
                 category=category,
-                max_results=min(request.limit, 15),
+                max_results=min(effective_limit, 50),
                 client=client,
             )
 
+        primary_state = effective_states[0]
         if (
             country_code in {"US", "ALL"}
             and nppes_eligible
-            and state_code != "ALL"
+            and primary_state != "ALL"
             and settings.app_environment != "test"
         ):
             cc_task = registry_service.fetch_care_compare_group_counts(
-                state=state_code[:2],
+                state=primary_state[:2],
                 city=city_clean,
                 client=client,
             )
@@ -657,29 +792,33 @@ async def discover_all_sources(
             parsed_npis = [npi_service.parse_cms_raw_record(r) for r in raw_npi_results]
             existing_names = {r.display_name.lower() for r in parsed_npis}
             unmatched_places = [
-                p for p in gmaps_places[:10] if p.name.lower() not in existing_names
+                p
+                for p in gmaps_places[: min(effective_limit, 40)]
+                if p.name.lower() not in existing_names
             ]
             if unmatched_places:
+                unmatched_sem = asyncio.Semaphore(3)
 
                 async def _lookup_place_npi(place: gmaps_service.GooglePlaceRecord) -> dict | None:
-                    try:
-                        p_params: dict[str, str] = {
-                            "organization_name": place.name,
-                            "limit": "1",
-                        }
-                        if place.state:
-                            p_params["state"] = place.state[:2]
-                        res = await npi_service.query_cms_registry(
-                            p_params,
-                            client=client,
-                            timeout=3.5,
-                            base_url=effective_secrets.cms_npi_url,
-                            api_key=effective_secrets.cms_npi_api_key,
-                        )
-                        found = res.get("results", [])
-                        return found[0] if found else None
-                    except Exception:
-                        return None
+                    async with unmatched_sem:
+                        try:
+                            p_params: dict[str, str] = {
+                                "organization_name": place.name,
+                                "limit": "1",
+                            }
+                            if place.state:
+                                p_params["state"] = place.state[:2]
+                            res = await npi_service.query_cms_registry(
+                                p_params,
+                                client=client,
+                                timeout=3.5,
+                                base_url=effective_secrets.cms_npi_url,
+                                api_key=effective_secrets.cms_npi_api_key,
+                            )
+                            found = res.get("results", [])
+                            return found[0] if found else None
+                        except Exception:
+                            return None
 
                 extra_raw = await asyncio.gather(*[_lookup_place_npi(p) for p in unmatched_places])
                 for item in extra_raw:
@@ -748,7 +887,7 @@ async def discover_all_sources(
             raw_pairs.append((None, rec))
 
     # 3. Resolve missing official websites via open web search (when Maps has no websiteUri)
-    target_pairs = raw_pairs[: max(request.limit * 2, 15)]
+    target_pairs = raw_pairs[: max(effective_limit * 2, 15)]
     discovered_urls: dict[int, str] = {}
     if (
         request.sources.search_engines
@@ -766,7 +905,7 @@ async def discover_all_sources(
             c_val = (place.city if place else None) or (addr.get("city") if addr else city_clean)
             s_val = (place.state if place else None) or (addr.get("state") if addr else state_code)
             missing_web.append((i, fname, c_val, s_val))
-            if len(missing_web) >= 8:
+            if len(missing_web) >= min(max(effective_limit, 8), 25):
                 break
 
         if missing_web:
@@ -809,7 +948,7 @@ async def discover_all_sources(
             c_val = (place.city if place else None) or (addr.get("city") if addr else city_clean)
             s_val = (place.state if place else None) or (addr.get("state") if addr else state_code)
             prof_candidates.append((i, fname, c_val, s_val))
-            if len(prof_candidates) >= 8:
+            if len(prof_candidates) >= min(max(effective_limit, 8), 25):
                 break
 
         if prof_candidates:
@@ -848,39 +987,56 @@ async def discover_all_sources(
     emails_running = 0
     socials_running = 0
     if sites_to_crawl:
+        site_sem = asyncio.Semaphore(4)
 
         async def _crawl_indexed(
             idx: int, url: str
         ) -> tuple[int, onsite_service.OnsiteIntelligence]:
-            res = await onsite_service.scrape_onsite_website(
-                url,
-                timeout=3.5,
-                cache_db_path=cache_path,
-                force_refresh=request.force_refresh,
-                ttl_hours=settings.discovery_cache_ttl_hours,
-            )
-            return idx, res
+            async with site_sem:
+                res = await onsite_service.scrape_onsite_website(
+                    url,
+                    timeout=3.5,
+                    cache_db_path=cache_path,
+                    force_refresh=request.force_refresh,
+                    ttl_hours=settings.discovery_cache_ttl_hours,
+                )
+                if (
+                    rdap_enabled
+                    and settings.app_environment != "test"
+                    and res.domain_age_days is None
+                ):
+                    reg_date, age_days = await onsite_service.check_domain_age_rdap(
+                        url, cache_db_path=cache_path
+                    )
+                    res.domain_registered_date = reg_date
+                    res.domain_age_days = age_days
+                return idx, res
 
         tasks = [asyncio.create_task(_crawl_indexed(i, u)) for i, u in sites_to_crawl]
-        checked = 0
-        for fut in asyncio.as_completed(tasks):
-            idx, onsite_res = await fut
-            onsite_by_idx[idx] = onsite_res
-            checked += 1
-            if onsite_res.email:
-                emails_running += 1
-            if onsite_res.linkedin_url or onsite_res.facebook_url or onsite_res.instagram_url:
-                socials_running += 1
-            await _emit(
-                on_progress,
-                {
-                    "stage": "onsite_progress",
-                    "sites_checked": checked,
-                    "sites_total": len(sites_to_crawl),
-                    "emails_found": emails_running,
-                    "socials_found": socials_running,
-                },
-            )
+        try:
+            checked = 0
+            for fut in asyncio.as_completed(tasks):
+                idx, onsite_res = await fut
+                onsite_by_idx[idx] = onsite_res
+                checked += 1
+                if onsite_res.email:
+                    emails_running += 1
+                if onsite_res.linkedin_url or onsite_res.facebook_url or onsite_res.instagram_url:
+                    socials_running += 1
+                await _emit(
+                    on_progress,
+                    {
+                        "stage": "onsite_progress",
+                        "sites_checked": checked,
+                        "sites_total": len(sites_to_crawl),
+                        "emails_found": emails_running,
+                        "socials_found": socials_running,
+                    },
+                )
+        finally:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
 
     # 4. Assemble candidate dicts cleanly
     ai_model_used = active_status.active_ai_model
@@ -946,16 +1102,22 @@ async def discover_all_sources(
 
         onsite_providers = onsite.estimated_providers_onsite if onsite else 0
         colocated_count = 0
+        addr_density = 1
         if addr:
             st_key = re.sub(r"[^a-z0-9]", "", (addr.get("address_1") or "").lower())[:14]
             ct_key = re.sub(r"[^a-z0-9]", "", (addr.get("city") or "").lower())
             if st_key:
-                colocated_count = max(
-                    colocated_count, addr_provider_counts.get(f"{st_key}|{ct_key}", 0)
-                )
+                addr_density = max(1, addr_provider_counts.get(f"{st_key}|{ct_key}", 1))
+                colocated_count = max(colocated_count, addr_density)
             ph_key = re.sub(r"\D", "", rec_phone or "")[-10:]
             if len(ph_key) >= 7:
                 colocated_count = max(colocated_count, phone_provider_counts.get(ph_key, 0))
+        elif full_address:
+            st_key = re.sub(r"[^a-z0-9]", "", full_address.split(",")[0].lower())[:14]
+            ct_key = re.sub(r"[^a-z0-9]", "", rec_city.lower())
+            if st_key:
+                addr_density = max(1, addr_provider_counts.get(f"{st_key}|{ct_key}", 1))
+                colocated_count = max(colocated_count, addr_density)
         cc_count = care_compare_counts.get(facility_name.lower(), 0)
         best_provider_count = max(onsite_providers, colocated_count, cc_count)
 
@@ -1038,17 +1200,45 @@ async def discover_all_sources(
                 if src not in ext_verified:
                     ext_verified.append(src)
 
+        website_footprint, _ = qualifier_service.classify_website_footprint(website_url)
+        chain_matched = qualifier_service.match_corporate_chain(
+            facility_name,
+            legal_name=legal_name,
+            website_url=website_url,
+            extra_keywords=request.excluded_brands,
+        )
+        if request.exclude_chains and chain_matched:
+            continue
+
+        reviews_val = place.reviews_count if place else None
+        if (
+            request.max_reviews is not None
+            and reviews_val is not None
+            and reviews_val > request.max_reviews
+        ):
+            continue
+
         enum_date = rec.enumeration_date if rec else None
+        domain_age_days = onsite.domain_age_days if onsite else None
+        domain_reg_date = onsite.domain_registered_date if onsite else None
         is_newly_opened, enum_year, recency_note = qualifier_service.assess_clinic_recency(
             enum_date,
-            reviews_count=place.reviews_count if place else None,
+            reviews_count=reviews_val,
             users_count=users_count,
+            website_footprint=website_footprint,
+            domain_age_days=domain_age_days,
         )
         phone_type, phone_type_note = qualifier_service.classify_phone_type(
             rec_phone,
             website_text=onsite.text_sample if onsite else "",
             users_count=users_count,
         )
+        if request.line_filter == "direct_local" and phone_type != "direct_local":
+            continue
+        if request.line_filter == "new_small_direct" and not (
+            phone_type == "direct_local" and (is_newly_opened or users_count <= 5)
+        ):
+            continue
 
         status_note = (
             f" Google Maps status: {place.business_status}."
@@ -1091,6 +1281,10 @@ async def discover_all_sources(
             has_website=bool(website_url),
             rating=place.rating if place else None,
             verified_externals=len(ext_verified),
+            reviews_count=reviews_val,
+            website_footprint=website_footprint,
+            address_provider_density=addr_density,
+            domain_age_days=domain_age_days,
         )
 
         assembled.append(
@@ -1108,6 +1302,8 @@ async def discover_all_sources(
                 "postal_code": rec_zip,
                 "npi": rec.npi if rec else "Unmatched",
                 "enumeration_date": enum_date,
+                "domain_registered_date": domain_reg_date,
+                "domain_age_days": domain_age_days,
                 "is_newly_opened": is_newly_opened,
                 "phone": rec_phone,
                 "primary_phone": rec_phone,
@@ -1118,7 +1314,18 @@ async def discover_all_sources(
                 "emails": list(onsite.emails) if onsite else [],
                 "email_mx_valid": onsite.email_mx_valid if onsite else None,
                 "website_url": website_url,
+                "website_footprint": website_footprint,
+                "site_status": (
+                    onsite.site_status
+                    if onsite
+                    else ("no_site" if website_footprint == "none" else "unchecked")
+                ),
+                "page_title": onsite.page_title if onsite else None,
+                "booking_cta_found": onsite.booking_cta_found if onsite else False,
                 "users_count": users_count,
+                "address_provider_density": addr_density,
+                "shared_director_count": 1,
+                "chain_matched": chain_matched,
                 "office_size_label": _office_size_label(users_count),
                 "rating": place.rating if place else None,
                 "reviews_count": place.reviews_count if place else None,
@@ -1148,10 +1355,23 @@ async def discover_all_sources(
             }
         )
 
+    # Compute shared director counts across discovered clinics before deduplication
+    director_counts: dict[str, int] = {}
+    for d in assembled:
+        d_key = dedupe_service._normalize_director_name(d.get("provider_name"))
+        if d_key:
+            director_counts[d_key] = director_counts.get(d_key, 0) + 1
+    for d in assembled:
+        d_key = dedupe_service._normalize_director_name(d.get("provider_name"))
+        if d_key and director_counts.get(d_key, 1) > 1:
+            d["shared_director_count"] = director_counts[d_key]
+
     # 5. Double-Validation Deduplication & Priority Sorting BEFORE paid AI checks
-    deduped_dicts, duplicates_removed, _ = dedupe_service.deduplicate_records(assembled)
+    deduped_dicts, duplicates_removed, _ = dedupe_service.deduplicate_records(
+        assembled, dedupe_shared_directors=request.dedupe_shared_directors
+    )
     _sort_by_priority(deduped_dicts, request.priority_mode)
-    kept_dicts = deduped_dicts[: request.limit]
+    kept_dicts = deduped_dicts[:effective_limit]
 
     # 6. Run AI / rule cross-referencing concurrently on deduplicated leads
     if request.sources.ai_cross_reference and kept_dicts:
@@ -1215,6 +1435,17 @@ async def discover_all_sources(
     _sort_by_priority(kept_dicts, request.priority_mode)
     final_items = [DiscoveredLeadItem(**d) for d in kept_dicts]
     emails_found = sum(1 for item in final_items if item.email)
+    run_warnings = outbound_guard.collect_open_circuit_warnings()
+    if places_quota_paused:
+        current_used = local_cache.get_daily_quota_usage(cache_path, "google_places")
+        run_warnings.insert(
+            0,
+            (
+                f"Google Places daily quota reached ({current_used}/{places_daily_quota} "
+                "requests today). Paused live Google Maps lookups until reset; "
+                "using cached/CMS sources."
+            ),
+        )
 
     await _emit(
         on_progress,
@@ -1234,6 +1465,7 @@ async def discover_all_sources(
             "after": len(final_items),
             "duplicates_removed": duplicates_removed,
             "emails_found": emails_found,
+            "warnings": run_warnings,
         },
     )
 
@@ -1247,6 +1479,7 @@ async def discover_all_sources(
         duplicates_removed=duplicates_removed,
         emails_found=emails_found,
         total_count=len(final_items),
+        warnings=run_warnings,
         items=final_items,
     )
 

@@ -82,6 +82,42 @@ class Settings(BaseSettings):
     discovery_cache_ttl_hours: int = Field(
         default=168, ge=1, le=8760, validation_alias="DISCOVERY_CACHE_TTL_HOURS"
     )
+    outbound_api_max_concurrency: int = Field(
+        default=2, ge=1, le=10, validation_alias="OUTBOUND_API_MAX_CONCURRENCY"
+    )
+    outbound_web_max_concurrency: int = Field(
+        default=1, ge=1, le=6, validation_alias="OUTBOUND_WEB_MAX_CONCURRENCY"
+    )
+    outbound_min_delay_ms: int = Field(
+        default=350, ge=0, le=10000, validation_alias="OUTBOUND_MIN_DELAY_MS"
+    )
+    outbound_jitter_ms: int = Field(
+        default=250, ge=0, le=10000, validation_alias="OUTBOUND_JITTER_MS"
+    )
+    outbound_max_retries: int = Field(
+        default=2, ge=0, le=5, validation_alias="OUTBOUND_MAX_RETRIES"
+    )
+    outbound_circuit_failures: int = Field(
+        default=3, ge=1, le=20, validation_alias="OUTBOUND_CIRCUIT_FAILURES"
+    )
+    outbound_circuit_cooldown_sec: int = Field(
+        default=120, ge=10, le=3600, validation_alias="OUTBOUND_CIRCUIT_COOLDOWN_SEC"
+    )
+    enable_browser_enrichment: bool = Field(
+        default=False, validation_alias="ENABLE_BROWSER_ENRICHMENT"
+    )
+    browser_ws_endpoint: str | None = Field(
+        default=None, validation_alias="BROWSER_WS_ENDPOINT"
+    )
+    browser_inspect_timeout_sec: int = Field(
+        default=10, ge=3, le=30, validation_alias="BROWSER_INSPECT_TIMEOUT_SEC"
+    )
+    google_places_daily_quota: int = Field(
+        default=500, ge=0, le=100000, validation_alias="GOOGLE_PLACES_DAILY_QUOTA"
+    )
+    rdap_lookup_enabled: bool = Field(
+        default=True, validation_alias="RDAP_LOOKUP_ENABLED"
+    )
 
     @field_validator("database_url")
     @classmethod

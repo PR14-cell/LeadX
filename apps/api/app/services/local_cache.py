@@ -55,6 +55,13 @@ def _ensure_db(db_path: str) -> sqlite3.Connection:
             outreach_status TEXT NOT NULL DEFAULT 'new',
             updated_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS daily_quota_usage (
+            usage_date TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            request_count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (usage_date, provider)
+        );
         """
     )
     return conn
@@ -368,3 +375,52 @@ def clear_saved_leads(db_path: str) -> None:
     with _ensure_db(db_path) as conn:
         conn.execute("DELETE FROM saved_leads")
         conn.commit()
+
+
+def _today_utc_str() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%d")
+
+
+def get_daily_quota_usage(db_path: str, provider: str = "google_places") -> int:
+    """Return today's persisted outbound request count for a metered provider."""
+    today = _today_utc_str()
+    with _ensure_db(db_path) as conn:
+        row = conn.execute(
+            "SELECT request_count FROM daily_quota_usage WHERE usage_date = ? AND provider = ?",
+            (today, provider),
+        ).fetchone()
+        return int(row["request_count"]) if row else 0
+
+
+def increment_daily_quota(
+    db_path: str,
+    provider: str = "google_places",
+    count: int = 1,
+) -> int:
+    """Atomically increment today's quota usage count and return the updated total."""
+    if count <= 0:
+        return get_daily_quota_usage(db_path, provider)
+    today = _today_utc_str()
+    with _ensure_db(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO daily_quota_usage (usage_date, provider, request_count)
+            VALUES (?, ?, ?)
+            ON CONFLICT(usage_date, provider) DO UPDATE SET
+                request_count = daily_quota_usage.request_count + excluded.request_count
+            """,
+            (today, provider, count),
+        )
+        conn.commit()
+        row = conn.execute(
+            "SELECT request_count FROM daily_quota_usage WHERE usage_date = ? AND provider = ?",
+            (today, provider),
+        ).fetchone()
+        return int(row["request_count"]) if row else count
+
+
+def has_daily_quota(db_path: str, provider: str, daily_limit: int) -> bool:
+    """Return True if unlimited (daily_limit <= 0) or usage is below daily_limit."""
+    if daily_limit <= 0:
+        return True
+    return get_daily_quota_usage(db_path, provider) < daily_limit

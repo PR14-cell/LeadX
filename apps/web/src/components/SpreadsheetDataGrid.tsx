@@ -13,6 +13,9 @@ interface SpreadsheetDataGridProps {
   onClearAll?: () => void;
 }
 
+const CLIENT_CHAIN_REGEX =
+  /\b(concentra|gohealth|citymd|fastmed|afc|advocate|osf|minuteclinic|cvs|walgreens|optum|medexpress|nextcare|hca)\b|american family care|aspen dental|heartland dental|one medical|villagemd|carbon health|physicians immediate care|kaiser permanente|northwestern medicine/i;
+
 export const SpreadsheetDataGrid: React.FC<SpreadsheetDataGridProps> = ({
   practices,
   onSelectPractice,
@@ -24,6 +27,9 @@ export const SpreadsheetDataGrid: React.FC<SpreadsheetDataGridProps> = ({
   const [selectedSpecialty, setSelectedSpecialty] = useState("ALL");
   const [selectedOutreach, setSelectedOutreach] = useState("ALL");
   const [connectivityFilter, setConnectivityFilter] = useState<"ALL" | "DIRECT" | "NEW_SMALL">("ALL");
+  const [maxReviewsFilter, setMaxReviewsFilter] = useState<string>("ANY");
+  const [sortBy, setSortBy] = useState<"score" | "reviews_asc" | "newest_npi">("score");
+  const [hideChains, setHideChains] = useState(false);
   const [isColumnModalOpen, setIsColumnModalOpen] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
@@ -32,38 +38,68 @@ export const SpreadsheetDataGrid: React.FC<SpreadsheetDataGridProps> = ({
     ...Array.from(new Set(practices.map((p) => p.specialty || "General"))).filter(Boolean),
   ];
 
-  const filtered = practices.filter((p) => {
-    const s = searchTerm.toLowerCase();
-    const matchSearch =
-      !searchTerm ||
-      p.name.toLowerCase().includes(s) ||
-      p.facility_name?.toLowerCase().includes(s) ||
-      p.provider_name?.toLowerCase().includes(s) ||
-      p.address?.toLowerCase().includes(s) ||
-      p.postal_code?.includes(s) ||
-      p.specialty?.toLowerCase().includes(s) ||
-      p.city?.toLowerCase().includes(s) ||
-      p.state?.toLowerCase().includes(s) ||
-      p.npi?.includes(s) ||
-      p.primary_phone?.includes(s);
+  const filtered = practices
+    .filter((p) => {
+      const s = searchTerm.toLowerCase();
+      const matchSearch =
+        !searchTerm ||
+        p.name.toLowerCase().includes(s) ||
+        p.facility_name?.toLowerCase().includes(s) ||
+        p.provider_name?.toLowerCase().includes(s) ||
+        p.address?.toLowerCase().includes(s) ||
+        p.postal_code?.includes(s) ||
+        p.specialty?.toLowerCase().includes(s) ||
+        p.city?.toLowerCase().includes(s) ||
+        p.state?.toLowerCase().includes(s) ||
+        p.npi?.includes(s) ||
+        p.primary_phone?.includes(s);
 
-    const matchSpec =
-      selectedSpecialty === "ALL" ||
-      (p.specialty && p.specialty.toLowerCase().includes(selectedSpecialty.toLowerCase()));
+      const matchSpec =
+        selectedSpecialty === "ALL" ||
+        (p.specialty && p.specialty.toLowerCase().includes(selectedSpecialty.toLowerCase()));
 
-    const currentStatus = p.outreach_status || "new";
-    const matchOutreach = selectedOutreach === "ALL" || currentStatus === selectedOutreach;
+      const currentStatus = p.outreach_status || "new";
+      const matchOutreach = selectedOutreach === "ALL" || currentStatus === selectedOutreach;
 
-    const users = p.users_count ?? p.provider_count ?? 1;
-    const matchConnectivity =
-      connectivityFilter === "ALL" ||
-      (connectivityFilter === "DIRECT" && p.phone_type === "direct_local") ||
-      (connectivityFilter === "NEW_SMALL" &&
-        p.phone_type === "direct_local" &&
-        (p.is_newly_opened || users <= 5));
+      const users = p.users_count ?? p.provider_count ?? 1;
+      const matchConnectivity =
+        connectivityFilter === "ALL" ||
+        (connectivityFilter === "DIRECT" && p.phone_type === "direct_local") ||
+        (connectivityFilter === "NEW_SMALL" &&
+          p.phone_type === "direct_local" &&
+          (p.is_newly_opened || users <= 5));
 
-    return matchSearch && matchSpec && matchOutreach && matchConnectivity;
-  });
+      const reviewsCount = p.google_reviews_count;
+      let matchReviews = true;
+      if (maxReviewsFilter === "NONE") {
+        matchReviews = reviewsCount === null || reviewsCount === undefined || reviewsCount === 0;
+      } else if (maxReviewsFilter !== "ANY") {
+        const cap = Number(maxReviewsFilter);
+        matchReviews = reviewsCount === null || reviewsCount === undefined || reviewsCount <= cap;
+      }
+
+      const isChain =
+        Boolean(p.chain_matched) ||
+        CLIENT_CHAIN_REGEX.test(`${p.facility_name || p.name} ${p.legal_name || ""} ${p.website_url || ""}`);
+      const matchChain = !hideChains || !isChain;
+
+      return matchSearch && matchSpec && matchOutreach && matchConnectivity && matchReviews && matchChain;
+    })
+    .sort((a, b) => {
+      if (sortBy === "reviews_asc") {
+        const ra = a.google_reviews_count ?? 0;
+        const rb = b.google_reviews_count ?? 0;
+        if (ra !== rb) return ra - rb;
+        return (b.lead_score ?? 0) - (a.lead_score ?? 0);
+      }
+      if (sortBy === "newest_npi") {
+        const da = a.enumeration_date || "0000-00-00";
+        const db = b.enumeration_date || "0000-00-00";
+        if (da !== db) return db.localeCompare(da);
+        return (b.lead_score ?? 0) - (a.lead_score ?? 0);
+      }
+      return (b.lead_score ?? 0) - (a.lead_score ?? 0);
+    });
 
   const handleCopyContact = (e: React.MouseEvent, practice: Practice) => {
     e.stopPropagation();
@@ -150,7 +186,7 @@ export const SpreadsheetDataGrid: React.FC<SpreadsheetDataGridProps> = ({
           />
         </div>
 
-        <div className="flex items-center space-x-2 w-full sm:w-auto">
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
           <select
             value={selectedSpecialty}
             onChange={(e) => setSelectedSpecialty(e.target.value)}
@@ -177,6 +213,30 @@ export const SpreadsheetDataGrid: React.FC<SpreadsheetDataGridProps> = ({
           </select>
 
           <select
+            value={maxReviewsFilter}
+            onChange={(e) => setMaxReviewsFilter(e.target.value)}
+            aria-label="Filter by review count"
+            className="rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 focus:border-zinc-900 focus:outline-none"
+          >
+            <option value="ANY">Any reviews</option>
+            <option value="NONE">0 / No reviews</option>
+            <option value="10">&le; 10 reviews</option>
+            <option value="20">&le; 20 reviews</option>
+            <option value="50">&le; 50 reviews</option>
+          </select>
+
+          <select
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value as any)}
+            aria-label="Sort leads"
+            className="rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 focus:border-zinc-900 focus:outline-none"
+          >
+            <option value="score">Sort: Priority score</option>
+            <option value="reviews_asc">Sort: Lowest reviews</option>
+            <option value="newest_npi">Sort: Newest NPI date</option>
+          </select>
+
+          <select
             value={selectedOutreach}
             onChange={(e) => setSelectedOutreach(e.target.value)}
             className="rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 focus:border-zinc-900 focus:outline-none"
@@ -187,6 +247,16 @@ export const SpreadsheetDataGrid: React.FC<SpreadsheetDataGridProps> = ({
             <option value="qualified">Qualified</option>
             <option value="archived">Archived</option>
           </select>
+
+          <label className="inline-flex items-center space-x-1.5 rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={hideChains}
+              onChange={(e) => setHideChains(e.target.checked)}
+              className="rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900"
+            />
+            <span>Hide chains</span>
+          </label>
         </div>
       </div>
 
@@ -254,9 +324,18 @@ export const SpreadsheetDataGrid: React.FC<SpreadsheetDataGridProps> = ({
                             {practice.provider_name}
                           </div>
                         )}
-                        <div className="text-[11px] text-zinc-400 mt-0.5 flex flex-wrap gap-2">
-                          {practice.website_url && (
+                        <div className="text-[11px] text-zinc-400 mt-0.5 flex flex-wrap items-center gap-2">
+                          {practice.website_url ? (
                             <span>{practice.website_url.replace(/^https?:\/\/(www\.)?/, "")}</span>
+                          ) : (
+                            <span className="rounded bg-zinc-100 px-1 text-[10px] text-zinc-500">
+                              No site
+                            </span>
+                          )}
+                          {practice.website_footprint === "minimal_booking" && (
+                            <span className="rounded bg-amber-50 px-1 text-[10px] text-amber-700">
+                              Minimal / booking
+                            </span>
                           )}
                           {practice.primary_email && (
                             <span className="inline-flex items-center space-x-1">
@@ -305,16 +384,41 @@ export const SpreadsheetDataGrid: React.FC<SpreadsheetDataGridProps> = ({
                           {users} {users === 1 ? "user" : "users"} &middot;{" "}
                           <span className="text-zinc-600">{practice.specialty || "General"}</span>
                         </div>
-                        <div className="mt-0.5 font-mono text-[10px] text-zinc-400">
-                          NPI {practice.npi || "—"}
+                        <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-zinc-400">
+                          <span>NPI {practice.npi || "—"}</span>
+                          {practice.enumeration_date && (
+                            <span className="font-sans text-zinc-500">
+                              &middot; {practice.enumeration_date}
+                            </span>
+                          )}
+                          {practice.domain_registered_date && (
+                            <span className="font-sans text-zinc-500">
+                              &middot; Domain {practice.domain_registered_date.slice(0, 4)}
+                            </span>
+                          )}
+                          {(practice.address_provider_density ?? 1) > 1 && (
+                            <span className="font-sans text-zinc-400">
+                              &middot; {practice.address_provider_density} at addr
+                            </span>
+                          )}
+                          {(practice.shared_director_count ?? 1) > 1 && (
+                            <span className="font-sans text-amber-700">
+                              &middot; Dir x{practice.shared_director_count}
+                            </span>
+                          )}
+                          {practice.booking_cta_found && (
+                            <span className="font-sans text-emerald-700">&middot; Booking CTA</span>
+                          )}
                         </div>
                       </td>
 
                       <td className="px-3.5 py-2.5">
                         <div className="text-zinc-800 tabular-nums">
                           {practice.google_rating
-                            ? `${practice.google_rating} ★ (${practice.google_reviews_count || 0})`
-                            : "—"}
+                            ? `${practice.google_rating} ★ (${practice.google_reviews_count ?? 0})`
+                            : practice.google_reviews_count === 0
+                              ? "0 reviews"
+                              : "No rating"}
                         </div>
                         <div className="flex flex-wrap gap-2 mt-0.5 text-[11px] text-zinc-500">
                           {practice.google_maps_url && (

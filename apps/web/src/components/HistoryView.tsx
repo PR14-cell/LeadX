@@ -6,22 +6,26 @@ import { SearchHistoryItem } from "../lib/api";
 
 interface HistoryViewProps {
   items: SearchHistoryItem[];
+  warmingCache?: boolean;
   onLoadRun: (runId: string) => void;
   onRevalidateRun: (item: SearchHistoryItem) => void;
   onDeleteRun: (runId: string) => void;
   onRefreshList: () => void;
+  onWarmCache?: () => void;
 }
 
 export const HistoryView: React.FC<HistoryViewProps> = ({
   items,
+  warmingCache = false,
   onLoadRun,
   onRevalidateRun,
   onDeleteRun,
   onRefreshList,
+  onWarmCache,
 }) => {
   return (
     <div className="space-y-4 max-w-5xl">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-zinc-900">Search history</h1>
           <p className="text-xs text-zinc-500 mt-0.5">
@@ -29,13 +33,26 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
           </p>
         </div>
 
-        <button
-          onClick={onRefreshList}
-          className="inline-flex items-center space-x-1.5 rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
-        >
-          <RefreshCw className="h-3.5 w-3.5 text-zinc-500" />
-          <span>Refresh</span>
-        </button>
+        <div className="flex items-center space-x-2">
+          {onWarmCache && items.length > 0 && (
+            <button
+              onClick={onWarmCache}
+              disabled={warmingCache}
+              title="Slowly refresh the 3 most recent queries sequentially with extra delay to avoid rate limits"
+              className="inline-flex items-center space-x-1.5 rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 text-zinc-500 ${warmingCache ? "animate-spin" : ""}`} />
+              <span>{warmingCache ? "Warming cache..." : "Warm cache (slow)"}</span>
+            </button>
+          )}
+          <button
+            onClick={onRefreshList}
+            className="inline-flex items-center space-x-1.5 rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
+          >
+            <RefreshCw className="h-3.5 w-3.5 text-zinc-500" />
+            <span>Refresh</span>
+          </button>
+        </div>
       </div>
 
       <div className="overflow-hidden rounded-lg border border-zinc-200 bg-white">

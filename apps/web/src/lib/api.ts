@@ -9,6 +9,8 @@ export interface Practice {
   phone_type?: "direct_local" | "toll_free" | "likely_ivr" | "unknown";
   phone_type_note?: string | null;
   enumeration_date?: string | null;
+  domain_registered_date?: string | null;
+  domain_age_days?: number | null;
   is_newly_opened?: boolean;
   priority_reasons?: string[];
   primary_email?: string | null;
@@ -29,6 +31,13 @@ export interface Practice {
   provider_count?: number;
   users_count?: number;
   office_size_label?: string;
+  address_provider_density?: number;
+  shared_director_count?: number;
+  website_footprint?: "none" | "minimal_booking" | "full_site";
+  site_status?: string;
+  page_title?: string | null;
+  booking_cta_found?: boolean;
+  chain_matched?: string | null;
   location_count?: number;
   employee_count?: number;
   lead_score?: number;
@@ -1014,6 +1023,33 @@ export interface KeySlotStatus {
   base_url?: string | null;
 }
 
+export interface OutboundSafetySettings {
+  api_max_concurrency: number;
+  web_max_concurrency: number;
+  min_delay_ms: number;
+  jitter_ms: number;
+  max_retries: number;
+  circuit_failures: number;
+  circuit_cooldown_sec: number;
+  enable_browser_enrichment: boolean;
+  browser_ws_configured: boolean;
+  google_places_daily_quota: number;
+  places_requests_today: number;
+  rdap_lookup_enabled: boolean;
+}
+
+export interface HostHealthItem {
+  host: string;
+  state: "healthy" | "degraded" | "open";
+  cooldown_remaining_sec: number;
+  consecutive_failures: number;
+  total_requests: number;
+  total_retries: number;
+  total_blocked: number;
+  last_status?: number | null;
+  last_reason?: string | null;
+}
+
 export interface SecretsStatus {
   npi_registry_status: "live" | "unconfigured";
   npi_registry_url: string;
@@ -1023,6 +1059,8 @@ export interface SecretsStatus {
   google_maps: KeySlotStatus;
   gemini: KeySlotStatus;
   openai: KeySlotStatus;
+  outbound_safety?: OutboundSafetySettings;
+  host_health?: HostHealthItem[];
 }
 
 export interface SaveSecretsPayload {
@@ -1040,6 +1078,34 @@ export interface SaveSecretsPayload {
   clear_google_maps?: boolean;
   clear_gemini?: boolean;
   clear_openai?: boolean;
+  outbound_api_max_concurrency?: number;
+  outbound_web_max_concurrency?: number;
+  outbound_min_delay_ms?: number;
+  outbound_jitter_ms?: number;
+  outbound_max_retries?: number;
+  outbound_circuit_failures?: number;
+  outbound_circuit_cooldown_sec?: number;
+  google_places_daily_quota?: number;
+  rdap_lookup_enabled?: boolean;
+}
+
+export interface DeepInspectResult {
+  website_url: string;
+  mode: string;
+  reachable: boolean;
+  site_status: string;
+  page_title?: string | null;
+  booking_cta_found: boolean;
+  email?: string | null;
+  emails: string[];
+  email_mx_valid?: boolean | null;
+  linkedin_url?: string | null;
+  facebook_url?: string | null;
+  instagram_url?: string | null;
+  detected_ehr: string[];
+  detected_portal?: string | null;
+  estimated_providers_onsite: number;
+  note: string;
 }
 
 export interface VerifySecretResponse {
@@ -1091,6 +1157,33 @@ export async function verifyProviderSecret(payload: {
   });
   if (!res.ok) {
     throw new Error(`Verification request failed (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function resetOutboundCircuitBreakers(host?: string): Promise<SecretsStatus> {
+  const qs = host ? `?host=${encodeURIComponent(host)}` : "";
+  const res = await fetch(`${API_BASE}/research/outbound/reset${qs}`, {
+    method: "POST",
+    headers: { Accept: "application/json" },
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to reset circuit breakers (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function deepInspectLeadSite(websiteUrl: string): Promise<DeepInspectResult> {
+  const res = await fetch(`${API_BASE}/research/deep-inspect`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify({ website_url: websiteUrl }),
+  });
+  if (!res.ok) {
+    throw new Error(`Site inspection failed (${res.status})`);
   }
   return res.json();
 }
@@ -1162,13 +1255,21 @@ export async function crossReferenceLead(payload: {
 
 export interface DiscoveryRequestPayload {
   category: string;
+  categories?: string[];
   country?: string;
   state: string;
+  states?: string[];
   city?: string;
   postal_code?: string;
   office_size?: "any" | "solo" | "small" | "medium" | "enterprise";
   priority_mode?: "new_direct" | "balanced" | "enterprise";
   limit: number;
+  all_available?: boolean;
+  max_reviews?: number | null;
+  line_filter?: "any" | "direct_local" | "new_small_direct";
+  exclude_chains?: boolean;
+  excluded_brands?: string[];
+  dedupe_shared_directors?: boolean;
   force_refresh?: boolean;
   sources: {
     npi: boolean;
@@ -1196,6 +1297,7 @@ export interface DiscoveryResult {
   history_id?: string | null;
   duplicates_removed: number;
   emails_found: number;
+  warnings?: string[];
   items: Practice[];
 }
 
@@ -1223,6 +1325,7 @@ export interface DiscoveryProgressEvent {
   before?: number;
   after?: number;
   duplicates_removed?: number;
+  warnings?: string[];
   cached_at?: string;
   detail?: string;
   response?: any;
@@ -1262,10 +1365,19 @@ function mapDiscoveredItem(item: any): Practice {
     postal_code: item.postal_code ?? null,
     npi: item.npi,
     website_url: item.website_url ?? null,
+    website_footprint: item.website_footprint ?? (item.website_url ? "full_site" : "none"),
+    site_status: item.site_status ?? (item.website_url ? "unchecked" : "no_site"),
+    page_title: item.page_title ?? null,
+    booking_cta_found: Boolean(item.booking_cta_found),
+    address_provider_density: item.address_provider_density ?? 1,
+    shared_director_count: item.shared_director_count ?? 1,
+    chain_matched: item.chain_matched ?? null,
     primary_phone: item.phone || item.primary_phone || null,
     phone_type: item.phone_type || "unknown",
     phone_type_note: item.phone_type_note ?? null,
     enumeration_date: item.enumeration_date ?? null,
+    domain_registered_date: item.domain_registered_date ?? null,
+    domain_age_days: item.domain_age_days ?? null,
     is_newly_opened: Boolean(item.is_newly_opened),
     priority_reasons: Array.isArray(item.priority_reasons) ? item.priority_reasons : [],
     primary_email: item.email ?? null,
@@ -1329,12 +1441,14 @@ function mapDiscoveryResponse(data: any): DiscoveryResult {
     history_id: data.history_id ?? null,
     duplicates_removed: data.duplicates_removed ?? 0,
     emails_found: data.emails_found ?? mapped.filter((m) => Boolean(m.primary_email)).length,
+    warnings: Array.isArray(data.warnings) ? data.warnings : [],
     items: mapped,
   };
 }
 
 export async function discoverAllSourceLeads(
-  payload: DiscoveryRequestPayload
+  payload: DiscoveryRequestPayload,
+  options?: { signal?: AbortSignal }
 ): Promise<DiscoveryResult> {
   const res = await fetch(`${API_BASE}/research/discover`, {
     method: "POST",
@@ -1343,6 +1457,7 @@ export async function discoverAllSourceLeads(
       Accept: "application/json",
     },
     body: JSON.stringify(payload),
+    signal: options?.signal,
   });
 
   if (!res.ok) {
@@ -1354,8 +1469,10 @@ export async function discoverAllSourceLeads(
 
 export async function discoverAllSourceLeadsStream(
   payload: DiscoveryRequestPayload,
-  onProgress: (evt: DiscoveryProgressEvent) => void
+  onProgress: (evt: DiscoveryProgressEvent) => void,
+  options?: { signal?: AbortSignal }
 ): Promise<DiscoveryResult> {
+  const signal = options?.signal;
   try {
     const res = await fetch(`${API_BASE}/research/discover/stream`, {
       method: "POST",
@@ -1364,47 +1481,72 @@ export async function discoverAllSourceLeadsStream(
         Accept: "application/x-ndjson, application/json",
       },
       body: JSON.stringify(payload),
+      signal,
     });
 
     if (!res.ok || !res.body) {
-      return discoverAllSourceLeads(payload);
+      return discoverAllSourceLeads(payload, { signal });
     }
 
     const reader = res.body.getReader();
+    const onAbort = () => {
+      reader.cancel().catch(() => {});
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        throw new DOMException("Scraping aborted", "AbortError");
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
     const decoder = new TextDecoder();
     let buffer = "";
     let finalResponse: DiscoveryResult | null = null;
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() || "";
+    try {
+      while (true) {
+        if (signal?.aborted) {
+          throw new DOMException("Scraping aborted", "AbortError");
+        }
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
 
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line) continue;
-        try {
-          const evt: DiscoveryProgressEvent = JSON.parse(line);
-          onProgress(evt);
-          if (evt.stage === "complete" && evt.response) {
-            finalResponse = mapDiscoveryResponse(evt.response);
-          } else if (evt.stage === "error") {
-            throw new Error(evt.detail || "Discovery error");
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line) continue;
+          try {
+            const evt: DiscoveryProgressEvent = JSON.parse(line);
+            onProgress(evt);
+            if (evt.stage === "complete" && evt.response) {
+              finalResponse = mapDiscoveryResponse(evt.response);
+            } else if (evt.stage === "error") {
+              throw new Error(evt.detail || "Discovery error");
+            }
+          } catch (err) {
+            if (err instanceof SyntaxError) continue;
+            throw err;
           }
-        } catch (err) {
-          if (err instanceof SyntaxError) continue;
-          throw err;
         }
       }
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
     }
 
     if (finalResponse) return finalResponse;
-  } catch {
-    // Fallback to standard JSON endpoint if stream fails
+  } catch (err) {
+    if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+      throw err;
+    }
+    // Fallback to standard JSON endpoint only on non-abort stream errors
   }
-  return discoverAllSourceLeads(payload);
+  if (signal?.aborted) {
+    throw new DOMException("Scraping aborted", "AbortError");
+  }
+  return discoverAllSourceLeads(payload, { signal });
 }
 
 export async function deduplicateLeadsDoubleCheck(practices: Practice[]): Promise<{
@@ -1508,6 +1650,26 @@ export async function deleteHistoryRun(runId: string): Promise<void> {
   await fetch(`${API_BASE}/research/history/${runId}`, { method: "DELETE" });
 }
 
+export interface WarmCacheResult {
+  warmed_count: number;
+  skipped_count: number;
+  stopped_early: boolean;
+  warnings: string[];
+  warmed_queries: string[];
+}
+
+export async function warmHistoryCache(limit = 3): Promise<WarmCacheResult> {
+  const res = await fetch(`${API_BASE}/research/history/warm-cache`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ limit }),
+  });
+  if (!res.ok) {
+    throw new Error(`Cache warmup failed (${res.status})`);
+  }
+  return res.json();
+}
+
 export async function fetchSavedLeads(): Promise<Practice[]> {
   try {
     const res = await fetch(`${API_BASE}/research/saved-leads`, {
@@ -1595,9 +1757,21 @@ export function getExcelExportUrl(): string {
 
 export async function downloadExcelReport(practices: Practice[]): Promise<boolean> {
   try {
-    const res = await fetch(`${API_BASE}/exports/leads/excel`, {
-      headers: { Accept: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/json" },
-    });
+    const res =
+      practices.length > 0
+        ? await fetch(`${API_BASE}/exports/leads/records/excel`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Accept: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/json",
+            },
+            body: JSON.stringify({ items: practices }),
+          })
+        : await fetch(`${API_BASE}/exports/leads/excel`, {
+            headers: {
+              Accept: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/json",
+            },
+          });
     const contentType = res.headers.get("content-type") || "";
     if (res.ok && contentType.includes("spreadsheetml")) {
       const blob = await res.blob();
@@ -1638,13 +1812,42 @@ export function exportCustomColumnsCsv(practices: Practice[], selectedFields: st
     phone: { label: "Primary Phone", getValue: (p) => p.primary_phone || "" },
     phone_type: { label: "Phone Type", getValue: (p) => p.phone_type || "unknown" },
     enumeration_date: { label: "Opened / NPI Date", getValue: (p) => p.enumeration_date || "" },
+    domain_registered_date: {
+      label: "Domain Registered Date",
+      getValue: (p) => p.domain_registered_date || "",
+    },
+    domain_age_days: {
+      label: "Domain Age (Days)",
+      getValue: (p) => (p.domain_age_days !== undefined && p.domain_age_days !== null ? p.domain_age_days : ""),
+    },
     email: { label: "Primary Email", getValue: (p) => p.primary_email || "" },
     website: { label: "Website URL", getValue: (p) => p.website_url || "" },
+    website_footprint: { label: "Website Footprint", getValue: (p) => p.website_footprint || "none" },
+    site_status: { label: "Site Pre-Check Status", getValue: (p) => p.site_status || "" },
+    page_title: { label: "Site Title", getValue: (p) => p.page_title || "" },
+    booking_cta_found: { label: "Booking CTA", getValue: (p) => (p.booking_cta_found ? "Yes" : "No") },
     google_rating: {
       label: "Google Rating",
       getValue: (p) => (p.google_rating ? `${p.google_rating} (${p.google_reviews_count || 0} reviews)` : ""),
     },
+    reviews_count: {
+      label: "Reviews Count",
+      getValue: (p) => (p.google_reviews_count !== undefined && p.google_reviews_count !== null ? p.google_reviews_count : ""),
+    },
     providers: { label: "No. of Users / Providers", getValue: (p) => p.users_count ?? p.provider_count ?? 1 },
+    address_provider_density: {
+      label: "Address Provider Density",
+      getValue: (p) => p.address_provider_density ?? 1,
+    },
+    shared_director_count: {
+      label: "Shared Director Clinics",
+      getValue: (p) => p.shared_director_count ?? 1,
+    },
+    chain_matched: { label: "Chain Flag", getValue: (p) => p.chain_matched || "" },
+    priority_reasons: {
+      label: "Priority Signals",
+      getValue: (p) => (p.priority_reasons || []).join("; "),
+    },
     locations: { label: "Locations Count", getValue: (p) => p.location_count ?? 1 },
     ai_confidence: {
       label: "AI Match Accuracy %",
@@ -1686,15 +1889,21 @@ export function exportToCsv(practices: Practice[]): void {
     "provider_name",
     "specialty",
     "npi",
+    "enumeration_date",
     "phone",
+    "phone_type",
     "email",
     "address",
     "city",
     "state",
     "postal_code",
     "website",
+    "website_footprint",
     "google_rating",
+    "reviews_count",
     "providers",
+    "address_provider_density",
+    "priority_reasons",
     "ai_confidence",
     "linkedin",
     "lead_score",

@@ -1,11 +1,12 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { X, RefreshCw, CheckCircle2, AlertCircle, Lock, HelpCircle, Trash2 } from "lucide-react";
+import { X, RefreshCw, CheckCircle2, AlertCircle, Lock, HelpCircle, Trash2, ShieldCheck } from "lucide-react";
 import {
   SecretsStatus,
   VerifySecretResponse,
   fetchSecretsStatus,
+  resetOutboundCircuitBreakers,
   savePrivateSecrets,
   verifyProviderSecret,
 } from "../lib/api";
@@ -36,6 +37,16 @@ export const ApiConnectionsModal: React.FC<ApiConnectionsModalProps> = ({
   const [openaiModel, setOpenaiModel] = useState("gpt-4o-mini");
   const [openaiBaseUrl, setOpenaiBaseUrl] = useState("https://api.openai.com/v1");
   const [aiProvider, setAiProvider] = useState<"auto" | "gemini" | "openai" | "heuristic">("auto");
+  const [apiConc, setApiConc] = useState(2);
+  const [webConc, setWebConc] = useState(1);
+  const [minDelayMs, setMinDelayMs] = useState(350);
+  const [jitterMs, setJitterMs] = useState(250);
+  const [maxRetries, setMaxRetries] = useState(2);
+  const [circuitFailures, setCircuitFailures] = useState(3);
+  const [circuitCooldownSec, setCircuitCooldownSec] = useState(120);
+  const [placesDailyQuota, setPlacesDailyQuota] = useState(500);
+  const [rdapLookupEnabled, setRdapLookupEnabled] = useState(true);
+  const [resettingBreakers, setResettingBreakers] = useState(false);
 
   const [showGuide, setShowGuide] = useState<Record<string, boolean>>({});
   const [testingProvider, setTestingProvider] = useState<string | null>(null);
@@ -54,6 +65,17 @@ export const ApiConnectionsModal: React.FC<ApiConnectionsModalProps> = ({
       setGeminiModel(s.gemini.model || "gemini-2.5-flash");
       setOpenaiModel(s.openai.model || "gpt-4o-mini");
       setOpenaiBaseUrl(s.openai.base_url || "https://api.openai.com/v1");
+      if (s.outbound_safety) {
+        setApiConc(s.outbound_safety.api_max_concurrency);
+        setWebConc(s.outbound_safety.web_max_concurrency);
+        setMinDelayMs(s.outbound_safety.min_delay_ms);
+        setJitterMs(s.outbound_safety.jitter_ms);
+        setMaxRetries(s.outbound_safety.max_retries);
+        setCircuitFailures(s.outbound_safety.circuit_failures);
+        setCircuitCooldownSec(s.outbound_safety.circuit_cooldown_sec);
+        setPlacesDailyQuota(s.outbound_safety.google_places_daily_quota ?? 500);
+        setRdapLookupEnabled(s.outbound_safety.rdap_lookup_enabled ?? true);
+      }
     } catch {
       setErrorBanner("Could not reach backend API to load key status.");
     } finally {
@@ -167,6 +189,15 @@ export const ApiConnectionsModal: React.FC<ApiConnectionsModalProps> = ({
         openai_model: openaiModel.trim() || "gpt-4o-mini",
         openai_base_url: openaiBaseUrl.trim() || "https://api.openai.com/v1",
         ai_provider: aiProvider,
+        outbound_api_max_concurrency: apiConc,
+        outbound_web_max_concurrency: webConc,
+        outbound_min_delay_ms: minDelayMs,
+        outbound_jitter_ms: jitterMs,
+        outbound_max_retries: maxRetries,
+        outbound_circuit_failures: circuitFailures,
+        outbound_circuit_cooldown_sec: circuitCooldownSec,
+        google_places_daily_quota: placesDailyQuota,
+        rdap_lookup_enabled: rdapLookupEnabled,
       });
       // Wipe plaintext fields from browser state immediately after saving to vault
       setCmsKeyInput("");
@@ -642,6 +673,188 @@ export const ApiConnectionsModal: React.FC<ApiConnectionsModalProps> = ({
                 </div>
               )}
             </div>
+          </div>
+
+          {/* Outbound Rate Limits, Pacing & Circuit Breakers */}
+          <div className="rounded-md border border-zinc-200 p-3.5 space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center space-x-1.5">
+                <ShieldCheck className="h-3.5 w-3.5 text-zinc-700" />
+                <span className="font-medium text-zinc-900">
+                  Rate Limits, Pacing &amp; Anti-Block Safeguards
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={resettingBreakers}
+                onClick={async () => {
+                  setResettingBreakers(true);
+                  try {
+                    const updated = await resetOutboundCircuitBreakers();
+                    setStatus(updated);
+                  } finally {
+                    setResettingBreakers(false);
+                  }
+                }}
+                className="rounded border border-zinc-200 bg-white px-2 py-0.5 text-[11px] font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+              >
+                {resettingBreakers ? "Resetting..." : "Reset host breakers"}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+              <label className="space-y-1">
+                <span className="text-zinc-500 block">API conc / host</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={apiConc}
+                  onChange={(e) => setApiConc(Math.max(1, Math.min(10, Number(e.target.value) || 1)))}
+                  className="w-full rounded border border-zinc-300 px-2 py-1 text-xs tabular-nums"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-zinc-500 block">Web conc / host</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={6}
+                  value={webConc}
+                  onChange={(e) => setWebConc(Math.max(1, Math.min(6, Number(e.target.value) || 1)))}
+                  className="w-full rounded border border-zinc-300 px-2 py-1 text-xs tabular-nums"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-zinc-500 block">Min delay (ms)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={10000}
+                  value={minDelayMs}
+                  onChange={(e) =>
+                    setMinDelayMs(Math.max(0, Math.min(10000, Number(e.target.value) || 0)))
+                  }
+                  className="w-full rounded border border-zinc-300 px-2 py-1 text-xs tabular-nums"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-zinc-500 block">Jitter (ms)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={10000}
+                  value={jitterMs}
+                  onChange={(e) =>
+                    setJitterMs(Math.max(0, Math.min(10000, Number(e.target.value) || 0)))
+                  }
+                  className="w-full rounded border border-zinc-300 px-2 py-1 text-xs tabular-nums"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-zinc-500 block">Max retries</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={5}
+                  value={maxRetries}
+                  onChange={(e) =>
+                    setMaxRetries(Math.max(0, Math.min(5, Number(e.target.value) || 0)))
+                  }
+                  className="w-full rounded border border-zinc-300 px-2 py-1 text-xs tabular-nums"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-zinc-500 block">Breaker errors</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={20}
+                  value={circuitFailures}
+                  onChange={(e) =>
+                    setCircuitFailures(Math.max(1, Math.min(20, Number(e.target.value) || 1)))
+                  }
+                  className="w-full rounded border border-zinc-300 px-2 py-1 text-xs tabular-nums"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-zinc-500 block">Cooldown window (sec)</span>
+                <input
+                  type="number"
+                  min={10}
+                  max={3600}
+                  value={circuitCooldownSec}
+                  onChange={(e) =>
+                    setCircuitCooldownSec(
+                      Math.max(10, Math.min(3600, Number(e.target.value) || 10))
+                    )
+                  }
+                  className="w-full rounded border border-zinc-300 px-2 py-1 text-xs tabular-nums"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-zinc-500 block">
+                  Places daily quota (today: {status?.outbound_safety?.places_requests_today ?? 0})
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  max={100000}
+                  value={placesDailyQuota}
+                  onChange={(e) =>
+                    setPlacesDailyQuota(
+                      Math.max(0, Math.min(100000, Number(e.target.value) || 0))
+                    )
+                  }
+                  className="w-full rounded border border-zinc-300 px-2 py-1 text-xs tabular-nums"
+                />
+              </label>
+            </div>
+
+            <label className="flex items-center space-x-2 text-[11px] text-zinc-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={rdapLookupEnabled}
+                onChange={(e) => setRdapLookupEnabled(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-zinc-300 text-zinc-900"
+              />
+              <span>Verify newly launched clinic domains via cached RDAP lookup</span>
+            </label>
+
+            {status?.outbound_safety && (
+              <div className="text-[11px] text-zinc-500">
+                Optional browser inspect:{" "}
+                <strong className="text-zinc-800">
+                  {status.outbound_safety.enable_browser_enrichment ||
+                  status.outbound_safety.browser_ws_configured
+                    ? "Enabled"
+                    : "HTTP fallback only (set --profile browser + ENABLE_BROWSER_ENRICHMENT=true)"}
+                </strong>
+              </div>
+            )}
+
+            {status?.host_health && status.host_health.length > 0 && (
+              <div className="rounded bg-zinc-50 border border-zinc-200 p-2 space-y-1 max-h-28 overflow-y-auto text-[11px]">
+                {status.host_health.map((h) => (
+                  <div key={h.host} className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-zinc-700 truncate">{h.host}</span>
+                    <span
+                      className={`shrink-0 font-medium ${
+                        h.state === "open"
+                          ? "text-rose-700"
+                          : h.state === "degraded"
+                            ? "text-amber-700"
+                            : "text-emerald-700"
+                      }`}
+                    >
+                      {h.state === "open"
+                        ? `paused ${h.cooldown_remaining_sec}s`
+                        : `${h.state} (${h.total_requests} req)`}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
 

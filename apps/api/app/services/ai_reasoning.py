@@ -12,7 +12,7 @@ from app.schemas.research import (
     AICrossReferenceResponse,
     DiscrepancyItem,
 )
-from app.services import secrets_vault
+from app.services import outbound_guard, secrets_vault
 
 logger = logging.getLogger(__name__)
 
@@ -320,7 +320,9 @@ def verify_gemini_key(api_key: str, model_name: str = "gemini-2.5-flash") -> tup
     }
     try:
         with httpx.Client(timeout=12.0) as client:
-            resp = client.post(url, headers=headers, json=body)
+            resp = outbound_guard.guarded_sync_request(
+                client, "POST", url, headers=headers, json=body
+            )
         if resp.status_code == 200:
             return True, f"Gemini API verified ({model})."
         err_msg = _extract_provider_error(resp, clean_key)
@@ -349,7 +351,9 @@ def verify_openai_key(
     }
     try:
         with httpx.Client(timeout=12.0) as client:
-            resp = client.post(endpoint, headers=headers, json=body)
+            resp = outbound_guard.guarded_sync_request(
+                client, "POST", endpoint, headers=headers, json=body
+            )
         if resp.status_code == 200:
             return True, f"OpenAI API verified ({model})."
         err_msg = _extract_provider_error(resp, clean_key)
@@ -375,7 +379,9 @@ def cross_reference_with_gemini(
 
     try:
         with httpx.Client(timeout=20.0) as client:
-            resp = client.post(url, headers=headers, json=request_body)
+            resp = outbound_guard.guarded_sync_request(
+                client, "POST", url, headers=headers, json=request_body
+            )
             if resp.status_code != 200:
                 logger.warning("Gemini API returned status %s. Falling back.", resp.status_code)
                 return heuristic_cross_reference(
@@ -423,11 +429,15 @@ def cross_reference_with_openai(
 
     try:
         with httpx.Client(timeout=20.0) as client:
-            resp = client.post(endpoint, headers=headers, json=body)
+            resp = outbound_guard.guarded_sync_request(
+                client, "POST", endpoint, headers=headers, json=body
+            )
             # Retry without json_object/temperature if unsupported by model
             if resp.status_code == 400:
                 fallback_body = {"model": model_name, "messages": messages}
-                resp = client.post(endpoint, headers=headers, json=fallback_body)
+                resp = outbound_guard.guarded_sync_request(
+                    client, "POST", endpoint, headers=headers, json=fallback_body
+                )
 
             if resp.status_code != 200:
                 logger.warning("OpenAI API returned status %s. Falling back.", resp.status_code)

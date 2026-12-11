@@ -4,13 +4,14 @@ import json
 import logging
 import re
 from dataclasses import asdict, dataclass, field
+from datetime import UTC, date, datetime
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-from app.services import local_cache
-from app.services.outbound import SafeOutboundClient
+from app.services import local_cache, outbound_guard
+from app.services.outbound import OutboundFetchError, SafeOutboundClient
 from app.services.web_research import USER_AGENT, detect_technology_signals
 
 logger = logging.getLogger(__name__)
@@ -85,10 +86,30 @@ _CONTACT_PATH_HINTS = ("/contact", "/contact-us", "/appointments", "/appointment
 _TEAM_PATH_HINTS = ("/providers", "/our-doctors", "/doctors", "/team", "/staff", "/about")
 
 
+_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_BOOKING_CTA_HINTS = (
+    "book online",
+    "book appointment",
+    "book now",
+    "schedule appointment",
+    "request an appointment",
+    "request appointment",
+    "online scheduling",
+    "zocdoc.com",
+    "calendly.com",
+    "acuityscheduling.com",
+    "patient portal",
+    "contact us",
+)
+
+
 @dataclass
 class OnsiteIntelligence:
     website_url: str
     reachable: bool = False
+    site_status: str = "no_site"
+    page_title: str | None = None
+    booking_cta_found: bool = False
     email: str | None = None
     emails: list[str] = field(default_factory=list)
     email_mx_valid: bool | None = None
@@ -102,6 +123,8 @@ class OnsiteIntelligence:
     estimated_providers_onsite: int = 0
     accepting_new_patients: bool | None = None
     telehealth_available: bool = False
+    domain_registered_date: str | None = None
+    domain_age_days: int | None = None
     text_sample: str = ""
     from_cache: bool = False
 
@@ -278,10 +301,31 @@ def find_contact_subpage_url(base_url: str, html: str) -> str | None:
 
 
 def parse_onsite_html(website_url: str, html: str) -> OnsiteIntelligence:
-    """Extract emails, JSON-LD data, social profiles, EHR signals, and clinician count."""
-    result = OnsiteIntelligence(website_url=website_url, reachable=bool(html))
+    """Extract title, CTAs, emails, JSON-LD, social profiles, EHR signals, and clinician count."""
     if not html:
-        return result
+        return OnsiteIntelligence(
+            website_url=website_url, reachable=False, site_status="unreachable"
+        )
+
+    if outbound_guard.looks_like_bot_challenge(html):
+        title_m = _TITLE_RE.search(html)
+        raw_t = (
+            re.sub(r"\s+", " ", html_lib.unescape(title_m.group(1))).strip()[:120]
+            if title_m
+            else None
+        )
+        return OnsiteIntelligence(
+            website_url=website_url,
+            reachable=False,
+            site_status="challenge",
+            page_title=raw_t,
+        )
+
+    result = OnsiteIntelligence(website_url=website_url, reachable=True, site_status="ok")
+    title_match = _TITLE_RE.search(html)
+    if title_match:
+        cleaned_title = re.sub(r"\s+", " ", html_lib.unescape(title_match.group(1))).strip()
+        result.page_title = cleaned_title[:140] if cleaned_title else None
 
     # 1. Emails & JSON-LD structured provider counts
     emails = _extract_emails_from_html(html, site_url=website_url)
@@ -327,6 +371,9 @@ def parse_onsite_html(website_url: str, html: str) -> OnsiteIntelligence:
         result.accepting_new_patients = True
     if "telehealth" in lower_text or "virtual visit" in lower_text or "video visit" in lower_text:
         result.telehealth_available = True
+    raw_lower = html.lower()
+    if any(hint in lower_text or hint in raw_lower for hint in _BOOKING_CTA_HINTS):
+        result.booking_cta_found = True
 
     result.text_sample = text_only[:1500]
     return result
@@ -346,6 +393,9 @@ def _merge_onsite(primary: OnsiteIntelligence, extra: OnsiteIntelligence) -> Ons
     return OnsiteIntelligence(
         website_url=primary.website_url,
         reachable=primary.reachable or extra.reachable,
+        site_status="ok" if (primary.reachable or extra.reachable) else primary.site_status,
+        page_title=primary.page_title or extra.page_title,
+        booking_cta_found=primary.booking_cta_found or extra.booking_cta_found,
         email=combined_emails[0] if combined_emails else None,
         emails=combined_emails,
         email_mx_valid=(
@@ -369,6 +419,12 @@ def _merge_onsite(primary: OnsiteIntelligence, extra: OnsiteIntelligence) -> Ons
             else extra.accepting_new_patients
         ),
         telehealth_available=primary.telehealth_available or extra.telehealth_available,
+        domain_registered_date=primary.domain_registered_date or extra.domain_registered_date,
+        domain_age_days=(
+            primary.domain_age_days
+            if primary.domain_age_days is not None
+            else extra.domain_age_days
+        ),
         text_sample=f"{primary.text_sample} {extra.text_sample}".strip()[:1500],
         from_cache=primary.from_cache,
     )
@@ -409,7 +465,9 @@ async def check_email_mx_valid(
 
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.get(
+            resp = await outbound_guard.guarded_async_request(
+                client,
+                "GET",
                 "https://cloudflare-dns.com/dns-query",
                 params={"name": domain, "type": "MX"},
                 headers={"Accept": "application/dns-json"},
@@ -427,6 +485,91 @@ async def check_email_mx_valid(
         return valid
     except Exception:
         return None
+
+
+def _parse_rdap_registration(data: Any) -> tuple[str | None, int | None]:
+    """Parse earliest registration date and age in days from an RDAP domain JSON payload."""
+    if not isinstance(data, dict):
+        return None, None
+    events = data.get("events")
+    if not isinstance(events, list):
+        return None, None
+
+    earliest: date | None = None
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        action = str(ev.get("eventAction") or "").strip().lower()
+        if action not in {"registration", "registered"}:
+            continue
+        raw_dt = str(ev.get("eventDate") or "").strip()
+        match = re.match(r"(\d{4})-(\d{2})-(\d{2})", raw_dt)
+        if not match:
+            continue
+        try:
+            dt = date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+        except ValueError:
+            continue
+        if earliest is None or dt < earliest:
+            earliest = dt
+
+    if earliest is None:
+        return None, None
+    age_days = max(0, (datetime.now(UTC).date() - earliest).days)
+    return earliest.isoformat(), age_days
+
+
+async def check_domain_age_rdap(
+    website_url: str | None,
+    *,
+    cache_db_path: str | None = None,
+    timeout: float = 2.5,
+) -> tuple[str | None, int | None]:
+    """Look up domain registration date via cached RDAP JSON (https://rdap.org/domain/...)."""
+    if not website_url:
+        return None, None
+    normalized = _normalize_https_url(website_url)
+    if not normalized:
+        return None, None
+    root = _root_domain(urlsplit(normalized).hostname)
+    if not root or "." not in root or root.endswith((".example.org", ".example.com")):
+        return None, None
+
+    cache_key = f"rdap:{root}"
+    if cache_db_path:
+        cached = local_cache.get_cached_onsite(cache_db_path, cache_key)
+        if cached is not None and "registered_date" in cached:
+            reg_str = cached.get("registered_date")
+            age_val = cached.get("age_days")
+            if isinstance(reg_str, str):
+                try:
+                    dt = date.fromisoformat(reg_str[:10])
+                    age_val = max(0, (datetime.now(UTC).date() - dt).days)
+                except ValueError:
+                    pass
+            return reg_str, age_val if isinstance(age_val, int) else None
+
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+            resp = await outbound_guard.guarded_async_request(
+                client,
+                "GET",
+                f"https://rdap.org/domain/{root}",
+                headers={"Accept": "application/rdap+json, application/json"},
+            )
+        if resp.status_code != 200:
+            return None, None
+        reg_date, age_days = _parse_rdap_registration(resp.json())
+        if cache_db_path:
+            local_cache.set_cached_onsite(
+                cache_db_path,
+                cache_key,
+                {"registered_date": reg_date, "age_days": age_days},
+                ttl_hours=720,
+            )
+        return reg_date, age_days
+    except Exception:
+        return None, None
 
 
 def _sync_scrape_site(
@@ -448,6 +591,12 @@ def _sync_scrape_site(
             return OnsiteIntelligence(
                 website_url=cached.get("website_url", normalized),
                 reachable=bool(cached.get("reachable")),
+                site_status=str(
+                    cached.get("site_status")
+                    or ("ok" if cached.get("reachable") else "unreachable")
+                ),
+                page_title=cached.get("page_title"),
+                booking_cta_found=bool(cached.get("booking_cta_found")),
                 email=cached.get("email"),
                 emails=list(cached.get("emails", [])),
                 email_mx_valid=cached.get("email_mx_valid"),
@@ -461,6 +610,8 @@ def _sync_scrape_site(
                 estimated_providers_onsite=int(cached.get("estimated_providers_onsite", 0)),
                 accepting_new_patients=cached.get("accepting_new_patients"),
                 telehealth_available=bool(cached.get("telehealth_available")),
+                domain_registered_date=cached.get("domain_registered_date"),
+                domain_age_days=cached.get("domain_age_days"),
                 text_sample=cached.get("text_sample", ""),
                 from_cache=True,
             )
@@ -471,7 +622,22 @@ def _sync_scrape_site(
         html = resp.body.decode("utf-8", errors="replace")
         parsed = parse_onsite_html(resp.final_url, html)
 
-        # Follow up to 3 contact/provider subpages to enrich emails & provider counts
+        if parsed.site_status == "challenge":
+            host = urlsplit(resp.final_url).hostname or normalized
+            outbound_guard.record_host_failure(
+                host,
+                policy=outbound_guard.get_runtime_policy(),
+                status_code=403,
+                reason="Bot challenge detected during pre-check",
+                trip_immediately=True,
+            )
+            if cache_db_path:
+                local_cache.set_cached_onsite(
+                    cache_db_path, cache_key, asdict(parsed), ttl_hours=ttl_hours
+                )
+            return parsed
+
+        # Follow up to 3 contact/provider subpages only after lightweight pre-check succeeds
         subpages = find_subpage_urls(resp.final_url, html, limit=3)
         for sub_url in subpages:
             try:
@@ -488,9 +654,15 @@ def _sync_scrape_site(
                 cache_db_path, cache_key, asdict(parsed), ttl_hours=ttl_hours
             )
         return parsed
+    except OutboundFetchError as exc:
+        logger.debug("Onsite scrape skipped for %s: %s", normalized, exc)
+        st = "blocked" if exc.status_code in {403, 429} else "unreachable"
+        return OnsiteIntelligence(website_url=normalized, reachable=False, site_status=st)
     except Exception as exc:
         logger.debug("Onsite scrape skipped for %s: %s", normalized, type(exc).__name__)
-        return OnsiteIntelligence(website_url=normalized, reachable=False)
+        return OnsiteIntelligence(
+            website_url=normalized, reachable=False, site_status="unreachable"
+        )
 
 
 async def scrape_onsite_website(
