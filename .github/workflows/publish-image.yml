@@ -53,8 +53,8 @@ jobs:
 
       - name: Validate Docker Compose configs
         run: |
-          docker compose config -q
-          docker compose -f compose.fullstack.yaml config -q
+          docker compose --profile browser config -q
+          docker compose -f compose.fullstack.yaml --profile migration --profile devtools --profile browser config -q
           docker compose -f compose.standalone.yaml config -q
 
   publish-image:
@@ -102,10 +102,14 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Trigger Render deploy hook (optional)
-        if: ${{ secrets.RENDER_DEPLOY_HOOK_URL != '' }}
-        run: curl -fsS -X POST "${{ secrets.RENDER_DEPLOY_HOOK_URL }}"
-
-      - name: Trigger custom deploy webhook (optional)
-        if: ${{ secrets.DEPLOY_WEBHOOK_URL != '' }}
-        run: curl -fsS -X POST "${{ secrets.DEPLOY_WEBHOOK_URL }}"
+      - name: Trigger optional deploy hooks
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+          DEPLOY_WEBHOOK_URL: ${{ secrets.DEPLOY_WEBHOOK_URL }}
+        run: |
+          if [ -n "${RENDER_DEPLOY_HOOK_URL:-}" ]; then
+            curl -fsS -X POST "$RENDER_DEPLOY_HOOK_URL"
+          fi
+          if [ -n "${DEPLOY_WEBHOOK_URL:-}" ]; then
+            curl -fsS -X POST "$DEPLOY_WEBHOOK_URL"
+          fi
