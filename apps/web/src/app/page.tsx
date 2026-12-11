@@ -37,6 +37,7 @@ export default function App() {
   const [historyItems, setHistoryItems] = useState<SearchHistoryItem[]>([]);
   const [selectedPractice, setSelectedPractice] = useState<Practice | null>(null);
   const [warmingCache, setWarmingCache] = useState(false);
+  const [refreshingHistory, setRefreshingHistory] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [isConnectionsOpen, setIsConnectionsOpen] = useState(false);
   const [apiOverrides] = useState<RuntimeApiOverrides>({});
@@ -49,10 +50,15 @@ export default function App() {
     }, 3500);
   };
 
-  const refreshHistory = () => {
+  const refreshHistory = (notify = false) => {
+    setRefreshingHistory(true);
     fetchSearchHistory()
-      .then(setHistoryItems)
-      .catch(() => {});
+      .then((rows) => {
+        setHistoryItems(rows);
+        if (notify) showToast(`History synced (${rows.length} runs)`);
+      })
+      .catch(() => {})
+      .finally(() => setRefreshingHistory(false));
   };
 
   useEffect(() => {
@@ -64,6 +70,12 @@ export default function App() {
       .catch(() => {});
     refreshHistory();
   }, []);
+
+  useEffect(() => {
+    if (currentTab === "history") {
+      refreshHistory();
+    }
+  }, [currentTab]);
 
   const mergeIntoSavedLeads = async (incoming: Practice[]) => {
     setPractices((prev) => {
@@ -139,10 +151,23 @@ export default function App() {
   const handleRevalidateHistoryRun = async (item: SearchHistoryItem) => {
     try {
       showToast(`Revalidating "${item.query_summary}"...`);
+      const parsedCats = item.category
+        .split(",")
+        .map((c) => c.trim())
+        .filter(Boolean);
+      const parsedStates =
+        item.state === "MULTI"
+          ? ["ALL"]
+          : item.state
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean);
       const fresh = await discoverAllSourceLeads({
-        category: item.category,
+        category: parsedCats[0] || item.category,
+        categories: parsedCats.length > 0 ? parsedCats : [item.category],
         country: item.country,
-        state: item.state,
+        state: parsedStates[0] || "ALL",
+        states: parsedStates.length > 0 ? parsedStates : ["ALL"],
         city: item.city || undefined,
         postal_code: item.postal_code || undefined,
         office_size: (item.office_size as any) || "any",
@@ -280,10 +305,11 @@ export default function App() {
             <HistoryView
               items={historyItems}
               warmingCache={warmingCache}
+              refreshing={refreshingHistory}
               onLoadRun={handleLoadHistoryRun}
               onRevalidateRun={handleRevalidateHistoryRun}
               onDeleteRun={handleDeleteHistoryRun}
-              onRefreshList={refreshHistory}
+              onRefreshList={() => refreshHistory(true)}
               onWarmCache={handleWarmHistoryCache}
             />
           )}

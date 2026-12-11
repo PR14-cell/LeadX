@@ -154,7 +154,7 @@ class AllSourceDiscoveryRequest(BaseModel):
     category: str = Field(default="Cardiology", min_length=1, max_length=160)
     categories: list[str] = Field(default_factory=list)
     country: str = Field(default="US", max_length=10)
-    state: str = Field(default="IL", max_length=20)
+    state: str = Field(default="IL", max_length=120)
     states: list[str] = Field(default_factory=list)
     city: str | None = Field(default=None, max_length=160)
     postal_code: str | None = Field(default=None, max_length=80)

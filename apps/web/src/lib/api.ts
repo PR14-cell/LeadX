@@ -1546,6 +1546,25 @@ export async function discoverAllSourceLeadsStream(
     let finalResponse: DiscoveryResult | null = null;
 
     try {
+      const processLine = (rawLine: string) => {
+        const line = rawLine.trim();
+        if (!line) return;
+        try {
+          const evt: DiscoveryProgressEvent = JSON.parse(line);
+          if (evt.stage === "ping") return;
+          onProgress(evt);
+          if (evt.stage === "complete" && evt.response) {
+            finalResponse = mapDiscoveryResponse(evt.response);
+          } else if (evt.stage === "error") {
+            streamExplicitError = new Error(evt.detail || "Search failed on backend.");
+            throw streamExplicitError;
+          }
+        } catch (err) {
+          if (err instanceof SyntaxError) return;
+          throw err;
+        }
+      };
+
       while (true) {
         if (signal?.aborted) {
           throw new DOMException("Scraping aborted", "AbortError");
@@ -1557,23 +1576,11 @@ export async function discoverAllSourceLeadsStream(
         buffer = lines.pop() || "";
 
         for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line) continue;
-          try {
-            const evt: DiscoveryProgressEvent = JSON.parse(line);
-            if (evt.stage === "ping") continue;
-            onProgress(evt);
-            if (evt.stage === "complete" && evt.response) {
-              finalResponse = mapDiscoveryResponse(evt.response);
-            } else if (evt.stage === "error") {
-              streamExplicitError = new Error(evt.detail || "Search failed on backend.");
-              throw streamExplicitError;
-            }
-          } catch (err) {
-            if (err instanceof SyntaxError) continue;
-            throw err;
-          }
+          processLine(rawLine);
         }
+      }
+      if (buffer.trim()) {
+        processLine(buffer);
       }
     } finally {
       signal?.removeEventListener("abort", onAbort);

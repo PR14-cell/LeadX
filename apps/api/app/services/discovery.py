@@ -536,6 +536,10 @@ async def discover_all_sources(
 
     # Return cached dataset unless force_refresh (revalidate) is requested
     cache_path = settings.discovery_cache_path
+    state_to_record = (
+        ",".join(effective_states) if len(effective_states) > 1 else state_code
+    )
+    cat_to_record = ",".join(effective_categories)
     if not request.force_refresh:
         cached = local_cache.get_cached_query(cache_path, cache_key)
         if cached:
@@ -547,10 +551,10 @@ async def discover_all_sources(
                 cache_key=cache_key,
                 query_summary=query_summary,
                 country=country_code,
-                state=state_code,
+                state=state_to_record,
                 city=city_clean,
                 postal_code=area_or_zip,
-                category=category,
+                category=cat_to_record,
                 office_size=request.office_size,
                 total_count=int(cached_dict.get("total_count", 0)),
                 duplicates_removed=int(cached_dict.get("duplicates_removed", 0)),
@@ -1499,10 +1503,10 @@ async def discover_all_sources(
         cache_key=cache_key,
         query_summary=query_summary,
         country=country_code,
-        state=state_code,
+        state=state_to_record,
         city=city_clean,
         postal_code=area_or_zip,
-        category=category,
+        category=cat_to_record,
         office_size=request.office_size,
         total_count=len(final_items),
         duplicates_removed=duplicates_removed,

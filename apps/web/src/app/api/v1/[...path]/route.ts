@@ -67,6 +67,9 @@ async function forwardRequest(
       const val = upstream.headers.get(h);
       if (val) respHeaders.set(h, val);
     }
+    if (!respHeaders.has("cache-control")) {
+      respHeaders.set("cache-control", "no-store, no-cache, must-revalidate");
+    }
 
     return new Response(upstream.body, {
       status: upstream.status,

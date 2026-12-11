@@ -356,10 +356,20 @@ async def warm_history_cache(
             if office_val not in {"any", "solo", "small", "medium", "enterprise"}:
                 office_val = "any"
             raw_count = int(entry.get("total_count") or 25)
+            cat_str = str(entry.get("category") or "Cardiology")
+            raw_cats = [c.strip() for c in cat_str.split(",") if c.strip()]
+            raw_state = str(entry.get("state") or "IL")
+            raw_states = (
+                ["ALL"]
+                if raw_state == "MULTI"
+                else [s.strip() for s in raw_state.split(",") if s.strip()]
+            )
             req = AllSourceDiscoveryRequest(
-                category=str(entry.get("category") or "Cardiology"),
+                category=(raw_cats[0] if raw_cats else "Cardiology"),
+                categories=raw_cats or ["Cardiology"],
                 country=str(entry.get("country") or "US"),
-                state=str(entry.get("state") or "IL"),
+                state=(raw_states[0] if raw_states else "ALL"),
+                states=raw_states or ["ALL"],
                 city=entry.get("city"),
                 postal_code=entry.get("postal_code"),
                 office_size=office_val,  # type: ignore[arg-type]

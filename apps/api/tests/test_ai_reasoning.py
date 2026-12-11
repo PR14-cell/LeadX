@@ -1550,6 +1550,39 @@ def test_security_ssrf_exfiltration_formula_injection_and_prod_hardening(
         assert prod_client.get("/openapi.json").status_code == 404
         assert prod_client.get("/docs").status_code == 404
 
+    # 6. Multi-state / multi-category searches record comma-joined history & warm-cache cleanly
+    multi_resp = practice_client.post(
+        "/api/v1/research/discover",
+        json={
+            "category": "Cardiology",
+            "categories": ["Cardiology", "Dental"],
+            "country": "US",
+            "state": "IL",
+            "states": ["IL", "WI"],
+            "city": "Chicago",
+            "limit": 5,
+            "sources": {
+                "npi": False,
+                "google_maps": False,
+                "websites": False,
+                "search_engines": False,
+                "social_media": False,
+                "doximity": False,
+                "ai_cross_reference": False,
+            },
+        },
+    )
+    assert multi_resp.status_code == 200
+    hist_list = practice_client.get("/api/v1/research/history")
+    assert hist_list.status_code == 200
+    latest_entry = hist_list.json()[0]
+    assert latest_entry["category"] == "Cardiology,Dental"
+    assert latest_entry["state"] == "IL,WI"
+    warm_multi = practice_client.post("/api/v1/research/history/warm-cache", json={"limit": 1})
+    assert warm_multi.status_code == 200
+    assert warm_multi.json()["warmed_count"] == 1
+
+
 
 
 

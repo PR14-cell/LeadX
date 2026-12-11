@@ -7,6 +7,7 @@ import { SearchHistoryItem } from "../lib/api";
 interface HistoryViewProps {
   items: SearchHistoryItem[];
   warmingCache?: boolean;
+  refreshing?: boolean;
   onLoadRun: (runId: string) => void;
   onRevalidateRun: (item: SearchHistoryItem) => void;
   onDeleteRun: (runId: string) => void;
@@ -17,6 +18,7 @@ interface HistoryViewProps {
 export const HistoryView: React.FC<HistoryViewProps> = ({
   items,
   warmingCache = false,
+  refreshing = false,
   onLoadRun,
   onRevalidateRun,
   onDeleteRun,
@@ -47,10 +49,11 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
           )}
           <button
             onClick={onRefreshList}
-            className="inline-flex items-center space-x-1.5 rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
+            disabled={refreshing}
+            className="inline-flex items-center space-x-1.5 rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
           >
-            <RefreshCw className="h-3.5 w-3.5 text-zinc-500" />
-            <span>Refresh</span>
+            <RefreshCw className={`h-3.5 w-3.5 text-zinc-500 ${refreshing ? "animate-spin" : ""}`} />
+            <span>{refreshing ? "Refreshing..." : "Refresh"}</span>
           </button>
         </div>
       </div>
