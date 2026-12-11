@@ -20,6 +20,8 @@ from app.schemas.npi import (
 )
 from app.services import outbound_guard
 from app.services.normalization import normalize_address, normalize_name, normalize_phone
+from app.services.outbound import OutboundPolicyError, validate_outbound_url_syntax
+from app.services.secrets_vault import sanitize_error_message
 
 CMS_API_URL = "https://npiregistry.cms.hhs.gov/api/"
 SOURCE_NAME = "CMS NPI Registry"
@@ -169,6 +171,10 @@ async def query_cms_registry(
     """Execute raw HTTP GET request to CMS NPI Registry."""
     query_params = {"version": "2.1", **params}
     target_url = (base_url or CMS_API_URL).strip()
+    try:
+        target_url = validate_outbound_url_syntax(target_url, allow_http=False)
+    except OutboundPolicyError as error:
+        raise NPIRegistryAPIError(str(error)) from error
     headers: dict[str, str] = {}
     if api_key and api_key.strip():
         clean = api_key.strip()
@@ -192,7 +198,8 @@ async def query_cms_registry(
         response.raise_for_status()
         return response.json()
     except (httpx.HTTPError, outbound_guard.CircuitOpenError) as error:
-        raise NPIRegistryAPIError(f"CMS NPI Registry API request failed: {error}") from error
+        safe_err = sanitize_error_message(str(error), api_key)
+        raise NPIRegistryAPIError(f"CMS NPI Registry API request failed: {safe_err}") from error
     finally:
         if should_close:
             await http_client.aclose()
@@ -206,8 +213,10 @@ async def verify_cms_registry(
 ) -> tuple[bool, str]:
     """Test live connectivity against the configured CMS NPPES API endpoint."""
     target_url = (base_url or CMS_API_URL).strip()
-    if not target_url.startswith(("http://", "https://")):
-        return False, "CMS API URL must start with https:// or http://."
+    try:
+        target_url = validate_outbound_url_syntax(target_url, allow_http=False)
+    except OutboundPolicyError as exc:
+        return False, f"CMS API URL rejected: {exc}"
     try:
         data = await query_cms_registry(
             {"limit": "1", "state": "IL", "city": "Chicago"},
@@ -224,7 +233,7 @@ async def verify_cms_registry(
             return False, f"CMS API rejected query: {desc}"
         return False, "Endpoint responded, but did not return CMS NPPES 'results' JSON."
     except Exception as exc:
-        return False, f"CMS NPPES API error: {str(exc)[:200]}"
+        return False, f"CMS NPPES API error: {sanitize_error_message(str(exc), api_key)[:200]}"
 
 
 async def search_npi(

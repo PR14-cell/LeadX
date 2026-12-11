@@ -13,6 +13,7 @@ from app.schemas.research import (
     DiscrepancyItem,
 )
 from app.services import outbound_guard, secrets_vault
+from app.services.outbound import OutboundPolicyError, validate_outbound_url_syntax
 
 logger = logging.getLogger(__name__)
 
@@ -344,6 +345,10 @@ def verify_openai_key(
 
     model = (model_name or "gpt-4o-mini").strip()
     endpoint = f"{(base_url or 'https://api.openai.com/v1').rstrip('/')}/chat/completions"
+    try:
+        validate_outbound_url_syntax(endpoint, allow_http=False)
+    except OutboundPolicyError as exc:
+        return False, f"OpenAI base URL rejected: {exc}"
     headers = {"Authorization": f"Bearer {clean_key}", "Content-Type": "application/json"}
     body: dict[str, Any] = {
         "model": model,
@@ -415,6 +420,10 @@ def cross_reference_with_openai(
 ) -> AICrossReferenceResponse:
     """Perform cross-referencing using OpenAI or an OpenAI-compatible REST endpoint."""
     endpoint = f"{base_url.rstrip('/')}/chat/completions"
+    try:
+        validate_outbound_url_syntax(endpoint, allow_http=False)
+    except OutboundPolicyError:
+        return heuristic_cross_reference(payload, model_tag="OpenAI-BlockedURLFallback")
     messages = [
         {"role": "system", "content": _SYSTEM_INSTRUCTION},
         {"role": "user", "content": _build_user_prompt(payload)},

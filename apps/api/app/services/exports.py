@@ -1,6 +1,7 @@
 import io
 import uuid
 from collections.abc import Sequence
+from typing import Any
 
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -30,6 +31,22 @@ def _style_header_row(ws, columns: list[str]) -> None:
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         cell.border = thin_border
     ws.row_dimensions[1].height = 26
+
+
+def _safe_cell(value: Any) -> Any:
+    """Prevent Excel formula injection on untrusted string cells while preserving numbers."""
+    if isinstance(value, str):
+        stripped = value.lstrip()
+        if value and (
+            value[0] in ("=", "+", "-", "@", "\t", "\r")
+            or (stripped and stripped[0] in ("=", "@"))
+        ):
+            return "'" + value
+    return value
+
+
+def _append_safe_row(ws, row: list[Any]) -> None:
+    ws.append([_safe_cell(val) for val in row])
 
 
 def _autofit_columns(ws) -> None:
@@ -142,7 +159,8 @@ def generate_leads_excel(
         )
 
         # Add to overview sheet
-        ws_overview.append(
+        _append_safe_row(
+            ws_overview,
             [
                 p.practice_name,
                 score.tier,
@@ -161,14 +179,15 @@ def generate_leads_excel(
                 len(p.locations),
                 len(p.employees),
                 score.recommended_angle,
-            ]
+            ],
         )
 
         # Add to providers sheet
         for aff in prov_affs:
             prov = aff.provider
             if prov and prov.person:
-                ws_providers.append(
+                _append_safe_row(
+                    ws_providers,
                     [
                         p.practice_name,
                         prov.person.full_name,
@@ -179,7 +198,7 @@ def generate_leads_excel(
                         aff.role or "Physician",
                         "Yes" if aff.is_primary else "No",
                         aff.verification_status,
-                    ]
+                    ],
                 )
 
         # Add to facilities sheet
@@ -275,7 +294,8 @@ def generate_discovered_leads_excel(items: Sequence[dict]) -> io.BytesIO:
         if reviews_val is None:
             reviews_val = item.get("reviews_count")
 
-        ws.append(
+        _append_safe_row(
+            ws,
             [
                 item.get("facility_name") or item.get("name") or "",
                 item.get("provider_name") or "",

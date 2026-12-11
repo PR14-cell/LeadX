@@ -15,7 +15,7 @@ import {
   Phone,
   Mail,
 } from "lucide-react";
-import { Practice } from "../lib/api";
+import { Practice, safeExternalHref } from "../lib/api";
 
 interface LeadsTableProps {
   practices: Practice[];
@@ -220,15 +220,15 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                             <div className="text-xs text-slate-500">{practice.legal_name}</div>
                           )}
                           <div className="mt-1 flex items-center space-x-3 text-xs text-slate-400">
-                            {practice.website_url && (
+                            {safeExternalHref(practice.website_url) && (
                               <a
-                                href={practice.website_url}
+                                href={safeExternalHref(practice.website_url)}
                                 target="_blank"
-                                rel="noreferrer"
+                                rel="noopener noreferrer"
                                 onClick={(e) => e.stopPropagation()}
                                 className="inline-flex items-center space-x-1 text-blue-600 hover:underline"
                               >
-                                <span>{practice.website_url.replace(/^https?:\/\/(www\.)?/, "")}</span>
+                                <span>{practice.website_url!.replace(/^https?:\/\/(www\.)?/, "")}</span>
                                 <ExternalLink className="h-3 w-3" />
                               </a>
                             )}

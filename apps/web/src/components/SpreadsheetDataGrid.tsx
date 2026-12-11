@@ -2,7 +2,7 @@
 
 import React, { useState } from "react";
 import { Search, Download, Sliders, Copy, Check } from "lucide-react";
-import { Practice, exportToCsv, downloadExcelReport } from "../lib/api";
+import { Practice, exportToCsv, downloadExcelReport, safeExternalHref } from "../lib/api";
 import { ExportColumnModal } from "./ExportColumnModal";
 
 interface SpreadsheetDataGridProps {
@@ -421,9 +421,9 @@ export const SpreadsheetDataGrid: React.FC<SpreadsheetDataGridProps> = ({
                               : "No rating"}
                         </div>
                         <div className="flex flex-wrap gap-2 mt-0.5 text-[11px] text-zinc-500">
-                          {practice.google_maps_url && (
+                          {safeExternalHref(practice.google_maps_url) && (
                             <a
-                              href={practice.google_maps_url}
+                              href={safeExternalHref(practice.google_maps_url)}
                               target="_blank"
                               rel="noopener noreferrer"
                               onClick={(e) => e.stopPropagation()}
@@ -432,9 +432,9 @@ export const SpreadsheetDataGrid: React.FC<SpreadsheetDataGridProps> = ({
                               Maps
                             </a>
                           )}
-                          {practice.clinical_directories?.yelp_url && (
+                          {safeExternalHref(practice.clinical_directories?.yelp_url) && (
                             <a
-                              href={practice.clinical_directories.yelp_url}
+                              href={safeExternalHref(practice.clinical_directories?.yelp_url)}
                               target="_blank"
                               rel="noopener noreferrer"
                               onClick={(e) => e.stopPropagation()}
@@ -443,9 +443,9 @@ export const SpreadsheetDataGrid: React.FC<SpreadsheetDataGridProps> = ({
                               Yelp
                             </a>
                           )}
-                          {practice.social_profiles?.linkedin && (
+                          {safeExternalHref(practice.social_profiles?.linkedin) && (
                             <a
-                              href={practice.social_profiles.linkedin}
+                              href={safeExternalHref(practice.social_profiles?.linkedin)}
                               target="_blank"
                               rel="noopener noreferrer"
                               onClick={(e) => e.stopPropagation()}
@@ -454,9 +454,9 @@ export const SpreadsheetDataGrid: React.FC<SpreadsheetDataGridProps> = ({
                               LinkedIn
                             </a>
                           )}
-                          {practice.social_profiles?.facebook && (
+                          {safeExternalHref(practice.social_profiles?.facebook) && (
                             <a
-                              href={practice.social_profiles.facebook}
+                              href={safeExternalHref(practice.social_profiles?.facebook)}
                               target="_blank"
                               rel="noopener noreferrer"
                               onClick={(e) => e.stopPropagation()}
@@ -465,9 +465,9 @@ export const SpreadsheetDataGrid: React.FC<SpreadsheetDataGridProps> = ({
                               Facebook
                             </a>
                           )}
-                          {practice.clinical_directories?.doximity_url && (
+                          {safeExternalHref(practice.clinical_directories?.doximity_url) && (
                             <a
-                              href={practice.clinical_directories.doximity_url}
+                              href={safeExternalHref(practice.clinical_directories?.doximity_url)}
                               target="_blank"
                               rel="noopener noreferrer"
                               onClick={(e) => e.stopPropagation()}

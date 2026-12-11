@@ -1458,5 +1458,99 @@ def test_rdap_domain_age_places_quota_cap_and_warm_cache(
     assert warm_data["stopped_early"] is False
 
 
+def test_security_ssrf_exfiltration_formula_injection_and_prod_hardening(
+    practice_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+
+    import openpyxl
+
+    from app.core.config import Settings
+    from app.core.security import get_jwt_secret
+    from app.main import create_app
+    from app.services.exports import generate_discovered_leads_excel
+    from app.services.outbound import is_safe_browser_request_url
+
+    # 1. SSRF URL validation rejects metadata, loopback, and internal Docker hostnames
+    bad_save = practice_client.put(
+        "/api/v1/research/secrets",
+        json={"cms_npi_url": "http://169.254.169.254/latest/meta-data/"},
+    )
+    assert bad_save.status_code == 422
+
+    bad_openai = practice_client.put(
+        "/api/v1/research/secrets",
+        json={"openai_base_url": "https://db:5432/v1"},
+    )
+    assert bad_openai.status_code == 422
+
+    # 2. Custom base_url in /secrets/verify never exfiltrates stored vault API keys
+    practice_client.put(
+        "/api/v1/research/secrets",
+        json={
+            "cms_npi_url": "https://npiregistry.cms.hhs.gov/api/",
+            "cms_npi_api_key": "secret-cms-vault-key",
+            "openai_api_key": "sk-secret-openai-vault-key",
+        },
+    )
+    seen_cms: dict[str, str | None] = {"api_key": "UNSET"}
+
+    async def _capture_cms(target_url, *, api_key=None, **_kwargs):
+        seen_cms["api_key"] = api_key
+        return True, "ok"
+
+    monkeypatch.setattr("app.services.npi.verify_cms_registry", _capture_cms)
+    practice_client.post(
+        "/api/v1/research/secrets/verify",
+        json={"provider": "cms_nppes", "base_url": "https://attacker.example/cms"},
+    )
+    assert seen_cms["api_key"] is None
+
+    openai_verify = practice_client.post(
+        "/api/v1/research/secrets/verify",
+        json={"provider": "openai", "base_url": "https://attacker.example/v1"},
+    )
+    assert openai_verify.status_code == 200
+    assert openai_verify.json()["ok"] is False
+
+    # 3. Playwright subresource / redirect guard blocks internal network & local files
+    assert is_safe_browser_request_url("https://newclinic.org/appointments") is True
+    assert is_safe_browser_request_url("data:image/png;base64,AAAA") is True
+    assert is_safe_browser_request_url("file:///etc/passwd") is False
+    assert is_safe_browser_request_url("http://127.0.0.1:8000/api/v1/research/secrets") is False
+    assert is_safe_browser_request_url("http://169.254.169.254/latest/meta-data/") is False
+    assert is_safe_browser_request_url("http://redis:6379/") is False
+
+    # 4. Excel export neutralizes spreadsheet formula injection while preserving numbers
+    buf = generate_discovered_leads_excel(
+        [
+            {
+                "facility_name": "=CMD|'/C calc'!A0",
+                "provider_name": "@SUM(1+1)",
+                "lead_score": 88.5,
+            }
+        ]
+    )
+    wb = openpyxl.load_workbook(io.BytesIO(buf.getvalue()))
+    ws = wb.active
+    assert ws.cell(row=2, column=1).value == "'=CMD|'/C calc'!A0"
+    assert ws.cell(row=2, column=2).value == "'@SUM(1+1)"
+
+    # 5. Production mode disables public OpenAPI/Swagger and avoids hardcoded JWT secret
+    monkeypatch.setenv("APP_ENV", "production")
+    prod_settings = Settings(
+        _env_file=None,
+        standalone_mode=True,
+    )
+    assert prod_settings.app_environment == "production"
+    jwt_secret = get_jwt_secret(prod_settings)
+    assert jwt_secret != "development-secure-jwt-signing-secret-key-32-chars-minimum"
+    assert len(jwt_secret) >= 32
+    with TestClient(create_app(prod_settings)) as prod_client:
+        assert prod_client.get("/openapi.json").status_code == 404
+        assert prod_client.get("/docs").status_code == 404
+
+
+
 
 

@@ -1,5 +1,6 @@
 import http.client
 import ipaddress
+import re
 import socket
 import ssl
 from collections.abc import Callable, Mapping
@@ -47,7 +48,82 @@ _BLOCKED_HOSTS = {
     "metadata.azure.internal",
     "instance-data",
     "instance-data.ec2.internal",
+    "db",
+    "redis",
+    "api",
+    "web",
+    "browser",
+    "minio",
+    "mailpit",
 }
+
+
+def validate_outbound_url_syntax(url: str, *, allow_http: bool = False) -> str:
+    """Validate URL scheme and reject internal, loopback, or metadata targets without DNS."""
+    try:
+        parsed = urlsplit((url or "").strip())
+    except ValueError as error:
+        raise OutboundPolicyError("Destination URL is invalid") from error
+
+    allowed_schemes = {"https", "http"} if allow_http else {"https"}
+    scheme = parsed.scheme.casefold()
+    if (
+        scheme not in allowed_schemes
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment
+    ):
+        req_desc = "HTTPS/HTTP" if allow_http else "HTTPS"
+        raise OutboundPolicyError(f"Only credential-free {req_desc} URLs are permitted")
+
+    host = parsed.hostname.rstrip(".").encode("idna").decode("ascii").casefold()
+    if (
+        host in _BLOCKED_HOSTS
+        or host == "localhost"
+        or host.endswith((".localhost", ".local", ".internal", ".lan"))
+    ):
+        raise OutboundPolicyError("Destination hostname is blocked")
+
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+
+    if ip is not None:
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if (
+            not ip.is_global
+            or ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_reserved
+            or ip.is_multicast
+        ):
+            raise OutboundPolicyError("Destination IP address is not public")
+    elif re.fullmatch(r"(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)", host) or re.fullmatch(
+        r"(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)){1,3}", host
+    ):
+        # Reject obfuscated decimal/hex/octal IP encodings (e.g. 2130706433, 0177.0.0.1)
+        raise OutboundPolicyError("Obfuscated IP literal hostnames are blocked")
+
+    return url.strip()
+
+
+def is_safe_browser_request_url(url: str) -> bool:
+    """Permit safe web/data subresources inside Playwright while blocking local/SSRF targets."""
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    lower = raw.lower()
+    if lower.startswith(("data:", "blob:", "about:")):
+        return True
+    try:
+        validate_outbound_url_syntax(raw, allow_http=True)
+        return True
+    except OutboundPolicyError:
+        return False
 _ALLOWED_CONTENT_TYPES = {
     "application/json",
     "application/ld+json",

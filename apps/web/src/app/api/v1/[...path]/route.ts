@@ -15,7 +15,17 @@ async function forwardRequest(
   req: NextRequest,
   context: { params: { path: string[] } }
 ): Promise<Response> {
-  const joined = (context.params.path || []).join("/");
+  const segments = context.params.path || [];
+  const hasUnsafeSegment = segments.some(
+    (seg) => !seg || seg === "." || seg === ".." || seg.includes("..") || seg.includes("\\")
+  );
+  if (hasUnsafeSegment) {
+    return Response.json(
+      { error: { code: "invalid_path", message: "Invalid API path." } },
+      { status: 400 }
+    );
+  }
+  const joined = segments.join("/");
   const search = req.nextUrl.search || "";
   const targetUrl = `${resolveBackendBase()}/api/v1/${joined}${search}`;
 
@@ -72,8 +82,7 @@ async function forwardRequest(
       {
         error: {
           code: "backend_unreachable",
-          message: `LeadX backend is unreachable at ${resolveBackendBase()} (${detail})`,
-          detail,
+          message: "LeadX backend API is currently unreachable.",
         },
       },
       { status: 502 }

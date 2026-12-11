@@ -34,6 +34,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             finally:
                 engine.dispose()
 
+    is_prod = application_settings.app_environment == "production"
     app = FastAPI(
         title=application_settings.app_name,
         version=application_settings.app_version,
@@ -41,9 +42,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "Versioned REST API foundation. Application health is separate from "
             "PostgreSQL and Redis dependency health."
         ),
-        openapi_url="/openapi.json",
-        docs_url="/docs",
-        redoc_url="/redoc",
+        openapi_url=None if is_prod else "/openapi.json",
+        docs_url=None if is_prod else "/docs",
+        redoc_url=None if is_prod else "/redoc",
         lifespan=lifespan,
     )
     app.state.settings = application_settings

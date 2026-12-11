@@ -183,6 +183,20 @@ export interface NPISearchResponse {
   source: string;
 }
 
+export function safeExternalHref(rawUrl?: string | null): string | undefined {
+  const cleaned = (rawUrl || "").trim();
+  if (!cleaned) return undefined;
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.toString();
+    }
+  } catch {
+    // Reject non-HTTP(S) schemes such as javascript:, data:, vbscript:
+  }
+  return undefined;
+}
+
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "/api/v1";
 
 export function normalizePractice(p: any): Practice {
@@ -1903,8 +1917,20 @@ export function exportCustomColumnsCsv(practices: Practice[], selectedFields: st
   const activeKeys = selectedFields.filter((k) => fieldMapping[k]);
   const headers = activeKeys.map((k) => fieldMapping[k].label);
 
+  const safeCsvCell = (raw: string | number): string => {
+    const str = typeof raw === "number" ? String(raw) : String(raw ?? "");
+    const trimmedLeft = str.replace(/^\s+/, "");
+    const escapedFormula =
+      typeof raw === "string" &&
+      str.length > 0 &&
+      (/^[=+\-@\t\r]/.test(str) || /^[=@]/.test(trimmedLeft))
+        ? `'${str}`
+        : str;
+    return `"${escapedFormula.replace(/"/g, '""')}"`;
+  };
+
   const rows = practices.map((p) =>
-    activeKeys.map((k) => `"${String(fieldMapping[k].getValue(p)).replace(/"/g, '""')}"`)
+    activeKeys.map((k) => safeCsvCell(fieldMapping[k].getValue(p)))
   );
 
   const csvContent = [headers.join(","), ...rows.map((e) => e.join(","))].join("\n");

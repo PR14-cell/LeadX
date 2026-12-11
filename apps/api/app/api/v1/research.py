@@ -62,6 +62,7 @@ from app.services import lead_scoring as scoring_service
 from app.services import npi as npi_service
 from app.services import web_research as web_service
 from app.services.lead_scoring import PracticeNotFoundError as ScoringPracticeNotFoundError
+from app.services.outbound import OutboundPolicyError, validate_outbound_url_syntax
 from app.services.web_research import PracticeNotFoundError as WebPracticeNotFoundError
 from app.services.web_research import WebResearchError
 
@@ -204,7 +205,15 @@ async def discover_leads_stream(
             raise
         except Exception as exc:
             logger.exception("discover_leads_stream failed")
-            await queue.put({"stage": "error", "detail": str(exc) or type(exc).__name__})
+            eff = secrets_vault.resolve_effective_secrets(settings)
+            safe_detail = secrets_vault.sanitize_error_message(
+                str(exc) or type(exc).__name__,
+                eff.google_maps_api_key,
+                eff.gemini_api_key,
+                eff.openai_api_key,
+                eff.cms_npi_api_key,
+            )
+            await queue.put({"stage": "error", "detail": safe_detail or type(exc).__name__})
         finally:
             await queue.put(None)
 
@@ -522,7 +531,15 @@ def update_private_secrets(
         current.cms_npi_api_key = None
     else:
         if payload.cms_npi_url is not None and payload.cms_npi_url.strip():
-            current.cms_npi_url = payload.cms_npi_url.strip()
+            try:
+                current.cms_npi_url = validate_outbound_url_syntax(
+                    payload.cms_npi_url.strip(), allow_http=False
+                )
+            except OutboundPolicyError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Invalid CMS NPPES URL: {exc}",
+                ) from exc
             current.cms_npi_enabled = True
         if payload.cms_npi_api_key and payload.cms_npi_api_key.strip():
             current.cms_npi_api_key = payload.cms_npi_api_key.strip()
@@ -551,7 +568,19 @@ def update_private_secrets(
     if payload.openai_model is not None:
         current.openai_model = payload.openai_model.strip() or None
     if payload.openai_base_url is not None:
-        current.openai_base_url = payload.openai_base_url.strip() or None
+        cleaned_openai_url = payload.openai_base_url.strip()
+        if cleaned_openai_url:
+            try:
+                current.openai_base_url = validate_outbound_url_syntax(
+                    cleaned_openai_url, allow_http=False
+                )
+            except OutboundPolicyError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Invalid OpenAI base URL: {exc}",
+                ) from exc
+        else:
+            current.openai_base_url = None
 
     if payload.ai_provider is not None:
         current.ai_provider = payload.ai_provider
@@ -621,8 +650,13 @@ async def verify_provider_secret(
     candidate_key = (payload.api_key or "").strip()
 
     if payload.provider == "cms_nppes":
-        target_url = (payload.base_url or eff.cms_npi_url).strip()
-        key_to_test = candidate_key or eff.cms_npi_api_key
+        raw_base = (payload.base_url or "").strip()
+        target_url = (raw_base or eff.cms_npi_url).strip()
+        custom_url_differs = bool(raw_base and raw_base.rstrip("/") != eff.cms_npi_url.rstrip("/"))
+        if custom_url_differs and not candidate_key:
+            key_to_test = None
+        else:
+            key_to_test = candidate_key or eff.cms_npi_api_key
         ok, msg = await npi_service.verify_cms_registry(target_url, api_key=key_to_test)
         return VerifySecretResponse(ok=ok, provider="cms_nppes", message=msg)
 
@@ -637,9 +671,20 @@ async def verify_provider_secret(
         ok, msg = await asyncio.to_thread(ai_service.verify_gemini_key, key_to_test, model)
         return VerifySecretResponse(ok=ok, provider="gemini", message=msg, tested_model=model)
 
+    raw_openai_base = (payload.base_url or "").strip()
+    base_url = (raw_openai_base or eff.openai_base_url).strip()
+    custom_openai_differs = bool(
+        raw_openai_base and raw_openai_base.rstrip("/") != eff.openai_base_url.rstrip("/")
+    )
+    if custom_openai_differs and not candidate_key:
+        return VerifySecretResponse(
+            ok=False,
+            provider="openai",
+            message="Provide an API key when verifying a new custom OpenAI base URL.",
+            tested_model=(payload.model or eff.openai_model).strip(),
+        )
     key_to_test = candidate_key or (eff.openai_api_key or "")
     model = (payload.model or eff.openai_model).strip()
-    base_url = (payload.base_url or eff.openai_base_url).strip()
     ok, msg = await asyncio.to_thread(ai_service.verify_openai_key, key_to_test, model, base_url)
     return VerifySecretResponse(ok=ok, provider="openai", message=msg, tested_model=model)
 

@@ -23,7 +23,8 @@ services:
       INTERNAL_API_URL: http://127.0.0.1:8000
       DISCOVERY_CACHE_PATH: ${DISCOVERY_CACHE_PATH:-/data/discovery_cache.sqlite}
       DISCOVERY_CACHE_TTL_HOURS: ${DISCOVERY_CACHE_TTL_HOURS:-168}
-      CORS_ORIGINS: ${CORS_ORIGINS:-*}
+      # Note: Next.js proxies /api/v1/* same-origin from :3000; only add extra origins for cross-origin API clients.
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
       GOOGLE_MAPS_API_KEY: ${GOOGLE_MAPS_API_KEY:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}

@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import os
+import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
@@ -20,6 +21,7 @@ _ITERATIONS = 600_000
 _SALT_BYTES = 16
 
 _bearer_scheme = HTTPBearer(auto_error=False)
+_EPHEMERAL_PROD_JWT_SECRET = secrets.token_urlsafe(48)
 
 
 def hash_password(password: str) -> str:
@@ -47,9 +49,11 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 
 
 def get_jwt_secret(settings: Settings) -> str:
-    """Return configured JWT secret or dev fallback."""
+    """Return configured JWT secret, or CSPRNG fallback in production if omitted."""
     if settings.jwt_secret:
         return settings.jwt_secret.get_secret_value()
+    if settings.app_environment == "production":
+        return _EPHEMERAL_PROD_JWT_SECRET
     return "development-secure-jwt-signing-secret-key-32-chars-minimum"
 
 

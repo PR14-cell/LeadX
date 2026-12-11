@@ -12,7 +12,11 @@ from urllib.parse import urlsplit
 
 from app.core.config import Settings
 from app.services import local_cache, onsite_scraper, outbound_guard
-from app.services.outbound import OutboundPolicyError, validate_https_destination
+from app.services.outbound import (
+    OutboundPolicyError,
+    is_safe_browser_request_url,
+    validate_https_destination,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +130,15 @@ async def inspect_site_with_browser(
                         )
                         created_context = True
                     page = await context.new_page()
+
+                    async def _route_guard(route: Any) -> None:
+                        req_url = str(getattr(route.request, "url", "") or "")
+                        if not is_safe_browser_request_url(req_url):
+                            await route.abort("blockedbyclient")
+                            return
+                        await route.continue_()
+
+                    await page.route("**/*", _route_guard)
                     resp = await page.goto(
                         normalized,
                         wait_until="domcontentloaded",

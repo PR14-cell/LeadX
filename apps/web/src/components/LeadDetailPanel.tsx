@@ -13,6 +13,7 @@ import {
   crossReferenceLead,
   deepInspectLeadSite,
   AICrossReferenceResult,
+  safeExternalHref,
 } from "../lib/api";
 
 interface LeadDetailPanelProps {
@@ -272,14 +273,14 @@ export const LeadDetailPanel: React.FC<LeadDetailPanelProps> = ({
 
                 <span className="text-zinc-500">Website</span>
                 <span className="col-span-2">
-                  {practice.website_url ? (
+                  {safeExternalHref(practice.website_url) ? (
                     <a
-                      href={practice.website_url}
+                      href={safeExternalHref(practice.website_url)}
                       target="_blank"
-                      rel="noreferrer"
+                      rel="noopener noreferrer"
                       className="text-zinc-900 underline decoration-zinc-300 inline-flex items-center space-x-1"
                     >
-                      <span>{practice.website_url.replace(/^https?:\/\/(www\.)?/, "")}</span>
+                      <span>{practice.website_url!.replace(/^https?:\/\/(www\.)?/, "")}</span>
                       <ExternalLink className="h-3 w-3 text-zinc-400" />
                     </a>
                   ) : (
@@ -336,9 +337,9 @@ export const LeadDetailPanel: React.FC<LeadDetailPanelProps> = ({
               {/* External Profile Links */}
               <div className="pt-2 border-t border-zinc-100 flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium text-zinc-600">
                 <div className="flex flex-wrap gap-3">
-                  {practice.google_maps_url && (
+                  {safeExternalHref(practice.google_maps_url) && (
                     <a
-                      href={practice.google_maps_url}
+                      href={safeExternalHref(practice.google_maps_url)}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="hover:text-zinc-900 underline decoration-zinc-300"
@@ -346,9 +347,9 @@ export const LeadDetailPanel: React.FC<LeadDetailPanelProps> = ({
                       Google Maps
                     </a>
                   )}
-                  {practice.clinical_directories?.yelp_url && (
+                  {safeExternalHref(practice.clinical_directories?.yelp_url) && (
                     <a
-                      href={practice.clinical_directories.yelp_url}
+                      href={safeExternalHref(practice.clinical_directories?.yelp_url)}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="hover:text-zinc-900 underline decoration-zinc-300"
@@ -356,9 +357,9 @@ export const LeadDetailPanel: React.FC<LeadDetailPanelProps> = ({
                       Yelp
                     </a>
                   )}
-                  {practice.clinical_directories?.doximity_url && (
+                  {safeExternalHref(practice.clinical_directories?.doximity_url) && (
                     <a
-                      href={practice.clinical_directories.doximity_url}
+                      href={safeExternalHref(practice.clinical_directories?.doximity_url)}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="hover:text-zinc-900 underline decoration-zinc-300"
@@ -366,9 +367,9 @@ export const LeadDetailPanel: React.FC<LeadDetailPanelProps> = ({
                       Doximity
                     </a>
                   )}
-                  {practice.clinical_directories?.healthgrades_url && (
+                  {safeExternalHref(practice.clinical_directories?.healthgrades_url) && (
                     <a
-                      href={practice.clinical_directories.healthgrades_url}
+                      href={safeExternalHref(practice.clinical_directories?.healthgrades_url)}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="hover:text-zinc-900 underline decoration-zinc-300"
@@ -376,9 +377,9 @@ export const LeadDetailPanel: React.FC<LeadDetailPanelProps> = ({
                       Healthgrades
                     </a>
                   )}
-                  {practice.social_profiles?.linkedin && (
+                  {safeExternalHref(practice.social_profiles?.linkedin) && (
                     <a
-                      href={practice.social_profiles.linkedin}
+                      href={safeExternalHref(practice.social_profiles?.linkedin)}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="hover:text-zinc-900 underline decoration-zinc-300"
@@ -386,9 +387,9 @@ export const LeadDetailPanel: React.FC<LeadDetailPanelProps> = ({
                       LinkedIn
                     </a>
                   )}
-                  {practice.social_profiles?.facebook && (
+                  {safeExternalHref(practice.social_profiles?.facebook) && (
                     <a
-                      href={practice.social_profiles.facebook}
+                      href={safeExternalHref(practice.social_profiles?.facebook)}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="hover:text-zinc-900 underline decoration-zinc-300"
@@ -396,9 +397,9 @@ export const LeadDetailPanel: React.FC<LeadDetailPanelProps> = ({
                       Facebook
                     </a>
                   )}
-                  {practice.social_profiles?.instagram && (
+                  {safeExternalHref(practice.social_profiles?.instagram) && (
                     <a
-                      href={practice.social_profiles.instagram}
+                      href={safeExternalHref(practice.social_profiles?.instagram)}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="hover:text-zinc-900 underline decoration-zinc-300"

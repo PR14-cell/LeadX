@@ -17,7 +17,7 @@ import {
   Mail,
   RefreshCw,
 } from "lucide-react";
-import { Practice, PracticeEnrichment, fetchPracticeEnrichment, calculatePracticeScore } from "../lib/api";
+import { Practice, PracticeEnrichment, fetchPracticeEnrichment, calculatePracticeScore, safeExternalHref } from "../lib/api";
 
 interface LeadDossierDrawerProps {
   practice: Practice | null;
@@ -119,14 +119,14 @@ export const LeadDossierDrawer: React.FC<LeadDossierDrawerProps> = ({
 
             {/* Contact row */}
             <div className="mt-4 flex flex-wrap gap-4 text-xs text-slate-600">
-              {practice.website_url && (
+              {safeExternalHref(practice.website_url) && (
                 <a
-                  href={practice.website_url}
+                  href={safeExternalHref(practice.website_url)}
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
                   className="inline-flex items-center space-x-1 text-blue-600 hover:underline"
                 >
-                  <span>{practice.website_url.replace(/^https?:\/\/(www\.)?/, "")}</span>
+                  <span>{practice.website_url!.replace(/^https?:\/\/(www\.)?/, "")}</span>
                   <ExternalLink className="h-3 w-3" />
                 </a>
               )}
