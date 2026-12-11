@@ -110,7 +110,7 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
 
   // Multi-location (country + multi-state checkboxes + city/zip)
   const [country, setCountry] = useState("US");
-  const [selectedStates, setSelectedStates] = useState<string[]>(["IL"]);
+  const [selectedStates, setSelectedStates] = useState<string[]>(["ALL"]);
   const [stateSearch, setStateSearch] = useState("");
   const [isLocationMenuOpen, setIsLocationMenuOpen] = useState(false);
   const [city, setCity] = useState("");
@@ -207,8 +207,9 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
   const selectableRegions = allRegionOptions.filter((r) => r.code !== "ALL");
   const isAllStatesSelected =
     selectedStates.includes("ALL") ||
-    selectedStates.length === 0 ||
     (selectableRegions.length > 0 && selectedStates.length >= selectableRegions.length);
+  const regionPlural =
+    country === "IN" ? "states & UTs" : `${countryMeta.regionLabel.toLowerCase()}s`;
 
   const activeSourcesCount = [
     scrapeGoogleMaps,
@@ -226,8 +227,8 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
 
   const handleCountryChange = (nextCountry: string) => {
     setCountry(nextCountry);
-    const meta = getCountryMeta(nextCountry);
-    setSelectedStates([meta.defaultRegion]);
+    setSelectedStates(["ALL"]);
+    setStateSearch("");
   };
 
   const toggleCategory = (cat: string) => {
@@ -260,7 +261,7 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
 
   const handleSelectAllStates = () => {
     if (isAllStatesSelected) {
-      setSelectedStates([countryMeta.defaultRegion]);
+      setSelectedStates([]);
     } else {
       setSelectedStates(["ALL"]);
     }
@@ -269,7 +270,10 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
   const formatStatesButtonLabel = () => {
     if (country === "ALL") return "All countries";
     if (isAllStatesSelected) {
-      return `All ${country} ${countryMeta.regionLabel.toLowerCase()}s (${selectableRegions.length || 1})`;
+      return `All ${country} ${regionPlural} (${selectableRegions.length || 1})`;
+    }
+    if (selectedStates.length === 0) {
+      return `Select ${regionPlural}...`;
     }
     if (selectedStates.length <= 2) {
       return selectedStates
@@ -318,7 +322,8 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
 
     const categoriesPayload =
       selectedCategories.length > 0 ? selectedCategories : ["Cardiology"];
-    const statesPayload = isAllStatesSelected ? ["ALL"] : selectedStates;
+    const statesPayload =
+      isAllStatesSelected || selectedStates.length === 0 ? ["ALL"] : selectedStates;
     const maxReviewsNum = maxReviewsOption === "any" ? null : Number(maxReviewsOption);
     const parsedExcludedBrands = customExcludedBrands
       .split(/[,;]+/)
@@ -720,7 +725,15 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
               aria-label="Select states or regions"
               className="w-full rounded-md border border-zinc-300 bg-white py-1.5 px-2.5 text-left text-[13px] text-zinc-900 flex items-center justify-between hover:border-zinc-400 focus:border-zinc-900 focus:outline-none"
             >
-              <span className="truncate">{formatStatesButtonLabel()}</span>
+              <span
+                className={`truncate ${
+                  country !== "ALL" && !isAllStatesSelected && selectedStates.length === 0
+                    ? "text-zinc-400"
+                    : "text-zinc-900"
+                }`}
+              >
+                {formatStatesButtonLabel()}
+              </span>
               <ChevronDown className="h-3.5 w-3.5 text-zinc-400 shrink-0 ml-1" />
             </button>
 
@@ -771,7 +784,11 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
                           checked={checked}
                           onChange={() => {
                             if (isAllStatesSelected) {
-                              setSelectedStates([st.code]);
+                              setSelectedStates(
+                                selectableRegions
+                                  .map((r) => r.code)
+                                  .filter((code) => code !== st.code)
+                              );
                             } else {
                               toggleStateCode(st.code);
                             }
