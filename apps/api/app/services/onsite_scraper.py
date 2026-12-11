@@ -464,7 +464,8 @@ async def check_email_mx_valid(
             return cached["mx_valid"]
 
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        client_timeout = httpx.Timeout(timeout, connect=min(timeout, 2.0))
+        async with httpx.AsyncClient(timeout=client_timeout) as client:
             resp = await outbound_guard.guarded_async_request(
                 client,
                 "GET",
@@ -550,7 +551,8 @@ async def check_domain_age_rdap(
             return reg_str, age_val if isinstance(age_val, int) else None
 
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        client_timeout = httpx.Timeout(timeout, connect=min(timeout, 2.0))
+        async with httpx.AsyncClient(timeout=client_timeout, follow_redirects=True) as client:
             resp = await outbound_guard.guarded_async_request(
                 client,
                 "GET",

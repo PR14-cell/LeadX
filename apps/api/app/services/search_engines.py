@@ -260,7 +260,8 @@ async def find_official_website(
 
     resolved: str | None = None
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        client_timeout = httpx.Timeout(timeout, connect=min(timeout, 2.0))
+        async with httpx.AsyncClient(timeout=client_timeout, follow_redirects=True) as client:
             for search_url in (bing_url, ddg_url):
                 try:
                     resp = await outbound_guard.guarded_async_request(
@@ -323,7 +324,8 @@ async def verify_public_profiles(
 
     combined = PublicProfileMatches()
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        client_timeout = httpx.Timeout(timeout, connect=min(timeout, 2.0))
+        async with httpx.AsyncClient(timeout=client_timeout, follow_redirects=True) as client:
             for engine_label, search_url in (("Bing", bing_url), ("DuckDuckGo", ddg_url)):
                 try:
                     resp = await outbound_guard.guarded_async_request(

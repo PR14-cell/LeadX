@@ -748,8 +748,11 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setSelectedStates([countryMeta.defaultRegion])}
-                    className="text-zinc-500 hover:text-zinc-800"
+                    onClick={() => {
+                      setSelectedStates(["ALL"]);
+                      setStateSearch("");
+                    }}
+                    className="text-zinc-500 hover:text-zinc-900 font-medium"
                   >
                     Reset
                   </button>

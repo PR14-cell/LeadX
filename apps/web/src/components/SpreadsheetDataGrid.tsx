@@ -257,6 +257,29 @@ export const SpreadsheetDataGrid: React.FC<SpreadsheetDataGridProps> = ({
             />
             <span>Hide chains</span>
           </label>
+
+          {(searchTerm ||
+            selectedSpecialty !== "ALL" ||
+            connectivityFilter !== "ALL" ||
+            maxReviewsFilter !== "ANY" ||
+            selectedOutreach !== "ALL" ||
+            hideChains) && (
+            <button
+              type="button"
+              onClick={() => {
+                setSearchTerm("");
+                setSelectedSpecialty("ALL");
+                setConnectivityFilter("ALL");
+                setMaxReviewsFilter("ANY");
+                setSortBy("score");
+                setSelectedOutreach("ALL");
+                setHideChains(false);
+              }}
+              className="rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-600 hover:bg-zinc-50 hover:text-zinc-900"
+            >
+              Reset
+            </button>
+          )}
         </div>
       </div>
 

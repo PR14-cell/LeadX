@@ -143,6 +143,12 @@ def _get_state(host: str) -> _HostState:
     return st
 
 
+def _get_state_failures(host: str) -> int:
+    with _LOCK:
+        st = _HOSTS.get(_normalize_host(host))
+        return st.consecutive_failures if st else 0
+
+
 def parse_retry_after(header_value: str | None, *, cap_seconds: float = 15.0) -> float | None:
     """Parse HTTP Retry-After header (seconds or HTTP-date) safely capped."""
     if not header_value:
@@ -279,9 +285,16 @@ def collect_open_circuit_warnings() -> list[str]:
     warnings: list[str] = []
     for row in get_host_health_report():
         if row["state"] == "open":
+            raw_reason = row["last_reason"] or "rate limit"
+            if raw_reason in {"ConnectTimeout", "ConnectError"}:
+                friendly = "outbound connection timed out (server network/DNS blocked or slow)"
+            elif raw_reason == "ReadTimeout":
+                friendly = "slow response timed out"
+            else:
+                friendly = raw_reason
             warnings.append(
                 f"{row['host']} temporarily paused ({row['cooldown_remaining_sec']:.0f}s cooldown: "
-                f"{row['last_reason'] or 'rate limit'})."
+                f"{friendly})."
             )
     return warnings
 
@@ -346,8 +359,17 @@ async def guarded_async_request(
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             _release_host_slot(host)
             reason = type(exc).__name__
-            record_host_failure(host, policy=eff, status_code=None, reason=reason)
-            if attempt + 1 < max_attempts:
+            is_connect_fail = isinstance(exc, httpx.ConnectTimeout | httpx.ConnectError)
+            # Trip unreachable TCP hosts cleanly after 2 timeouts without retry storms
+            trip_now = is_connect_fail and _get_state_failures(host) >= 1
+            record_host_failure(
+                host,
+                policy=eff,
+                status_code=None,
+                reason=reason,
+                trip_immediately=trip_now,
+            )
+            if not is_connect_fail and attempt + 1 < max_attempts:
                 note_host_retry(host)
                 await asyncio.sleep(_compute_backoff_delay(attempt, eff))
                 continue
@@ -428,8 +450,16 @@ def guarded_sync_request(
                 resp = caller(url, **kwargs)
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             _release_host_slot(host)
-            record_host_failure(host, policy=eff, status_code=None, reason=type(exc).__name__)
-            if attempt + 1 < max_attempts:
+            is_connect_fail = isinstance(exc, httpx.ConnectTimeout | httpx.ConnectError)
+            trip_now = is_connect_fail and _get_state_failures(host) >= 1
+            record_host_failure(
+                host,
+                policy=eff,
+                status_code=None,
+                reason=type(exc).__name__,
+                trip_immediately=trip_now,
+            )
+            if not is_connect_fail and attempt + 1 < max_attempts:
                 note_host_retry(host)
                 time.sleep(_compute_backoff_delay(attempt, eff))
                 continue

@@ -1582,6 +1582,49 @@ def test_security_ssrf_exfiltration_formula_injection_and_prod_hardening(
     assert warm_multi.status_code == 200
     assert warm_multi.json()["warmed_count"] == 1
 
+    # 7. ConnectTimeout fails fast without retry storms and emits friendly timeout warning
+    import asyncio as _asyncio
+
+    import httpx as _httpx
+
+    from app.services import outbound_guard
+
+    outbound_guard.reset_all_guards()
+    outbound_guard.set_runtime_policy(
+        outbound_guard.HostGuardPolicy(
+            min_delay_ms=0,
+            jitter_ms=0,
+            max_retries=3,
+            circuit_failures=5,
+            circuit_cooldown_sec=30,
+        )
+    )
+    try:
+        ct_calls = {"count": 0}
+
+        class _TimeoutClient:
+            async def request(self, _method, _url, **_kwargs):
+                ct_calls["count"] += 1
+                raise _httpx.ConnectTimeout("timed out")
+
+        async def _run_ct():
+            for _ in range(2):
+                with pytest.raises(_httpx.ConnectTimeout):
+                    await outbound_guard.guarded_async_request(
+                        _TimeoutClient(),  # type: ignore[arg-type]
+                        "GET",
+                        "https://timeout-test.example/",
+                    )
+
+        _asyncio.run(_run_ct())
+        # Even with max_retries=3, ConnectTimeout never retries each request & opens after 2 tries
+        assert ct_calls["count"] == 2
+        warns = outbound_guard.collect_open_circuit_warnings()
+        assert any("timeout-test.example" in w and "timed out" in w for w in warns)
+    finally:
+        outbound_guard.set_runtime_policy(None)
+        outbound_guard.reset_all_guards()
+
 
 
 
