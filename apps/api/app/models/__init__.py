@@ -16,14 +16,19 @@ from app.models.core import (
 )
 from app.models.research import (
     DataQualityIssue,
+    DiscoveryRun,
     DuplicateCandidate,
+    LeadFeedbackEvent,
     ResearchCacheEntry,
     ResearchEvidence,
     ResearchHistory,
     ResearchJob,
     ResearchSource,
     ResearchSubject,
+    ScoringWeightVersion,
+    StrategyConfig,
     VerificationHistory,
+    VerificationQueueItem,
 )
 from app.models.security import AuditEvent, Role, User, UserRole, UserSession
 
@@ -31,8 +36,10 @@ __all__ = [
     "AuditEvent",
     "BusinessContact",
     "DataQualityIssue",
+    "DiscoveryRun",
     "DuplicateCandidate",
     "Employee",
+    "LeadFeedbackEvent",
     "Location",
     "Person",
     "Practice",
@@ -47,11 +54,14 @@ __all__ = [
     "ResearchSource",
     "ResearchSubject",
     "Role",
+    "ScoringWeightVersion",
     "Specialty",
+    "StrategyConfig",
     "TaxonomyMapping",
     "User",
     "UserRole",
     "UserSession",
     "VerificationHistory",
+    "VerificationQueueItem",
     "WebsiteIntelligence",
 ]

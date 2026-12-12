@@ -47,6 +47,10 @@ class LeadScoreBreakdown(BaseModel):
     summary: str
     recommended_angle: str
     signals_detected: list[str] = Field(default_factory=list)
+    verification_reliability_score: float = Field(default=0.0, ge=0.0, le=100.0)
+    rcm_opportunity_score: float = Field(default=0.0, ge=0.0, le=100.0)
+    ownership_type: str = "unknown"
+    service_recommendations: list[str] = Field(default_factory=list)
 
 
 class PracticeEnrichmentResponse(BaseModel):
@@ -67,13 +71,22 @@ class BatchNPIEnrichmentRequest(BaseModel):
 
 class BatchNPIItem(BaseModel):
     npi: str
-    name: str
+    enrichment_status: Literal[
+        "verified", "not_found", "lookup_failed", "partially_enriched"
+    ] = "verified"
+    error_detail: str | None = None
+    name: str | None = None
     specialty: str | None = None
     state: str | None = None
     city: str | None = None
-    lead_score: float = 75.0
-    tier: str = "TIER_2_HIGH_VALUE"
+    enumeration_date: str | None = None
+    entity_type: str | None = None
+    lead_score: float | None = None
+    verification_score: float | None = None
+    rcm_opportunity_score: float | None = None
+    tier: str | None = None
     ehr_detected: list[str] = Field(default_factory=list)
+    service_recommendations: list[str] = Field(default_factory=list)
 
 
 class BatchNPIEnrichmentResponse(BaseModel):
@@ -123,6 +136,7 @@ class AICrossReferenceRequest(BaseModel):
     npi_official_name: str | None = None
     npi_official_address: str | None = None
     npi_taxonomy: str | None = None
+    task_complexity: Literal["routine", "complex"] = "routine"
     api_overrides: RuntimeApiOverrides | None = None
 
 
@@ -137,6 +151,10 @@ class AICrossReferenceResponse(BaseModel):
     detected_patient_portal: str | None = None
     b2b_sales_angle: str
     llm_model_used: str
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+    latency_ms: int = 0
     computed_at: datetime
 
 
@@ -163,11 +181,14 @@ class AllSourceDiscoveryRequest(BaseModel):
     limit: int = Field(default=25, ge=1, le=500)
     all_available: bool = False
     max_reviews: int | None = Field(default=None, ge=0, le=10000)
-    line_filter: Literal["any", "direct_local", "new_small_direct"] = "any"
+    line_filter: Literal[
+        "any", "direct_local", "verified_direct", "likely_direct", "new_small_direct"
+    ] = "any"
     exclude_chains: bool = False
     excluded_brands: list[str] = Field(default_factory=list)
     dedupe_shared_directors: bool = False
     force_refresh: bool = False
+    allow_demo_fallback: bool = False
     sources: DiscoverySourcesConfig = Field(default_factory=DiscoverySourcesConfig)
     api_overrides: RuntimeApiOverrides | None = None
 
@@ -189,14 +210,43 @@ class DiscoveredLeadItem(BaseModel):
     city: str
     postal_code: str | None = None
     npi: str
+    npi_status: Literal[
+        "verified", "not_found", "lookup_failed", "partially_enriched", "unchecked"
+    ] = "unchecked"
     enumeration_date: str | None = None
+    provider_npi_enumeration_date: str | None = None
+    organization_npi_enumeration_date: str | None = None
+    confirmed_opening_date: str | None = None
+    estimated_opening_period: str | None = None
+    recency_confidence: Literal["confirmed", "estimated", "unknown"] = "unknown"
     domain_registered_date: str | None = None
     domain_age_days: int | None = None
     is_newly_opened: bool = False
     phone: str | None = None
     primary_phone: str | None = None
-    phone_type: Literal["direct_local", "toll_free", "likely_ivr", "unknown"] = "unknown"
+    phone_type: Literal[
+        "verified_direct",
+        "likely_direct",
+        "main_reception",
+        "shared_reception",
+        "centralized_scheduling",
+        "likely_ivr",
+        "toll_free",
+        "fax",
+        "unknown",
+        "direct_local",
+    ] = "unknown"
+    phone_confidence: float = Field(default=0.0, ge=0.0, le=1.0)
     phone_type_note: str | None = None
+    ownership_type: Literal[
+        "solo_independent",
+        "small_group_independent",
+        "corporate_chain",
+        "hospital_health_system",
+        "pe_backed_mso",
+        "unknown",
+    ] = "unknown"
+    ownership_note: str | None = None
     priority_reasons: list[str] = Field(default_factory=list)
     email: str | None = None
     emails: list[str] = Field(default_factory=list)
@@ -213,8 +263,24 @@ class DiscoveredLeadItem(BaseModel):
     office_size_label: str = "Solo (1 user)"
     rating: float | None = None
     reviews_count: int | None = None
+    review_status: Literal["unknown", "zero_verified", "low", "established"] = "unknown"
     business_status: str | None = None
     lead_score: float = Field(ge=0.0, le=100.0)
+    verification_score: float | None = Field(default=None, ge=0.0, le=100.0)
+    rcm_opportunity_score: float | None = Field(default=None, ge=0.0, le=100.0)
+    identity_confidence: float | None = Field(default=None, ge=0.0, le=100.0)
+    business_existence_confidence: float | None = Field(default=None, ge=0.0, le=100.0)
+    contact_accuracy_confidence: float | None = Field(default=None, ge=0.0, le=100.0)
+    practice_independence_confidence: float | None = Field(default=None, ge=0.0, le=100.0)
+    scoring_version: str | None = None
+    score_explanations: dict[str, list[str]] = Field(default_factory=dict)
+    source_reliability_score: float = Field(default=0.0, ge=0.0, le=1.0)
+    service_recommendations: list[str] = Field(default_factory=list)
+    rcm_signals: dict[str, Any] = Field(default_factory=dict)
+    activity_signals: list[str] = Field(default_factory=list)
+    field_evidence: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    data_quality_issues: list[dict[str, Any]] = Field(default_factory=list)
+    is_demo_data: bool = False
     tier: str
     google_maps_url: str | None = None
     yelp_url: str | None = None
@@ -249,6 +315,8 @@ class AllSourceDiscoveryResponse(BaseModel):
     duplicates_removed: int = 0
     emails_found: int = 0
     total_count: int
+    strategy_version_tag: str | None = None
+    token_usage: dict[str, Any] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)
     items: list[DiscoveredLeadItem] = Field(default_factory=list)
 
@@ -329,6 +397,13 @@ class HostHealthItem(BaseModel):
     last_reason: str | None = None
 
 
+class VaultEncryptionMeta(BaseModel):
+    exists: bool = False
+    version: int = 2
+    scheme: str = "aes-256-gcm"
+    key_id: str | None = None
+
+
 class SecretsStatusResponse(BaseModel):
     npi_registry_status: Literal["live", "unconfigured"] = "unconfigured"
     npi_registry_url: str
@@ -340,6 +415,7 @@ class SecretsStatusResponse(BaseModel):
     openai: KeySlotStatus
     outbound_safety: OutboundSafetySettings = Field(default_factory=OutboundSafetySettings)
     host_health: list[HostHealthItem] = Field(default_factory=list)
+    vault_encryption: VaultEncryptionMeta = Field(default_factory=VaultEncryptionMeta)
 
 
 class SaveSecretsRequest(BaseModel):
@@ -441,6 +517,144 @@ class WarmCacheResponse(BaseModel):
     stopped_early: bool = False
     warnings: list[str] = Field(default_factory=list)
     warmed_queries: list[str] = Field(default_factory=list)
+
+
+class VaultRecoveryExportRequest(BaseModel):
+    recovery_passphrase: str = Field(min_length=12, max_length=256, repr=False)
+
+
+class VaultRecoveryExportResponse(BaseModel):
+    bundle: dict[str, Any]
+    key_id: str
+
+
+class VaultRecoveryRestoreRequest(BaseModel):
+    bundle: dict[str, Any]
+    recovery_passphrase: str = Field(min_length=1, max_length=256, repr=False)
+
+
+class VaultRecoveryRestoreResponse(BaseModel):
+    restored: bool
+    key_id: str
+
+
+FeedbackType = Literal[
+    "correct_practice",
+    "wrong_practice",
+    "correct_provider_affiliation",
+    "incorrect_provider_affiliation",
+    "correct_phone",
+    "disconnected_phone",
+    "shared_reception",
+    "direct_office_line_confirmed",
+    "independent_practice",
+    "corporate_owned_practice",
+    "decision_maker_identified",
+    "interested",
+    "not_interested",
+    "follow_up_required",
+    "converted_customer",
+]
+
+
+class DiscoveryRunRead(BaseModel):
+    id: uuid.UUID
+    query_summary: str
+    status: str
+    strategy_version_tag: str
+    cursor_state: dict[str, Any] | None = None
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+    source_calls: int = 0
+    cache_hits: int = 0
+    leads_found: int = 0
+    verified_independent_count: int = 0
+    high_priority_rcm_count: int = 0
+    duplicates_removed: int = 0
+    duration_ms: int | None = None
+    error_message: str | None = None
+    result_summary: dict[str, Any] | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    created_at: datetime | None = None
+
+
+class VerificationQueueItemRead(BaseModel):
+    id: uuid.UUID
+    subject_id: uuid.UUID
+    practice_id: uuid.UUID | None = None
+    practice_name: str | None = None
+    field_name: str
+    issue_category: str
+    priority_score: float
+    expected_value: float = 0.5
+    recommended_action: str | None = None
+    status: str
+    attempts: int = 0
+    last_error: str | None = None
+    resolution_note: str | None = None
+    resolved_at: datetime | None = None
+    created_at: datetime | None = None
+
+
+class VerificationResolveRequest(BaseModel):
+    mark_unresolved_reason: str | None = Field(default=None, max_length=1000)
+
+
+class LeadFeedbackCreateRequest(BaseModel):
+    subject_id: uuid.UUID | None = None
+    practice_id: uuid.UUID | None = None
+    practice_name: str | None = Field(default=None, max_length=255)
+    npi: str | None = Field(default=None, max_length=20)
+    website_url: str | None = Field(default=None, max_length=512)
+    phone: str | None = Field(default=None, max_length=64)
+    feedback_type: FeedbackType
+    outcome_value: str | None = Field(default=None, max_length=255)
+    notes: str | None = Field(default=None, max_length=1000)
+    source_name: str | None = Field(default=None, max_length=120)
+
+
+class LeadFeedbackRead(BaseModel):
+    id: uuid.UUID
+    subject_id: uuid.UUID
+    feedback_type: str
+    outcome_value: str | None = None
+    notes: str | None = None
+    source_name: str | None = None
+    strategy_version_tag: str | None = None
+    scoring_version: str | None = None
+    created_at: datetime | None = None
+
+
+class VersionRollbackRequest(BaseModel):
+    version_tag: str = Field(min_length=2, max_length=64)
+
+
+class StrategyConfigRead(BaseModel):
+    id: uuid.UUID
+    version_tag: str
+    description: str | None = None
+    source_priors: dict[str, Any] | None = None
+    decision_thresholds: dict[str, Any] | None = None
+    metrics_snapshot: dict[str, Any] | None = None
+    is_active: bool
+    is_baseline: bool
+    parent_version_tag: str | None = None
+    created_at: datetime | None = None
+
+
+class ScoringVersionRead(BaseModel):
+    id: uuid.UUID
+    version_tag: str
+    weights: dict[str, Any] | None = None
+    identity_gate_threshold: float
+    calibration_notes: str | None = None
+    evaluation_metrics: dict[str, Any] | None = None
+    is_active: bool
+    created_at: datetime | None = None
+
+
 
 
 

@@ -10,6 +10,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -160,6 +161,8 @@ def parse_retry_after(header_value: str | None, *, cap_seconds: float = 15.0) ->
         return min(cap_seconds, max(0.5, float(int(raw))))
     try:
         target_dt = email.utils.parsedate_to_datetime(raw)
+        if target_dt.tzinfo is None:
+            target_dt = target_dt.replace(tzinfo=UTC)
         delta = target_dt.timestamp() - time.time()
         return min(cap_seconds, max(0.5, delta))
     except Exception:

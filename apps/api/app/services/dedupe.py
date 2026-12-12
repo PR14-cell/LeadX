@@ -2,6 +2,8 @@ import re
 from typing import Any
 from urllib.parse import urlsplit
 
+from app.services import entity_resolution
+
 _CORE_STOP_WORDS = {
     "clinic",
     "medical",
@@ -63,38 +65,15 @@ def _normalize_domain(url: str | None) -> str:
 
 
 def matched_duplicate_signals(a: dict[str, Any], b: dict[str, Any]) -> list[str]:
-    """Return list of matching independent signals between two lead dictionaries.
+    """Return independent matching signals only when pair passes conflict-safe resolution.
 
-    Double validation requires >= 2 matching signals before considering leads duplicate.
+    Double validation requires >= 2 independent signals with no fatal identity conflicts
+    (such as suite mismatch, state mismatch, or distinct owned website domains).
     """
-    signals: list[str] = []
-
-    npi_a = str(a.get("npi") or "").strip()
-    npi_b = str(b.get("npi") or "").strip()
-    if npi_a.isdigit() and len(npi_a) == 10 and npi_a == npi_b:
-        signals.append("npi")
-
-    phone_a = _normalize_phone_digits(a.get("phone") or a.get("primary_phone"))
-    phone_b = _normalize_phone_digits(b.get("phone") or b.get("primary_phone"))
-    if phone_a and phone_b and phone_a == phone_b:
-        signals.append("phone")
-
-    name_a = _normalize_core_name(a.get("facility_name") or a.get("name"))
-    name_b = _normalize_core_name(b.get("facility_name") or b.get("name"))
-    if name_a and name_b and (name_a == name_b or (len(name_a) > 6 and name_a in name_b)):
-        signals.append("name")
-
-    addr_a = _normalize_address_key(a.get("address"), a.get("city"), a.get("postal_code"))
-    addr_b = _normalize_address_key(b.get("address"), b.get("city"), b.get("postal_code"))
-    if addr_a and addr_b and addr_a == addr_b:
-        signals.append("address")
-
-    dom_a = _normalize_domain(a.get("website_url"))
-    dom_b = _normalize_domain(b.get("website_url"))
-    if dom_a and dom_b and dom_a == dom_b:
-        signals.append("website")
-
-    return signals
+    decision = entity_resolution.evaluate_lead_pair(a, b)
+    if decision.disposition != "merge":
+        return []
+    return list(decision.matched_signals)
 
 
 def _merge_lead_dicts(primary: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
@@ -148,15 +127,25 @@ def _normalize_director_name(provider_name: str | None) -> str:
     return " ".join(tokens)
 
 
-def deduplicate_records(
+def deduplicate_records_with_resolution(
     records: list[dict[str, Any]],
     *,
     dedupe_shared_directors: bool = False,
-) -> tuple[list[dict[str, Any]], int, list[str]]:
-    """Deduplicate leads using double validation (>= 2 signals, or optional shared director)."""
+) -> tuple[
+    list[dict[str, Any]],
+    int,
+    list[str],
+    list[tuple[dict[str, Any], dict[str, Any], list[str]]],
+    list[tuple[dict[str, Any], dict[str, Any], entity_resolution.EntityResolutionResult]],
+]:
+    """Deduplicate via multi-signal resolution and capture ambiguous pairs for AI/queue review."""
     kept: list[dict[str, Any]] = []
     duplicates_removed = 0
     reasons: list[str] = []
+    duplicate_pairs: list[tuple[dict[str, Any], dict[str, Any], list[str]]] = []
+    ambiguous_pairs: list[
+        tuple[dict[str, Any], dict[str, Any], entity_resolution.EntityResolutionResult]
+    ] = []
 
     for candidate in records:
         matched_idx: int | None = None
@@ -167,18 +156,20 @@ def deduplicate_records(
             if dedupe_shared_directors
             else ""
         )
-        cand_dom = _normalize_domain(candidate.get("website_url"))
+        cand_dom = entity_resolution.extract_owned_domain(candidate.get("website_url"))
         cand_city = (candidate.get("city") or "").strip().lower()
 
         for idx, existing in enumerate(kept):
-            sigs = matched_duplicate_signals(existing, candidate)
-            if len(sigs) >= 2:
+            decision = entity_resolution.evaluate_lead_pair(existing, candidate)
+            if decision.disposition == "merge" and len(decision.matched_signals) >= 2:
                 matched_idx = idx
-                matched_sigs = sigs
+                matched_sigs = list(decision.matched_signals)
                 break
+            if decision.disposition == "ambiguous":
+                ambiguous_pairs.append((existing, candidate, decision))
             if dedupe_shared_directors and cand_director:
                 ex_director = _normalize_director_name(existing.get("provider_name"))
-                ex_dom = _normalize_domain(existing.get("website_url"))
+                ex_dom = entity_resolution.extract_owned_domain(existing.get("website_url"))
                 ex_city = (existing.get("city") or "").strip().lower()
                 if ex_director and ex_director == cand_director and (
                     (cand_dom and ex_dom and cand_dom == ex_dom)
@@ -190,10 +181,40 @@ def deduplicate_records(
 
         if matched_idx is not None:
             duplicates_removed += 1
+            duplicate_pairs.append((kept[matched_idx], candidate, matched_sigs))
             kept[matched_idx] = _merge_lead_dicts(kept[matched_idx], candidate)
             label = candidate.get("facility_name") or candidate.get("name") or "Record"
             reasons.append(f"{label} ({'+'.join(matched_sigs)})")
         else:
             kept.append(candidate)
 
-    return kept, duplicates_removed, reasons
+    return kept, duplicates_removed, reasons, duplicate_pairs, ambiguous_pairs
+
+
+def deduplicate_records_with_pairs(
+    records: list[dict[str, Any]],
+    *,
+    dedupe_shared_directors: bool = False,
+) -> tuple[
+    list[dict[str, Any]],
+    int,
+    list[str],
+    list[tuple[dict[str, Any], dict[str, Any], list[str]]],
+]:
+    """Deduplicate leads via double validation and emit matched duplicate pairs."""
+    kept, removed, reasons, pairs, _ = deduplicate_records_with_resolution(
+        records, dedupe_shared_directors=dedupe_shared_directors
+    )
+    return kept, removed, reasons, pairs
+
+
+def deduplicate_records(
+    records: list[dict[str, Any]],
+    *,
+    dedupe_shared_directors: bool = False,
+) -> tuple[list[dict[str, Any]], int, list[str]]:
+    """Deduplicate leads using double validation (>= 2 signals, or optional shared director)."""
+    kept, removed, reasons, _ = deduplicate_records_with_pairs(
+        records, dedupe_shared_directors=dedupe_shared_directors
+    )
+    return kept, removed, reasons

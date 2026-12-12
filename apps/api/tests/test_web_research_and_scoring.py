@@ -42,9 +42,9 @@ def test_technology_signal_detection():
     assert "Waystar" in names
 
 
-def test_website_research_pipeline_and_evidence(practice_client: TestClient, practice_engine):
+def test_website_research_pipeline_and_evidence(auth_client: TestClient, practice_engine):
     # 1. Create practice
-    practice_resp = practice_client.post(
+    practice_resp = auth_client.post(
         "/api/v1/entities/practices",
         json={
             "practice_name": "Columbia Medical Associates",
@@ -71,7 +71,7 @@ def test_website_research_pipeline_and_evidence(practice_client: TestClient, pra
         assert len(intel.technology_signals) == 4
 
     # 3. Fetch via API
-    get_intel_resp = practice_client.get(f"/api/v1/research/website/{practice_id}")
+    get_intel_resp = auth_client.get(f"/api/v1/research/website/{practice_id}")
     assert get_intel_resp.status_code == 200
     api_intel = get_intel_resp.json()
     assert api_intel["ehr_signal"] == "Epic Systems"
@@ -90,9 +90,9 @@ def test_website_research_pipeline_and_evidence(practice_client: TestClient, pra
         assert "technology.scheduling" in field_names
 
 
-def test_ai_lead_scoring_and_enrichment_dossier(practice_client: TestClient, practice_engine):
+def test_ai_lead_scoring_and_enrichment_dossier(auth_client: TestClient, practice_engine):
     # 1. Create a high-value multi-location practice with full details
-    practice_resp = practice_client.post(
+    practice_resp = auth_client.post(
         "/api/v1/entities/practices",
         json={
             "practice_name": "Summit Health Partners",
@@ -105,7 +105,7 @@ def test_ai_lead_scoring_and_enrichment_dossier(practice_client: TestClient, pra
 
     # 2. Add 2 locations
     for loc_name in ["Summit Downtown Clinic", "Summit West Specialty Pavilion"]:
-        practice_client.post(
+        auth_client.post(
             "/api/v1/entities/locations",
             json={
                 "practice_id": practice_id,
@@ -121,7 +121,7 @@ def test_ai_lead_scoring_and_enrichment_dossier(practice_client: TestClient, pra
     for idx, (first, last, npi) in enumerate(
         [("Arthur", "Conan", "1999888771"), ("Brenda", "Vance", "1999888772")]
     ):
-        p_resp = practice_client.post(
+        p_resp = auth_client.post(
             "/api/v1/entities/providers",
             json={
                 "npi": npi,
@@ -131,7 +131,7 @@ def test_ai_lead_scoring_and_enrichment_dossier(practice_client: TestClient, pra
             },
         )
         prov_id = p_resp.json()["id"]
-        practice_client.post(
+        auth_client.post(
             f"/api/v1/entities/providers/{prov_id}/affiliations",
             json={
                 "practice_id": practice_id,
@@ -142,7 +142,7 @@ def test_ai_lead_scoring_and_enrichment_dossier(practice_client: TestClient, pra
         )
 
     # 4. Add a key decision-maker employee
-    practice_client.post(
+    auth_client.post(
         "/api/v1/entities/employees",
         json={
             "practice_id": practice_id,
@@ -162,7 +162,7 @@ def test_ai_lead_scoring_and_enrichment_dossier(practice_client: TestClient, pra
         session.commit()
 
     # 6. Calculate lead score via API
-    score_resp = practice_client.post(f"/api/v1/research/scoring/{practice_id}")
+    score_resp = auth_client.post(f"/api/v1/research/scoring/{practice_id}")
     assert score_resp.status_code == 200
     score_data = score_resp.json()
 
@@ -173,9 +173,11 @@ def test_ai_lead_scoring_and_enrichment_dossier(practice_client: TestClient, pra
     assert score_data["total_score"] >= 60.0
     assert score_data["tier"] in ["TIER_1_ENTERPRISE", "TIER_2_EXPANSION"]
     assert "recommended_angle" in score_data
+    assert "rcm_opportunity_score" in score_data
+    assert "verification_reliability_score" in score_data
 
     # 7. Get full practice enrichment dossier
-    enrich_resp = practice_client.get(f"/api/v1/research/scoring/{practice_id}")
+    enrich_resp = auth_client.get(f"/api/v1/research/scoring/{practice_id}")
     assert enrich_resp.status_code == 200
     enrich_data = enrich_resp.json()
     assert enrich_data["practice_name"] == "Summit Health Partners"
@@ -185,21 +187,53 @@ def test_ai_lead_scoring_and_enrichment_dossier(practice_client: TestClient, pra
     assert enrich_data["website_intelligence"]["ehr_signal"] == "Epic Systems"
 
 
-def test_batch_npi_enrichment_and_crm_sync(practice_client: TestClient):
-    # 1. Batch NPI enrichment endpoint
-    batch_resp = practice_client.post(
+def test_batch_npi_enrichment_and_crm_sync(auth_client: TestClient, monkeypatch):
+    async def _fake_cms(params, **_kwargs):
+        npi = str(params.get("number", ""))
+        if npi == "1098765432":
+            return {
+                "results": [
+                    {
+                        "number": "1098765432",
+                        "enumeration_type": "NPI-2",
+                        "basic": {
+                            "organization_name": "Northshore Cardiology Clinic",
+                            "enumeration_date": "2024-06-01",
+                        },
+                        "taxonomies": [{"primary": True, "desc": "Cardiovascular Disease"}],
+                        "addresses": [
+                            {"address_purpose": "LOCATION", "city": "Chicago", "state": "IL"}
+                        ],
+                    }
+                ]
+            }
+        if npi == "1184759302":
+            return {"results": []}
+        raise RuntimeError("CMS timeout")
+
+    monkeypatch.setattr("app.services.npi.query_cms_registry", _fake_cms)
+
+    # 1. Batch NPI enrichment endpoint (no fabricated fallback values)
+    batch_resp = auth_client.post(
         "/api/v1/research/npi/batch-enrich",
         json={"npis": ["1098765432", "1184759302", "1928374650"], "enrich_ehr": True},
     )
     assert batch_resp.status_code == 200
     batch_data = batch_resp.json()
-    assert batch_data["enriched_count"] == 3
+    assert batch_data["enriched_count"] == 1
     assert len(batch_data["items"]) == 3
-    assert batch_data["items"][0]["npi"] == "1098765432"
+    by_npi = {row["npi"]: row for row in batch_data["items"]}
+    assert by_npi["1098765432"]["enrichment_status"] == "verified"
+    assert by_npi["1098765432"]["name"] == "Northshore Cardiology Clinic"
+    assert by_npi["1098765432"]["ehr_detected"] == []
+    assert by_npi["1184759302"]["enrichment_status"] == "not_found"
+    assert by_npi["1184759302"]["lead_score"] is None
+    assert by_npi["1928374650"]["enrichment_status"] == "lookup_failed"
+    assert "CMS timeout" in (by_npi["1928374650"]["error_detail"] or "")
 
     # 2. CRM Push endpoint
     test_id = str(uuid.uuid4())
-    crm_resp = practice_client.post(
+    crm_resp = auth_client.post(
         "/api/v1/research/crm-sync",
         json={
             "practice_id": test_id,

@@ -6,7 +6,7 @@ from app.models.security import AuditEvent
 from app.services import auth as auth_service
 
 
-def test_employee_crud_and_practice_linking(practice_client: TestClient, practice_engine):
+def test_employee_crud_and_practice_linking(auth_client: TestClient, practice_engine):
     # 1. Create a practice first
     practice_payload = {
         "practice_name": "Downtown Health Clinic",
@@ -14,7 +14,7 @@ def test_employee_crud_and_practice_linking(practice_client: TestClient, practic
         "main_phone": "212-555-0199",
         "specialty_ids": [],
     }
-    create_practice_resp = practice_client.post(
+    create_practice_resp = auth_client.post(
         "/api/v1/entities/practices", json=practice_payload
     )
     assert create_practice_resp.status_code == 201
@@ -36,7 +36,7 @@ def test_employee_crud_and_practice_linking(practice_client: TestClient, practic
             "professional_profile_url": "https://linkedin.com/in/sarah-connor-health",
         },
     }
-    create_emp_resp = practice_client.post(
+    create_emp_resp = auth_client.post(
         "/api/v1/entities/employees", json=employee_payload
     )
     assert create_emp_resp.status_code == 201
@@ -48,7 +48,7 @@ def test_employee_crud_and_practice_linking(practice_client: TestClient, practic
     employee_id = emp_data["id"]
 
     # 3. List employees with filters
-    list_resp = practice_client.get(
+    list_resp = auth_client.get(
         "/api/v1/entities/employees",
         params={"practice_id": practice_id, "department": "Operations"},
     )
@@ -58,7 +58,7 @@ def test_employee_crud_and_practice_linking(practice_client: TestClient, practic
     assert page_data["items"][0]["id"] == employee_id
 
     # 4. Search employees by name
-    search_resp = practice_client.get(
+    search_resp = auth_client.get(
         "/api/v1/entities/employees",
         params={"search": "Connor"},
     )
@@ -66,12 +66,12 @@ def test_employee_crud_and_practice_linking(practice_client: TestClient, practic
     assert search_resp.json()["total"] == 1
 
     # 5. Get employee by ID
-    get_resp = practice_client.get(f"/api/v1/entities/employees/{employee_id}")
+    get_resp = auth_client.get(f"/api/v1/entities/employees/{employee_id}")
     assert get_resp.status_code == 200
     assert get_resp.json()["id"] == employee_id
 
     # 6. Update employee
-    update_resp = practice_client.patch(
+    update_resp = auth_client.patch(
         f"/api/v1/entities/employees/{employee_id}",
         json={"seniority": "Vice President", "confidence_score": 0.99},
     )
@@ -80,11 +80,11 @@ def test_employee_crud_and_practice_linking(practice_client: TestClient, practic
     assert update_resp.json()["confidence_score"] == 0.99
 
     # 7. Archive employee
-    del_resp = practice_client.delete(f"/api/v1/entities/employees/{employee_id}")
+    del_resp = auth_client.delete(f"/api/v1/entities/employees/{employee_id}")
     assert del_resp.status_code == 204
 
     # 8. Check that archived employee is marked as 'former'
-    get_after_del = practice_client.get(f"/api/v1/entities/employees/{employee_id}")
+    get_after_del = auth_client.get(f"/api/v1/entities/employees/{employee_id}")
     assert get_after_del.status_code == 200
     assert get_after_del.json()["employment_status"] == "former"
 

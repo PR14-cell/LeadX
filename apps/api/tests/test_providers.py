@@ -6,16 +6,16 @@ from sqlalchemy.orm import Session
 from app.models.research import ResearchSubject
 
 
-def test_provider_crud_and_clinical_affiliations(practice_client: TestClient, practice_engine):
+def test_provider_crud_and_clinical_affiliations(auth_client: TestClient, practice_engine):
     # 1. Create a practice and location for affiliation
-    practice_resp = practice_client.post(
+    practice_resp = auth_client.post(
         "/api/v1/entities/practices",
         json={"practice_name": "Cardiology Associates of NY", "specialty_ids": []},
     )
     assert practice_resp.status_code == 201
     practice_id = practice_resp.json()["id"]
 
-    loc_resp = practice_client.post(
+    loc_resp = auth_client.post(
         "/api/v1/entities/locations",
         json={
             "practice_id": practice_id,
@@ -42,7 +42,7 @@ def test_provider_crud_and_clinical_affiliations(practice_client: TestClient, pr
             "professional_profile_url": "https://cardio.example.com/dr-rostova",
         },
     }
-    create_resp = practice_client.post("/api/v1/entities/providers", json=provider_payload)
+    create_resp = auth_client.post("/api/v1/entities/providers", json=provider_payload)
     assert create_resp.status_code == 201
     prov_data = create_resp.json()
     assert prov_data["npi"] == "1234567890"
@@ -60,7 +60,7 @@ def test_provider_crud_and_clinical_affiliations(practice_client: TestClient, pr
         assert subject.entity_type == "provider"
 
     # 4. Attempt to create duplicate NPI -> should return 409 Conflict
-    dup_resp = practice_client.post("/api/v1/entities/providers", json=provider_payload)
+    dup_resp = auth_client.post("/api/v1/entities/providers", json=provider_payload)
     assert dup_resp.status_code == 409
 
     # 5. Add clinical affiliation to practice & location
@@ -73,7 +73,7 @@ def test_provider_crud_and_clinical_affiliations(practice_client: TestClient, pr
         "verification_status": "verified",
         "evidence_summary": "Verified from hospital credentialing portal.",
     }
-    aff_resp = practice_client.post(
+    aff_resp = auth_client.post(
         f"/api/v1/entities/providers/{provider_id}/affiliations",
         json=aff_payload,
     )
@@ -84,12 +84,12 @@ def test_provider_crud_and_clinical_affiliations(practice_client: TestClient, pr
     assert aff_data["facility_name"] == "Heart Center Suite 400"
 
     # 6. List affiliations for provider
-    list_aff_resp = practice_client.get(f"/api/v1/entities/providers/{provider_id}/affiliations")
+    list_aff_resp = auth_client.get(f"/api/v1/entities/providers/{provider_id}/affiliations")
     assert list_aff_resp.status_code == 200
     assert len(list_aff_resp.json()) == 1
 
     # 7. Search provider by specialty and practice_id
-    search_resp = practice_client.get(
+    search_resp = auth_client.get(
         "/api/v1/entities/providers",
         params={"specialty": "Cardio", "practice_id": practice_id},
     )
@@ -98,7 +98,7 @@ def test_provider_crud_and_clinical_affiliations(practice_client: TestClient, pr
     assert search_resp.json()["items"][0]["id"] == provider_id
 
     # 8. Update provider
-    patch_resp = practice_client.patch(
+    patch_resp = auth_client.patch(
         f"/api/v1/entities/providers/{provider_id}",
         json={"credentials": "MD, PhD, FACC"},
     )

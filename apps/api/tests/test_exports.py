@@ -4,9 +4,9 @@ import openpyxl
 from fastapi.testclient import TestClient
 
 
-def test_excel_export_workflow_and_structure(practice_client: TestClient):
+def test_excel_export_workflow_and_structure(auth_client: TestClient):
     # 1. Create practice
-    p_resp = practice_client.post(
+    p_resp = auth_client.post(
         "/api/v1/entities/practices",
         json={
             "practice_name": "Pacific Neurology Associates",
@@ -19,7 +19,7 @@ def test_excel_export_workflow_and_structure(practice_client: TestClient):
     practice_id = p_resp.json()["id"]
 
     # 2. Add location
-    practice_client.post(
+    auth_client.post(
         "/api/v1/entities/locations",
         json={
             "practice_id": practice_id,
@@ -32,7 +32,7 @@ def test_excel_export_workflow_and_structure(practice_client: TestClient):
     )
 
     # 3. Add provider and affiliate
-    prov_resp = practice_client.post(
+    prov_resp = auth_client.post(
         "/api/v1/entities/providers",
         json={
             "npi": "1888999000",
@@ -42,13 +42,13 @@ def test_excel_export_workflow_and_structure(practice_client: TestClient):
         },
     )
     prov_id = prov_resp.json()["id"]
-    practice_client.post(
+    auth_client.post(
         f"/api/v1/entities/providers/{prov_id}/affiliations",
         json={"practice_id": practice_id, "role": "Department Chair", "is_primary": True},
     )
 
     # 4. Trigger GET Excel export
-    export_resp = practice_client.get("/api/v1/exports/leads/excel")
+    export_resp = auth_client.get("/api/v1/exports/leads/excel")
     assert export_resp.status_code == 200
     assert (
         export_resp.headers["content-type"]
@@ -85,7 +85,7 @@ def test_excel_export_workflow_and_structure(practice_client: TestClient):
     assert "WA" in fac_row
 
     # 6. Trigger POST Excel export with specific practice ID
-    post_export = practice_client.post(
+    post_export = auth_client.post(
         "/api/v1/exports/leads/excel",
         json=[practice_id],
     )

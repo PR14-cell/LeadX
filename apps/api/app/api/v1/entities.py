@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session
 
-from app.core.security import get_current_user_optional
+from app.core.security import require_permissions
 from app.db.session import get_db_session
 from app.models.security import User
 from app.repositories.practices import PracticeSort
@@ -41,6 +41,7 @@ def _raise_service_error(error: Exception) -> None:
 @router.get("/practices", response_model=PracticePage, summary="Search and list practices")
 def list_practices(
     session: Annotated[Session, Depends(get_db_session)],
+    current_user: Annotated[User, Depends(require_permissions("practices:read"))],
     search: Annotated[str | None, Query(max_length=200)] = None,
     specialty_id: uuid.UUID | None = None,
     location_id: uuid.UUID | None = None,
@@ -74,7 +75,7 @@ def list_practices(
 def create_practice(
     payload: PracticeCreate,
     session: Annotated[Session, Depends(get_db_session)],
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("practices:write"))],
 ) -> PracticeRead:
     actor_user_id = current_user.id if current_user else None
     try:
@@ -85,7 +86,9 @@ def create_practice(
 
 @router.get("/practices/{practice_id}", response_model=PracticeRead, summary="Fetch a practice")
 def get_practice(
-    practice_id: uuid.UUID, session: Annotated[Session, Depends(get_db_session)]
+    practice_id: uuid.UUID,
+    session: Annotated[Session, Depends(get_db_session)],
+    current_user: Annotated[User, Depends(require_permissions("practices:read"))],
 ) -> PracticeRead:
     try:
         return practice_service.get_practice(session, practice_id)
@@ -98,7 +101,7 @@ def update_practice(
     practice_id: uuid.UUID,
     payload: PracticeUpdate,
     session: Annotated[Session, Depends(get_db_session)],
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("practices:write"))],
 ) -> PracticeRead:
     actor_user_id = current_user.id if current_user else None
     try:
@@ -117,7 +120,7 @@ def update_practice(
 def archive_practice(
     practice_id: uuid.UUID,
     session: Annotated[Session, Depends(get_db_session)],
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("practices:write"))],
 ) -> Response:
     actor_user_id = current_user.id if current_user else None
     try:

@@ -1,5 +1,6 @@
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy.orm import Session
 
@@ -22,8 +23,14 @@ DEFAULT_SYSTEM_ROLES = {
             "practices:write",
             "employees:read",
             "employees:write",
+            "research:read",
             "research:execute",
             "npi:search",
+            "npi:import",
+            "leads:write",
+            "history:read",
+            "history:write",
+            "export:generate",
         ],
     },
     "analyst": {
@@ -32,6 +39,7 @@ DEFAULT_SYSTEM_ROLES = {
             "practices:read",
             "employees:read",
             "research:read",
+            "history:read",
             "export:generate",
         ],
     },
@@ -40,6 +48,7 @@ DEFAULT_SYSTEM_ROLES = {
         "permissions": [
             "practices:read",
             "employees:read",
+            "history:read",
         ],
     },
 }
@@ -65,8 +74,12 @@ class UserNotFoundError(AuthError):
     """User record was not found."""
 
 
+class BootstrapClosedError(AuthError):
+    """Initial administrator setup has already been completed."""
+
+
 def ensure_system_roles(session: Session) -> None:
-    """Ensure standard system roles exist in database."""
+    """Ensure standard system roles exist and stay aligned with current RBAC permissions."""
     for role_name, data in DEFAULT_SYSTEM_ROLES.items():
         existing = auth_repo.get_role_by_name(session, role_name)
         if not existing:
@@ -74,9 +87,61 @@ def ensure_system_roles(session: Session) -> None:
                 session,
                 name=role_name,
                 description=data["description"],
-                permissions=data["permissions"],
+                permissions=list(data["permissions"]),
                 is_system_role=True,
             )
+        elif existing.is_system_role and set(existing.permissions or []) != set(
+            data["permissions"]
+        ):
+            existing.permissions = list(data["permissions"])
+            existing.description = data["description"]
+            session.flush()
+
+
+def is_auth_initialized(session: Session) -> bool:
+    """Return True once at least one user account has been created."""
+    return auth_repo.count_users(session) > 0
+
+
+def bootstrap_first_admin(
+    session: Session,
+    payload: UserCreate | Any,
+    settings: Settings,
+    *,
+    user_agent: str | None = None,
+) -> TokenResponse:
+    """Create the very first local admin account when no users exist yet."""
+    ensure_system_roles(session)
+    if is_auth_initialized(session):
+        raise BootstrapClosedError(
+            "Initial setup is already complete. Sign in with an existing account."
+        )
+
+    admin_create = UserCreate(
+        email=payload.email,
+        password=payload.password,
+        roles=["admin"],
+    )
+    created = create_user(session, admin_create, actor_user_id=None)
+    session.add(
+        AuditEvent(
+            actor_user_id=created.id,
+            action="auth.bootstrap",
+            target_type="user",
+            target_id=str(created.id),
+            occurred_at=datetime.now(UTC),
+            outcome="success",
+            details="Initial administrator bootstrapped cleanly.",
+        )
+    )
+    session.flush()
+    return authenticate_user(
+        session,
+        email=payload.email,
+        password=payload.password,
+        settings=settings,
+        user_agent=user_agent,
+    )
 
 
 def get_user_permissions(session: Session, user_id: uuid.UUID) -> list[str]:
@@ -123,6 +188,18 @@ def authenticate_user(
 
     user = auth_repo.get_user_by_email(session, email)
     if not user or not verify_password(password, user.password_hash):
+        session.add(
+            AuditEvent(
+                actor_user_id=user.id if user else None,
+                action="auth.login_failed",
+                target_type="user",
+                target_id=str(user.id) if user else None,
+                occurred_at=datetime.now(UTC),
+                outcome="failure",
+                details="Invalid login attempt rejected.",
+            )
+        )
+        session.flush()
         raise InvalidCredentialsError("Invalid email or password.")
 
     if not user.is_active:

@@ -4,7 +4,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session
 
-from app.core.security import get_current_user_optional
+from app.core.security import require_permissions
 from app.db.session import get_db_session
 from app.models.security import User
 from app.schemas.employee import (
@@ -38,6 +38,7 @@ def _raise_employee_error(error: Exception) -> None:
 )
 def list_employees(
     session: Annotated[Session, Depends(get_db_session)],
+    current_user: Annotated[User, Depends(require_permissions("employees:read"))],
     practice_id: uuid.UUID | None = None,
     location_id: uuid.UUID | None = None,
     department: str | None = None,
@@ -46,7 +47,6 @@ def list_employees(
     search: Annotated[str | None, Query(max_length=200)] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
 ) -> EmployeePage:
     return employee_service.list_employees(
         session,
@@ -70,7 +70,7 @@ def list_employees(
 def create_employee(
     payload: EmployeeCreate,
     session: Annotated[Session, Depends(get_db_session)],
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("employees:write"))],
 ) -> EmployeeRead:
     actor_user_id = current_user.id if current_user else None
     try:
@@ -89,7 +89,7 @@ def create_employee(
 def get_employee(
     employee_id: uuid.UUID,
     session: Annotated[Session, Depends(get_db_session)],
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("employees:read"))],
 ) -> EmployeeRead:
     try:
         return employee_service.get_employee(session, employee_id)
@@ -106,7 +106,7 @@ def update_employee(
     employee_id: uuid.UUID,
     payload: EmployeeUpdate,
     session: Annotated[Session, Depends(get_db_session)],
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("employees:write"))],
 ) -> EmployeeRead:
     actor_user_id = current_user.id if current_user else None
     try:
@@ -125,7 +125,7 @@ def update_employee(
 def archive_employee(
     employee_id: uuid.UUID,
     session: Annotated[Session, Depends(get_db_session)],
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("employees:write"))],
 ) -> Response:
     actor_user_id = current_user.id if current_user else None
     try:

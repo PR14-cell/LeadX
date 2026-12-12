@@ -1,21 +1,28 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Sidebar, NavTab } from "../components/Sidebar";
 import { ExtractorForm } from "../components/ExtractorForm";
 import { SpreadsheetDataGrid } from "../components/SpreadsheetDataGrid";
 import { HistoryView } from "../components/HistoryView";
+import { IntelligenceDashboard } from "../components/IntelligenceDashboard";
 import { BulkEnricher } from "../components/BulkEnricher";
 import { ApiSnippetsView } from "../components/ApiSnippetsView";
 import { LeadDetailPanel } from "../components/LeadDetailPanel";
 import { ApiConnectionsModal } from "../components/ApiConnectionsModal";
+import { AuthGateModal } from "../components/AuthGateModal";
 import {
+  AuthStatus,
+  AuthUser,
   Practice,
   RuntimeApiOverrides,
   IntegrationsStatus,
   SecretsStatus,
   DiscoveryResult,
   SearchHistoryItem,
+  fetchAuthStatus,
+  fetchCurrentUser,
+  logoutUser,
   fetchSavedLeads,
   upsertSavedLeads,
   updateSavedLeadStatus,
@@ -34,6 +41,8 @@ import { Download, KeyRound } from "lucide-react";
 export default function App() {
   const [currentTab, setCurrentTab] = useState<NavTab>("extractor");
   const [practices, setPractices] = useState<Practice[]>([]);
+  const practicesRef = useRef<Practice[]>([]);
+  practicesRef.current = practices;
   const [historyItems, setHistoryItems] = useState<SearchHistoryItem[]>([]);
   const [selectedPractice, setSelectedPractice] = useState<Practice | null>(null);
   const [warmingCache, setWarmingCache] = useState(false);
@@ -42,6 +51,10 @@ export default function App() {
   const [isConnectionsOpen, setIsConnectionsOpen] = useState(false);
   const [apiOverrides] = useState<RuntimeApiOverrides>({});
   const [integrationsStatus, setIntegrationsStatus] = useState<IntegrationsStatus | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [authBannerError, setAuthBannerError] = useState<string | null>(null);
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -61,7 +74,7 @@ export default function App() {
       .finally(() => setRefreshingHistory(false));
   };
 
-  useEffect(() => {
+  const loadWorkspaceData = () => {
     fetchSavedLeads()
       .then((saved) => setPractices(saved))
       .catch(() => {});
@@ -69,28 +82,67 @@ export default function App() {
       .then(setIntegrationsStatus)
       .catch(() => {});
     refreshHistory();
+  };
+
+  const bootstrapSession = () => {
+    setAuthLoading(true);
+    setAuthBannerError(null);
+    Promise.all([fetchAuthStatus(), fetchCurrentUser()])
+      .then(([status, user]) => {
+        setAuthStatus(status);
+        setCurrentUser(user);
+        if (user) {
+          loadWorkspaceData();
+        }
+      })
+      .catch((err: unknown) => {
+        setAuthBannerError(
+          err instanceof Error ? err.message : "Could not reach LeadX authentication service."
+        );
+      })
+      .finally(() => setAuthLoading(false));
+  };
+
+  useEffect(() => {
+    bootstrapSession();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
-    if (currentTab === "history") {
+    if (currentUser && currentTab === "history") {
       refreshHistory();
     }
-  }, [currentTab]);
+  }, [currentTab, currentUser]);
+
+  const handleSignOut = async () => {
+    try {
+      await logoutUser();
+    } catch {
+      // Ignore network errors when clearing session state
+    }
+    setCurrentUser(null);
+    setPractices([]);
+    setHistoryItems([]);
+    setSelectedPractice(null);
+    setIntegrationsStatus(null);
+    fetchAuthStatus().then(setAuthStatus).catch(() => {});
+  };
 
   const mergeIntoSavedLeads = async (incoming: Practice[]) => {
-    setPractices((prev) => {
-      const combined = [...incoming, ...prev];
-      const seen = new Set<string>();
-      const out: Practice[] = [];
-      for (const p of combined) {
-        const key = `${(p.facility_name || p.name).toLowerCase()}|${(p.primary_phone || "").replace(/\D/g, "").slice(-10)}|${p.npi || ""}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          out.push(p);
-        }
+    const combined = [...incoming, ...practicesRef.current];
+    const seen = new Set<string>();
+    const nextOut: Practice[] = [];
+    for (const p of combined) {
+      const key = `${(p.facility_name || p.name).toLowerCase()}|${(p.primary_phone || "").replace(/\D/g, "").slice(-10)}|${p.npi || ""}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        nextOut.push(p);
       }
-      upsertSavedLeads(out, true);
-      return out;
+    }
+    practicesRef.current = nextOut;
+    setPractices(nextOut);
+    await upsertSavedLeads(nextOut, true).catch((err) => {
+      showToast(err instanceof Error ? err.message : "Could not save leads to server");
     });
   };
 
@@ -108,6 +160,7 @@ export default function App() {
     if (selectedPractice && selectedPractice.id === updatedPractice.id) {
       setSelectedPractice(updatedPractice);
     }
+    upsertSavedLeads([updatedPractice], false).catch(() => {});
     showToast(`Updated score for ${updatedPractice.name}`);
   };
 
@@ -115,26 +168,37 @@ export default function App() {
     setPractices((prev) =>
       prev.map((p) => (p.id === id ? { ...p, outreach_status: status } : p))
     );
-    updateSavedLeadStatus(id, status);
+    updateSavedLeadStatus(id, status).catch((err) => {
+      showToast(err instanceof Error ? err.message : "Could not update lead status");
+    });
   };
 
   const handleDeduplicate = async () => {
-    const res = await deduplicateLeadsDoubleCheck(practices);
-    setPractices(res.items);
-    upsertSavedLeads(res.items, true);
-    if (res.duplicates_removed > 0) {
-      showToast(
-        `Removed ${res.duplicates_removed} duplicate(s) (${res.matched_rules.slice(0, 2).join(", ")})`
-      );
-    } else {
-      showToast("No duplicates found (double-validation passed)");
+    try {
+      const res = await deduplicateLeadsDoubleCheck(practices);
+      setPractices(res.items);
+      await upsertSavedLeads(res.items, true);
+      if (res.duplicates_removed > 0) {
+        showToast(
+          `Removed ${res.duplicates_removed} duplicate(s) (${res.matched_rules.slice(0, 2).join(", ")})`
+        );
+      } else {
+        showToast("No duplicates found (double-validation passed)");
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Deduplication failed");
     }
   };
 
   const handleClearSavedLeads = async () => {
-    await clearSavedLeadsApi();
-    setPractices([]);
-    showToast("Cleared saved leads");
+    try {
+      await clearSavedLeadsApi();
+      practicesRef.current = [];
+      setPractices([]);
+      showToast("Cleared saved leads");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not clear saved leads");
+    }
   };
 
   const handleLoadHistoryRun = async (runId: string) => {
@@ -193,9 +257,13 @@ export default function App() {
   };
 
   const handleDeleteHistoryRun = async (runId: string) => {
-    await deleteHistoryRun(runId);
-    setHistoryItems((prev) => prev.filter((h) => h.id !== runId));
-    showToast("Removed history entry");
+    try {
+      await deleteHistoryRun(runId);
+      setHistoryItems((prev) => prev.filter((h) => h.id !== runId));
+      showToast("Removed history entry");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not delete history entry");
+    }
   };
 
   const handleWarmHistoryCache = async () => {
@@ -226,17 +294,36 @@ export default function App() {
   const aiBrainActive = Boolean(
     integrationsStatus?.gemini_configured || integrationsStatus?.openai_configured
   );
+  const canManageSecrets = Boolean(
+    currentUser?.roles.includes("admin") ||
+      currentUser?.permissions.includes("secrets:read") ||
+      currentUser?.permissions.includes("secrets:write")
+  );
 
   const tabTitles: Record<NavTab, string> = {
     extractor: "Search",
     leads: "Saved leads",
     history: "History",
+    intelligence: "Intelligence",
     bulk: "Bulk lookup & CSV",
     api: "API",
   };
 
   return (
     <div className="flex min-h-screen bg-zinc-50 text-zinc-900 antialiased">
+      {!authLoading && authStatus && !currentUser && (
+        <AuthGateModal
+          initialized={authStatus.initialized}
+          standaloneMode={authStatus.standalone_mode}
+          onAuthenticated={(user) => {
+            setCurrentUser(user);
+            setAuthStatus((prev) => (prev ? { ...prev, initialized: true } : prev));
+            loadWorkspaceData();
+            showToast(`Signed in as ${user.email}`);
+          }}
+        />
+      )}
+
       {toastMessage && (
         <div className="fixed bottom-5 right-5 z-50 rounded-md border border-zinc-800 bg-zinc-900 px-3.5 py-2 text-xs font-medium text-white shadow-sm">
           {toastMessage}
@@ -252,6 +339,9 @@ export default function App() {
         googleMapsActive={googleMapsActive}
         aiBrainActive={aiBrainActive}
         onOpenConnections={() => setIsConnectionsOpen(true)}
+        currentUser={currentUser}
+        canManageSecrets={canManageSecrets}
+        onSignOut={handleSignOut}
       />
 
       <div className="flex-1 flex flex-col min-w-0 overflow-y-auto">
@@ -261,13 +351,15 @@ export default function App() {
           </div>
 
           <div className="flex items-center space-x-2">
-            <button
-              onClick={() => setIsConnectionsOpen(true)}
-              className="hidden sm:inline-flex items-center space-x-1.5 rounded-md border border-zinc-200 bg-white px-2.5 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
-            >
-              <KeyRound className="h-3.5 w-3.5 text-zinc-500" />
-              <span>API Keys</span>
-            </button>
+            {canManageSecrets && (
+              <button
+                onClick={() => setIsConnectionsOpen(true)}
+                className="hidden sm:inline-flex items-center space-x-1.5 rounded-md border border-zinc-200 bg-white px-2.5 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
+              >
+                <KeyRound className="h-3.5 w-3.5 text-zinc-500" />
+                <span>API Keys</span>
+              </button>
+            )}
 
             <button
               onClick={handleExportAll}
@@ -280,6 +372,18 @@ export default function App() {
         </header>
 
         <main className="flex-1 p-6">
+          {authBannerError && (
+            <div className="mb-4 flex items-center justify-between rounded-md border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">
+              <span>{authBannerError}</span>
+              <button
+                type="button"
+                onClick={bootstrapSession}
+                className="ml-3 rounded border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-medium text-rose-800 hover:bg-rose-100"
+              >
+                Retry
+              </button>
+            </div>
+          )}
           {currentTab === "extractor" && (
             <ExtractorForm
               onExtractionComplete={handleExtractionComplete}
@@ -311,6 +415,13 @@ export default function App() {
               onDeleteRun={handleDeleteHistoryRun}
               onRefreshList={() => refreshHistory(true)}
               onWarmCache={handleWarmHistoryCache}
+            />
+          )}
+
+          {currentTab === "intelligence" && (
+            <IntelligenceDashboard
+              canAdmin={canManageSecrets}
+              onNotify={(msg) => showToast(msg)}
             />
           )}
 

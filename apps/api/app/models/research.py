@@ -4,6 +4,7 @@ from typing import Any
 
 from sqlalchemy import (
     JSON,
+    Boolean,
     CheckConstraint,
     Float,
     ForeignKey,
@@ -25,6 +26,9 @@ class ResearchSource(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         CheckConstraint("max_concurrency IS NULL OR max_concurrency > 0"),
         CheckConstraint("request_timeout_seconds > 0"),
         CheckConstraint("max_response_bytes > 0"),
+        CheckConstraint("reliability_weight >= 0 AND reliability_weight <= 1"),
+        CheckConstraint("alpha_success > 0 AND beta_failure > 0"),
+        CheckConstraint("stale_after_days > 0"),
         Index("ix_research_sources_status", "enabled", "health_status"),
     )
 
@@ -40,6 +44,12 @@ class ResearchSource(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     max_response_bytes: Mapped[int] = mapped_column(nullable=False, default=2_000_000)
     enabled: Mapped[bool] = mapped_column(nullable=False, default=False)
     health_status: Mapped[str] = mapped_column(String(30), nullable=False, default="unknown")
+    reliability_weight: Mapped[float] = mapped_column(Float, nullable=False, default=0.7)
+    alpha_success: Mapped[float] = mapped_column(Float, nullable=False, default=4.0)
+    beta_failure: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
+    avg_latency_ms: Mapped[float | None] = mapped_column(Float)
+    avg_cost_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    stale_after_days: Mapped[int] = mapped_column(nullable=False, default=14)
     last_success_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     last_failure_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     last_failure_code: Mapped[str | None] = mapped_column(String(80))
@@ -114,10 +124,13 @@ class ResearchEvidence(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ForeignKey("research_sources.id", ondelete="RESTRICT"), nullable=False
     )
     source_url: Mapped[str | None] = mapped_column(String(2048))
+    first_observed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     collected_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
     verified_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     confidence_score: Mapped[float | None] = mapped_column(Float)
     evidence_status: Mapped[str] = mapped_column(String(30), nullable=False, default="unverified")
+    extraction_method: Mapped[str | None] = mapped_column(String(60))
+    conflicting_values: Mapped[list[Any] | None] = mapped_column(JSON)
     content_hash: Mapped[str | None] = mapped_column(String(64))
 
 
@@ -257,3 +270,105 @@ class DataQualityIssue(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     details: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     detected_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
     resolved_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+
+class StrategyConfig(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    __tablename__ = "strategy_configs"
+    __table_args__ = (Index("ix_strategy_configs_active", "is_active"),)
+
+    version_tag: Mapped[str] = mapped_column(String(60), nullable=False, unique=True)
+    description: Mapped[str | None] = mapped_column(Text)
+    source_priors: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    decision_thresholds: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    is_baseline: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    parent_version_tag: Mapped[str | None] = mapped_column(String(60))
+    metrics_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("app_users.id"))
+
+
+class ScoringWeightVersion(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    __tablename__ = "scoring_weight_versions"
+    __table_args__ = (Index("ix_scoring_weight_versions_active", "is_active"),)
+
+    version_tag: Mapped[str] = mapped_column(String(40), nullable=False, unique=True)
+    weights: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    identity_gate_threshold: Mapped[float] = mapped_column(Float, nullable=False, default=45.0)
+    calibration_notes: Mapped[str | None] = mapped_column(Text)
+    evaluation_metrics: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+
+class DiscoveryRun(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    __tablename__ = "discovery_runs"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('queued', 'running', 'paused', 'succeeded', 'failed', 'cancelled')"
+        ),
+        Index("ix_discovery_runs_status_time", "status", "created_at"),
+    )
+
+    query_summary: Mapped[str] = mapped_column(String(500), nullable=False)
+    request_payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="queued")
+    strategy_version_tag: Mapped[str | None] = mapped_column(String(60))
+    cursor_state: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    prompt_tokens: Mapped[int] = mapped_column(nullable=False, default=0)
+    completion_tokens: Mapped[int] = mapped_column(nullable=False, default=0)
+    estimated_cost_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    source_calls: Mapped[int] = mapped_column(nullable=False, default=0)
+    cache_hits: Mapped[int] = mapped_column(nullable=False, default=0)
+    leads_found: Mapped[int] = mapped_column(nullable=False, default=0)
+    verified_independent_count: Mapped[int] = mapped_column(nullable=False, default=0)
+    high_priority_rcm_count: Mapped[int] = mapped_column(nullable=False, default=0)
+    duplicates_removed: Mapped[int] = mapped_column(nullable=False, default=0)
+    duration_ms: Mapped[int | None] = mapped_column()
+    error_message: Mapped[str | None] = mapped_column(Text)
+    requested_by_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("app_users.id"))
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    result_summary: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+
+
+class VerificationQueueItem(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    __tablename__ = "verification_queue_items"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'in_progress', 'resolved', 'unresolved', 'skipped')"
+        ),
+        Index("ix_verification_queue_priority", "status", "priority_score"),
+        Index("ix_verification_queue_subject", "subject_id", "field_name"),
+    )
+
+    subject_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("research_subjects.id", ondelete="RESTRICT"), nullable=False
+    )
+    field_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    issue_category: Mapped[str] = mapped_column(String(80), nullable=False)
+    priority_score: Mapped[float] = mapped_column(Float, nullable=False, default=50.0)
+    expected_value: Mapped[float] = mapped_column(Float, nullable=False, default=0.5)
+    recommended_action: Mapped[str] = mapped_column(String(120), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
+    attempts: Mapped[int] = mapped_column(nullable=False, default=0)
+    last_error: Mapped[str | None] = mapped_column(Text)
+    resolution_note: Mapped[str | None] = mapped_column(Text)
+    resolved_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+
+class LeadFeedbackEvent(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    __tablename__ = "lead_feedback_events"
+    __table_args__ = (
+        Index("ix_lead_feedback_subject_type", "subject_id", "feedback_type"),
+        Index("ix_lead_feedback_created", "created_at"),
+    )
+
+    subject_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("research_subjects.id", ondelete="RESTRICT"), nullable=False
+    )
+    feedback_type: Mapped[str] = mapped_column(String(60), nullable=False)
+    outcome_value: Mapped[str | None] = mapped_column(String(120))
+    notes: Mapped[str | None] = mapped_column(Text)
+    source_name: Mapped[str | None] = mapped_column(String(160))
+    strategy_version_tag: Mapped[str | None] = mapped_column(String(60))
+    scoring_version: Mapped[str | None] = mapped_column(String(40))
+    actor_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("app_users.id"))

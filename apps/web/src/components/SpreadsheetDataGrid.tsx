@@ -4,6 +4,7 @@ import React, { useState } from "react";
 import { Search, Download, Sliders, Copy, Check } from "lucide-react";
 import { Practice, exportToCsv, downloadExcelReport, safeExternalHref } from "../lib/api";
 import { ExportColumnModal } from "./ExportColumnModal";
+import { getPhoneBadgeMeta, formatOwnershipLabel } from "../lib/leadBadges";
 
 interface SpreadsheetDataGridProps {
   practices: Practice[];
@@ -62,11 +63,15 @@ export const SpreadsheetDataGrid: React.FC<SpreadsheetDataGridProps> = ({
       const matchOutreach = selectedOutreach === "ALL" || currentStatus === selectedOutreach;
 
       const users = p.users_count ?? p.provider_count ?? 1;
+      const isDirectLine =
+        p.phone_type === "verified_direct" ||
+        p.phone_type === "likely_direct" ||
+        p.phone_type === "direct_local";
       const matchConnectivity =
         connectivityFilter === "ALL" ||
-        (connectivityFilter === "DIRECT" && p.phone_type === "direct_local") ||
+        (connectivityFilter === "DIRECT" && isDirectLine) ||
         (connectivityFilter === "NEW_SMALL" &&
-          p.phone_type === "direct_local" &&
+          isDirectLine &&
           (p.is_newly_opened || users <= 5));
 
       const reviewsCount = p.google_reviews_count;
@@ -87,8 +92,8 @@ export const SpreadsheetDataGrid: React.FC<SpreadsheetDataGridProps> = ({
     })
     .sort((a, b) => {
       if (sortBy === "reviews_asc") {
-        const ra = a.google_reviews_count ?? 0;
-        const rb = b.google_reviews_count ?? 0;
+        const ra = a.google_reviews_count ?? Number.MAX_SAFE_INTEGER;
+        const rb = b.google_reviews_count ?? Number.MAX_SAFE_INTEGER;
         if (ra !== rb) return ra - rb;
         return (b.lead_score ?? 0) - (a.lead_score ?? 0);
       }
@@ -379,23 +384,18 @@ export const SpreadsheetDataGrid: React.FC<SpreadsheetDataGridProps> = ({
                       <td className="px-3.5 py-2.5">
                         <div className="flex items-center space-x-1.5 font-medium text-zinc-800 tabular-nums whitespace-nowrap">
                           <span>{practice.primary_phone || "—"}</span>
-                          {practice.phone_type === "direct_local" && (
-                            <span
-                              title={practice.phone_type_note || "Direct local line"}
-                              className="rounded bg-emerald-50 px-1 text-[9px] font-medium text-emerald-700"
-                            >
-                              Direct
-                            </span>
-                          )}
-                          {(practice.phone_type === "toll_free" ||
-                            practice.phone_type === "likely_ivr") && (
-                            <span
-                              title={practice.phone_type_note || "Likely IVR / Toll-free"}
-                              className="rounded bg-amber-50 px-1 text-[9px] font-medium text-amber-700"
-                            >
-                              IVR
-                            </span>
-                          )}
+                          {(() => {
+                            const phoneBadge = getPhoneBadgeMeta(practice.phone_type);
+                            if (!phoneBadge) return null;
+                            return (
+                              <span
+                                title={practice.phone_type_note || phoneBadge.label}
+                                className={`rounded px-1 text-[9px] font-medium ${phoneBadge.toneClass}`}
+                              >
+                                {phoneBadge.label}
+                              </span>
+                            );
+                          })()}
                         </div>
                         <div className="text-[11px] text-zinc-500 mt-0.5">
                           {fullAddr || "—"}
@@ -432,16 +432,24 @@ export const SpreadsheetDataGrid: React.FC<SpreadsheetDataGridProps> = ({
                           {practice.booking_cta_found && (
                             <span className="font-sans text-emerald-700">&middot; Booking CTA</span>
                           )}
+                          {formatOwnershipLabel(practice.ownership_type) && (
+                            <span className="font-sans text-zinc-500">
+                              &middot; {formatOwnershipLabel(practice.ownership_type)}
+                            </span>
+                          )}
                         </div>
                       </td>
 
                       <td className="px-3.5 py-2.5">
                         <div className="text-zinc-800 tabular-nums">
-                          {practice.google_rating
-                            ? `${practice.google_rating} ★ (${practice.google_reviews_count ?? 0})`
+                          {practice.google_rating !== null && practice.google_rating !== undefined
+                            ? practice.google_reviews_count !== null &&
+                              practice.google_reviews_count !== undefined
+                              ? `${practice.google_rating} ★ (${practice.google_reviews_count})`
+                              : `${practice.google_rating} ★ (reviews unknown)`
                             : practice.google_reviews_count === 0
-                              ? "0 reviews"
-                              : "No rating"}
+                              ? "0 reviews (verified)"
+                              : "Reviews unknown"}
                         </div>
                         <div className="flex flex-wrap gap-2 mt-0.5 text-[11px] text-zinc-500">
                           {safeExternalHref(practice.google_maps_url) && (
@@ -503,7 +511,20 @@ export const SpreadsheetDataGrid: React.FC<SpreadsheetDataGridProps> = ({
                       </td>
 
                       <td className="px-3.5 py-2.5 tabular-nums">
-                        {practice.ai_verification ? (
+                        {practice.verification_score !== null &&
+                        practice.verification_score !== undefined ? (
+                          <div>
+                            <span className="text-emerald-700 font-medium">
+                              Verif {Math.round(practice.verification_score)}
+                            </span>
+                            {practice.rcm_opportunity_score !== null &&
+                              practice.rcm_opportunity_score !== undefined && (
+                                <div className="text-[10px] text-zinc-500">
+                                  RCM {Math.round(practice.rcm_opportunity_score)}
+                                </div>
+                              )}
+                          </div>
+                        ) : practice.ai_verification ? (
                           <span className="text-emerald-700 font-medium">
                             {practice.ai_verification.confidence}%
                           </span>

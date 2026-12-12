@@ -44,8 +44,10 @@ export const NPISearchModal: React.FC<NPISearchModalProps> = ({
       if (res.results.length === 0) {
         setErrorMessage("No records returned from CMS NPI Registry for these criteria.");
       }
-    } catch {
-      setErrorMessage("Failed to query CMS NPI Registry. Please try again.");
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : "Failed to query CMS NPI Registry. Please try again."
+      );
     } finally {
       setIsSearching(false);
     }
@@ -61,8 +63,8 @@ export const NPISearchModal: React.FC<NPISearchModalProps> = ({
       });
       setImportedNPIs((prev) => [...prev, record.npi]);
       onImportSuccess();
-    } catch {
-      alert("Failed to import NPI record.");
+    } catch (err) {
+      alert(err instanceof Error ? err.message : "Failed to import NPI record.");
     } finally {
       setImportingNPI(null);
     }

@@ -22,6 +22,7 @@ import {
   exportToCsv,
 } from "../lib/api";
 import { COUNTRIES, getCountryMeta, getRegionsForCountry } from "../lib/regions";
+import { getPhoneBadgeMeta, formatOwnershipLabel } from "../lib/leadBadges";
 
 interface ExtractorFormProps {
   onExtractionComplete: (result: DiscoveryResult) => void;
@@ -127,7 +128,9 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
   const [priorityMode, setPriorityMode] = useState<"new_direct" | "balanced" | "enterprise">(
     "new_direct"
   );
-  const [lineFilter, setLineFilter] = useState<"any" | "direct_local" | "new_small_direct">("any");
+  const [lineFilter, setLineFilter] = useState<
+    "any" | "verified_direct" | "likely_direct" | "direct_local" | "new_small_direct"
+  >("any");
   const [maxReviewsOption, setMaxReviewsOption] = useState<string>("any");
   const [excludeChains, setExcludeChains] = useState(true);
   const [customExcludedBrands, setCustomExcludedBrands] = useState(DEFAULT_EXCLUDED_BRANDS_TEXT);
@@ -899,7 +902,9 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
               className="rounded border border-zinc-300 bg-white py-1 px-2 text-xs font-medium text-zinc-700"
             >
               <option value="any">Lines: All</option>
-              <option value="direct_local">Lines: Direct local only</option>
+              <option value="verified_direct">Lines: Verified direct only</option>
+              <option value="likely_direct">Lines: Likely / verified direct</option>
+              <option value="direct_local">Lines: Direct (legacy compat)</option>
               <option value="new_small_direct">Lines: New / small + direct</option>
             </select>
           </div>
@@ -1225,16 +1230,30 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
                     <td className="px-4 py-2.5 font-medium text-zinc-900">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span>{lead.facility_name || lead.name}</span>
+                        {lead.is_demo_data && (
+                          <span className="rounded bg-amber-50 border border-amber-200 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
+                            Demo
+                          </span>
+                        )}
                         {lead.is_newly_opened && (
                           <span
                             title={
-                              lead.enumeration_date
-                                ? `NPI enumerated ${lead.enumeration_date}`
-                                : "Newly opened clinic signal"
+                              lead.confirmed_opening_date
+                                ? `Confirmed opened ${lead.confirmed_opening_date}`
+                                : lead.organization_npi_enumeration_date
+                                  ? `Org NPI ${lead.organization_npi_enumeration_date}`
+                                  : lead.enumeration_date
+                                    ? `NPI enumerated ${lead.enumeration_date}`
+                                    : "Newly opened clinic signal"
                             }
                             className="rounded bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700"
                           >
-                            New
+                            {lead.recency_confidence === "confirmed" ? "New (Confirmed)" : "New (Est.)"}
+                          </span>
+                        )}
+                        {formatOwnershipLabel(lead.ownership_type) && (
+                          <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[10px] text-zinc-600">
+                            {formatOwnershipLabel(lead.ownership_type)}
                           </span>
                         )}
                         {lead.website_footprint === "none" && (
@@ -1263,22 +1282,18 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
                     <td className="px-4 py-2.5 text-zinc-700">
                       <div className="flex items-center space-x-1.5 tabular-nums whitespace-nowrap">
                         <span>{lead.primary_phone || "—"}</span>
-                        {lead.phone_type === "direct_local" && (
-                          <span
-                            title={lead.phone_type_note || "Direct local line"}
-                            className="rounded bg-emerald-50 px-1 text-[9px] font-medium text-emerald-700"
-                          >
-                            Direct
-                          </span>
-                        )}
-                        {(lead.phone_type === "toll_free" || lead.phone_type === "likely_ivr") && (
-                          <span
-                            title={lead.phone_type_note || "Likely IVR / Toll-free"}
-                            className="rounded bg-amber-50 px-1 text-[9px] font-medium text-amber-700"
-                          >
-                            IVR
-                          </span>
-                        )}
+                        {(() => {
+                          const phoneBadge = getPhoneBadgeMeta(lead.phone_type);
+                          if (!phoneBadge) return null;
+                          return (
+                            <span
+                              title={lead.phone_type_note || phoneBadge.label}
+                              className={`rounded px-1 text-[9px] font-medium ${phoneBadge.toneClass}`}
+                            >
+                              {phoneBadge.label}
+                            </span>
+                          );
+                        })()}
                       </div>
                       {lead.primary_email && (
                         <div className="text-[11px] text-zinc-500 flex items-center space-x-1">
@@ -1295,7 +1310,7 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
                       )}
                     </td>
                     <td className="px-4 py-2.5 text-zinc-600">
-                      <div>{lead.address || `${lead.city}, ${lead.state}`}</div>
+                      <div>{lead.address || `${lead.city || ""}, ${lead.state || ""}`}</div>
                       <div className="flex flex-wrap gap-2 text-[10px] text-zinc-400">
                         {(lead.address_provider_density ?? 1) > 1 && (
                           <span>{lead.address_provider_density} at addr</span>
@@ -1312,14 +1327,28 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
                       {lead.users_count ?? lead.provider_count ?? 1}
                     </td>
                     <td className="px-4 py-2.5 text-zinc-700 tabular-nums whitespace-nowrap">
-                      {lead.google_rating
-                        ? `${lead.google_rating} (${lead.google_reviews_count ?? 0})`
+                      {lead.google_rating !== null && lead.google_rating !== undefined
+                        ? lead.google_reviews_count !== null && lead.google_reviews_count !== undefined
+                          ? `${lead.google_rating} (${lead.google_reviews_count})`
+                          : `${lead.google_rating} (unknown)`
                         : lead.google_reviews_count === 0
-                          ? "0 reviews"
-                          : "No rating"}
+                          ? "0 reviews (verified)"
+                          : "Reviews unknown"}
                     </td>
                     <td className="px-4 py-2.5 text-zinc-900 font-medium tabular-nums">
-                      {Math.round(lead.lead_score ?? 80)}
+                      <div>{Math.round(lead.lead_score ?? 0)}</div>
+                      {(lead.verification_score !== null && lead.verification_score !== undefined) ||
+                      (lead.rcm_opportunity_score !== null && lead.rcm_opportunity_score !== undefined) ? (
+                        <div className="text-[10px] font-normal text-zinc-500 whitespace-nowrap">
+                          {lead.verification_score !== null && lead.verification_score !== undefined
+                            ? `V:${Math.round(lead.verification_score)}`
+                            : ""}
+                          {lead.verification_score != null && lead.rcm_opportunity_score != null ? " · " : ""}
+                          {lead.rcm_opportunity_score !== null && lead.rcm_opportunity_score !== undefined
+                            ? `RCM:${Math.round(lead.rcm_opportunity_score)}`
+                            : ""}
+                        </div>
+                      ) : null}
                     </td>
                   </tr>
                 ))}

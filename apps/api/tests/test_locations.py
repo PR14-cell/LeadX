@@ -6,9 +6,9 @@ from sqlalchemy.orm import Session
 from app.models.research import ResearchSubject
 
 
-def test_location_crud_and_practice_linking(practice_client: TestClient, practice_engine):
+def test_location_crud_and_practice_linking(auth_client: TestClient, practice_engine):
     # 1. Create practice
-    practice_resp = practice_client.post(
+    practice_resp = auth_client.post(
         "/api/v1/entities/practices",
         json={"practice_name": "Metro Urgent Care Centers", "specialty_ids": []},
     )
@@ -29,7 +29,7 @@ def test_location_crud_and_practice_linking(practice_client: TestClient, practic
         "latitude": 40.7589,
         "longitude": -73.9712,
     }
-    create_loc_resp = practice_client.post(
+    create_loc_resp = auth_client.post(
         "/api/v1/entities/locations", json=loc_payload
     )
     assert create_loc_resp.status_code == 201
@@ -51,7 +51,7 @@ def test_location_crud_and_practice_linking(practice_client: TestClient, practic
         assert subject.entity_type == "location"
 
     # 4. List locations with filtering
-    list_resp = practice_client.get(
+    list_resp = auth_client.get(
         "/api/v1/entities/locations",
         params={"practice_id": practice_id, "state": "NY"},
     )
@@ -61,12 +61,12 @@ def test_location_crud_and_practice_linking(practice_client: TestClient, practic
     assert page["items"][0]["id"] == location_id
 
     # 5. Fetch location by ID
-    get_resp = practice_client.get(f"/api/v1/entities/locations/{location_id}")
+    get_resp = auth_client.get(f"/api/v1/entities/locations/{location_id}")
     assert get_resp.status_code == 200
     assert get_resp.json()["facility_name"] == "Metro Urgent Care - Midtown East"
 
     # 6. Update location
-    update_resp = practice_client.patch(
+    update_resp = auth_client.patch(
         f"/api/v1/entities/locations/{location_id}",
         json={"phone": "212-555-9988", "facility_name": "Metro Urgent Care - Midtown Center"},
     )
@@ -75,7 +75,7 @@ def test_location_crud_and_practice_linking(practice_client: TestClient, practic
     assert update_resp.json()["normalized_phone"] == "12125559988"
 
     # 7. Archive location
-    archive_resp = practice_client.delete(f"/api/v1/entities/locations/{location_id}")
+    archive_resp = auth_client.delete(f"/api/v1/entities/locations/{location_id}")
     assert archive_resp.status_code == 204
-    archived_get = practice_client.get(f"/api/v1/entities/locations/{location_id}")
+    archived_get = auth_client.get(f"/api/v1/entities/locations/{location_id}")
     assert archived_get.json()["status"] == "archived"

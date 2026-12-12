@@ -203,7 +203,8 @@ def generate_leads_excel(
 
         # Add to facilities sheet
         for loc in p.locations:
-            ws_facilities.append(
+            _append_safe_row(
+                ws_facilities,
                 [
                     p.practice_name,
                     loc.facility_name,
@@ -214,7 +215,7 @@ def generate_leads_excel(
                     loc.phone or "N/A",
                     loc.facility_type or "Clinic",
                     loc.status,
-                ]
+                ],
             )
 
     _autofit_columns(ws_overview)
@@ -271,6 +272,10 @@ def generate_discovered_leads_excel(items: Sequence[dict]) -> io.BytesIO:
         "LinkedIn",
         "Yelp",
         "Doximity",
+        "Verification Score",
+        "RCM Opportunity Score",
+        "Ownership Type",
+        "Service Recommendations",
     ]
     _style_header_row(ws, cols)
 
@@ -285,6 +290,7 @@ def generate_discovered_leads_excel(items: Sequence[dict]) -> io.BytesIO:
         tech = raw_tech if isinstance(raw_tech, dict) else {}
         ehr_list = item.get("detected_ehr") or tech.get("ehr") or []
         reasons_list = item.get("priority_reasons") or []
+        service_recs = item.get("service_recommendations") or []
         mx_flag = item.get("email_mx_valid")
         mx_label = "Yes" if mx_flag is True else ("No" if mx_flag is False else "")
         rating_val = item.get("google_rating")
@@ -334,6 +340,14 @@ def generate_discovered_leads_excel(items: Sequence[dict]) -> io.BytesIO:
                 social.get("linkedin") or item.get("linkedin_url") or "",
                 dirs.get("yelp_url") or item.get("yelp_url") or "",
                 dirs.get("doximity_url") or item.get("doximity_url") or "",
+                item.get("verification_score")
+                if item.get("verification_score") is not None
+                else "",
+                item.get("rcm_opportunity_score")
+                if item.get("rcm_opportunity_score") is not None
+                else "",
+                item.get("ownership_type") or "",
+                "; ".join(str(s) for s in service_recs),
             ]
         )
 

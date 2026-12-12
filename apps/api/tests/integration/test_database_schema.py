@@ -35,7 +35,7 @@ def test_postgresql_schema_revision_types_extension_and_indexes(postgres_schema_
             text("SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')")
         )
 
-    assert revision == "0340f5a1c232"
+    assert revision == "0003_leadx_v3_adaptive"
     assert vector_enabled is True
 
     practice_columns = {

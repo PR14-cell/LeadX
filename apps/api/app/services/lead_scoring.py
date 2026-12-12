@@ -9,6 +9,7 @@ from app.schemas.research import (
     LeadScoreBreakdown,
     PracticeEnrichmentResponse,
 )
+from app.services import lead_qualifier as qualifier
 from app.services.web_research import intelligence_to_read
 
 
@@ -182,6 +183,44 @@ def calculate_lead_score(session: Session, practice_id: uuid.UUID) -> LeadScoreB
         summary = "Early-stage lead requiring NPI registry and website signal enrichment."
         recommended_angle = "Data enrichment sprint required before active sales outreach."
 
+    # Separate data verification reliability from commercial RCM opportunity score
+    ownership_type, _ = qualifier.classify_practice_ownership(
+        practice.practice_name,
+        legal_name=practice.legal_business_name,
+        website_url=practice.website_url,
+        users_count=max(1, provider_count),
+    )
+    verif_reliability = round(min(100.0, (verification_score / 20.0) * 65.0 + (
+        15.0 if practice.main_phone else 0.0
+    ) + (10.0 if practice.website_url else 0.0) + (10.0 if practice.business_email else 0.0)), 1)
+
+    rcm_base = 40.0
+    if ownership_type in {"solo_independent", "small_group_independent"}:
+        rcm_base += 18.0
+    if practice.main_phone:
+        rcm_base += 10.0
+    if not (intel and intel.billing_platform_signal):
+        rcm_base += 12.0
+    if not (intel and intel.patient_portal_signal):
+        rcm_base += 8.0
+    if not (intel and intel.scheduling_software_signal):
+        rcm_base += 6.0
+    rcm_score = round(max(10.0, min(98.0, rcm_base)), 1)
+
+    primary_spec = (
+        practice.specialties[0].specialty.canonical_name
+        if practice.specialties and practice.specialties[0].specialty
+        else "General"
+    )
+    service_recs = qualifier.recommend_specialty_services(
+        primary_spec,
+        ownership_type=ownership_type,
+        has_portal=bool(intel and intel.patient_portal_signal),
+        booking_cta_found=bool(intel and intel.scheduling_software_signal),
+        detected_ehr=[intel.ehr_signal] if (intel and intel.ehr_signal) else [],
+        users_count=max(1, provider_count),
+    )
+
     return LeadScoreBreakdown(
         scale_score=scale_score,
         technology_score=tech_score,
@@ -192,6 +231,10 @@ def calculate_lead_score(session: Session, practice_id: uuid.UUID) -> LeadScoreB
         summary=summary,
         recommended_angle=recommended_angle,
         signals_detected=signals,
+        verification_reliability_score=verif_reliability,
+        rcm_opportunity_score=rcm_score,
+        ownership_type=ownership_type,
+        service_recommendations=service_recs,
     )
 
 

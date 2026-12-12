@@ -18,7 +18,7 @@ from app.schemas.npi import (
     NPISearchRequest,
     NPISearchResponse,
 )
-from app.services import outbound_guard
+from app.services import outbound_guard, secrets_vault
 from app.services.normalization import normalize_address, normalize_name, normalize_phone
 from app.services.outbound import OutboundPolicyError, validate_outbound_url_syntax
 from app.services.secrets_vault import sanitize_error_message
@@ -287,11 +287,14 @@ async def search_npi(
             raw_results = cache_entry.payload.get("results", [])
 
     if not raw_results:
-        # Live query
+        # Live query honoring custom CMS endpoint/key configured in private vault
+        effective = secrets_vault.resolve_effective_secrets(settings)
         api_data = await query_cms_registry(
             query_dict,
             client=client,
             timeout=float(settings.research_request_timeout_seconds),
+            base_url=effective.cms_npi_url,
+            api_key=effective.cms_npi_api_key,
         )
         raw_results = api_data.get("results", [])
 

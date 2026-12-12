@@ -27,6 +27,10 @@ def get_user_by_email(session: Session, email: str) -> User | None:
     return session.scalar(statement)
 
 
+def count_users(session: Session) -> int:
+    return int(session.scalar(select(func.count()).select_from(User)) or 0)
+
+
 def list_users(session: Session, limit: int = 50, offset: int = 0) -> tuple[Sequence[User], int]:
     statement = select(User).options(selectinload(User.roles).selectinload(UserRole.role))
     total = session.scalar(select(func.count()).select_from(User)) or 0

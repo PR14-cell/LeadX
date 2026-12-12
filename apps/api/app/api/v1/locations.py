@@ -4,7 +4,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session
 
-from app.core.security import get_current_user_optional
+from app.core.security import require_permissions
 from app.db.session import get_db_session
 from app.models.security import User
 from app.schemas.location import LocationCreate, LocationPage, LocationRead, LocationUpdate
@@ -31,6 +31,7 @@ def _raise_location_error(error: Exception) -> None:
 )
 def list_locations(
     session: Annotated[Session, Depends(get_db_session)],
+    current_user: Annotated[User, Depends(require_permissions("practices:read"))],
     practice_id: uuid.UUID | None = None,
     city: str | None = None,
     state: str | None = None,
@@ -39,7 +40,6 @@ def list_locations(
     search: Annotated[str | None, Query(max_length=200)] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
 ) -> LocationPage:
     return location_service.list_locations(
         session,
@@ -63,7 +63,7 @@ def list_locations(
 def create_location(
     payload: LocationCreate,
     session: Annotated[Session, Depends(get_db_session)],
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("practices:write"))],
 ) -> LocationRead:
     actor_user_id = current_user.id if current_user else None
     try:
@@ -82,7 +82,7 @@ def create_location(
 def get_location(
     location_id: uuid.UUID,
     session: Annotated[Session, Depends(get_db_session)],
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("practices:read"))],
 ) -> LocationRead:
     try:
         return location_service.get_location(session, location_id)
@@ -99,7 +99,7 @@ def update_location(
     location_id: uuid.UUID,
     payload: LocationUpdate,
     session: Annotated[Session, Depends(get_db_session)],
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("practices:write"))],
 ) -> LocationRead:
     actor_user_id = current_user.id if current_user else None
     try:
@@ -118,7 +118,7 @@ def update_location(
 def archive_location(
     location_id: uuid.UUID,
     session: Annotated[Session, Depends(get_db_session)],
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("practices:write"))],
 ) -> Response:
     actor_user_id = current_user.id if current_user else None
     try:

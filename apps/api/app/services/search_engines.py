@@ -90,6 +90,7 @@ class PublicProfileMatches:
     instagram_url: str | None = None
     verified_sources: list[str] = field(default_factory=list)
     snippets_summary: str = ""
+    activity_signals: list[str] = field(default_factory=list)
 
 
 def _root_host(url: str) -> str:
@@ -213,6 +214,18 @@ def extract_directory_profiles_from_html(
 
     matches.verified_sources = list(dict.fromkeys(matches.verified_sources))
     matches.snippets_summary = "; ".join(snippet_bits[:3])
+
+    activity: list[str] = []
+    lower_html = html.lower()
+    if any(
+        k in lower_html for k in ("now hiring", "hiring biller", "hiring coder", "join our team")
+    ):
+        activity.append("Public hiring activity mentioned")
+    if any(k in lower_html for k in ("now open", "grand opening", "new location", "new office")):
+        activity.append("New opening or location expansion snippet")
+    if any(k in lower_html for k in ("welcomes dr", "joined the practice", "new physician")):
+        activity.append("New physician onboarding announcement")
+    matches.activity_signals = activity
     return matches
 
 
@@ -221,6 +234,7 @@ def _merge_profile_matches(
 ) -> PublicProfileMatches:
     sources = list(dict.fromkeys([*a.verified_sources, *b.verified_sources]))
     summary = " | ".join(s for s in [a.snippets_summary, b.snippets_summary] if s)
+    activity = list(dict.fromkeys([*a.activity_signals, *b.activity_signals]))
     return PublicProfileMatches(
         yelp_url=a.yelp_url or b.yelp_url,
         doximity_url=a.doximity_url or b.doximity_url,
@@ -230,6 +244,7 @@ def _merge_profile_matches(
         instagram_url=a.instagram_url or b.instagram_url,
         verified_sources=sources,
         snippets_summary=summary[:400],
+        activity_signals=activity,
     )
 
 

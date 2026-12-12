@@ -69,6 +69,17 @@ class Practice(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     employee_count: Mapped[int | None]
     location_count: Mapped[int | None]
     ownership_information: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    ownership_type: Mapped[str | None] = mapped_column(String(50))
+    confirmed_opening_date: Mapped[date | None] = mapped_column(Date)
+    estimated_opening_period: Mapped[str | None] = mapped_column(String(80))
+    rcm_opportunity_score: Mapped[float | None] = mapped_column(Float)
+    verification_reliability_score: Mapped[float | None] = mapped_column(Float)
+    identity_confidence: Mapped[float | None] = mapped_column(Float)
+    business_existence_confidence: Mapped[float | None] = mapped_column(Float)
+    contact_accuracy_confidence: Mapped[float | None] = mapped_column(Float)
+    practice_independence_confidence: Mapped[float | None] = mapped_column(Float)
+    scoring_version: Mapped[str | None] = mapped_column(String(40))
+    service_recommendations: Mapped[list[str] | None] = mapped_column(JSON)
     status: Mapped[str] = mapped_column(String(30), nullable=False, default="active")
     verification_status: Mapped[str] = mapped_column(
         String(30), nullable=False, default="unverified"
@@ -110,6 +121,8 @@ class Location(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     longitude: Mapped[float | None] = mapped_column(Float)
     phone: Mapped[str | None] = mapped_column(String(40))
     normalized_phone: Mapped[str | None] = mapped_column(String(20))
+    phone_type: Mapped[str | None] = mapped_column(String(40))
+    phone_verified_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     fax: Mapped[str | None] = mapped_column(String(40))
     email: Mapped[str | None] = mapped_column(String(320))
     website_url: Mapped[str | None] = mapped_column(String(2048))
@@ -155,6 +168,7 @@ class Provider(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     credentials: Mapped[str | None] = mapped_column(String(80))
     taxonomy_code: Mapped[str | None] = mapped_column(String(20), index=True)
     primary_specialty: Mapped[str | None] = mapped_column(String(160))
+    npi_enumeration_date: Mapped[date | None] = mapped_column(Date)
     professional_status: Mapped[str | None] = mapped_column(String(60))
     gender: Mapped[str | None] = mapped_column(String(40))
     education_training: Mapped[list[dict[str, Any]]] = mapped_column(

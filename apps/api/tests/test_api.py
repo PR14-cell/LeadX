@@ -68,7 +68,21 @@ def test_database_unavailable_returns_safe_503(client: TestClient) -> None:
     assert "private-db-detail" not in response.text
 
 
-def test_practice_database_unavailable_returns_safe_503(client: TestClient) -> None:
+def test_practice_database_unavailable_returns_safe_503(
+    client: TestClient, settings
+) -> None:
+    import uuid
+
+    from app.core.security import create_access_token
+
+    token, _ = create_access_token(
+        user_id=uuid.uuid4(),
+        email="healthcheck@leadx.test",
+        token_id=str(uuid.uuid4()),
+        roles=["admin"],
+        permissions=["entities:read"],
+        settings=settings,
+    )
     session = Mock()
     session.scalar.side_effect = OperationalError(
         "SELECT practices", {}, Exception("private-practice-db-detail")
@@ -78,7 +92,10 @@ def test_practice_database_unavailable_returns_safe_503(client: TestClient) -> N
         yield session
 
     client.app.dependency_overrides[get_db_session] = override_session
-    response = client.get("/api/v1/entities/practices")
+    response = client.get(
+        "/api/v1/entities/practices",
+        headers={"Authorization": f"Bearer {token}"},
+    )
     client.app.dependency_overrides.clear()
 
     assert response.status_code == 503

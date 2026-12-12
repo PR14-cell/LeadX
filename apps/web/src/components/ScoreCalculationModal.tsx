@@ -115,7 +115,7 @@ export const ScoreCalculationModal: React.FC<ScoreCalculationModalProps> = ({
                 </div>
                 <div className="flex justify-between">
                   <span className="text-slate-600 font-medium">Verification (NPI Cross-Ref):</span>
-                  <span className="font-bold text-slate-900">{result.verification_score} / 20</span>
+                  <span className="font-bold text-slate-900">{result.verification_score} / 100</span>
                 </div>
               </div>
             </div>

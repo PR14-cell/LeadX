@@ -64,8 +64,17 @@ class Settings(BaseSettings):
     )
     gemini_api_key: SecretStr | None = Field(default=None, validation_alias="GEMINI_API_KEY")
     gemini_model: str = Field(default="gemini-2.5-flash", validation_alias="GEMINI_MODEL")
+    gemini_escalation_model: str = Field(
+        default="gemini-2.5-pro", validation_alias="GEMINI_ESCALATION_MODEL"
+    )
     openai_api_key: SecretStr | None = Field(default=None, validation_alias="OPENAI_API_KEY")
     openai_model: str = Field(default="gpt-4o-mini", validation_alias="OPENAI_MODEL")
+    openai_escalation_model: str = Field(
+        default="gpt-4o", validation_alias="OPENAI_ESCALATION_MODEL"
+    )
+    adaptive_early_stop_confidence: float = Field(
+        default=86.0, ge=50.0, le=99.0, validation_alias="ADAPTIVE_EARLY_STOP_CONFIDENCE"
+    )
     openai_base_url: str = Field(
         default="https://api.openai.com/v1", validation_alias="OPENAI_BASE_URL"
     )
@@ -78,6 +87,9 @@ class Settings(BaseSettings):
     discovery_cache_path: str = Field(
         default=str(_API_ROOT / ".cache" / "discovery_cache.sqlite"),
         validation_alias="DISCOVERY_CACHE_PATH",
+    )
+    vault_master_key: SecretStr | None = Field(
+        default=None, validation_alias="VAULT_MASTER_KEY"
     )
     discovery_cache_ttl_hours: int = Field(
         default=168, ge=1, le=8760, validation_alias="DISCOVERY_CACHE_TTL_HOURS"
@@ -118,6 +130,18 @@ class Settings(BaseSettings):
     rdap_lookup_enabled: bool = Field(
         default=True, validation_alias="RDAP_LOOKUP_ENABLED"
     )
+    auth_cookie_name: str = Field(
+        default="leadx_access_token", validation_alias="AUTH_COOKIE_NAME"
+    )
+    auth_cookie_secure: bool | None = Field(
+        default=None, validation_alias="AUTH_COOKIE_SECURE"
+    )
+    rate_limit_auth_per_minute: int = Field(
+        default=15, ge=1, le=500, validation_alias="RATE_LIMIT_AUTH_PER_MINUTE"
+    )
+    rate_limit_discovery_per_minute: int = Field(
+        default=30, ge=1, le=500, validation_alias="RATE_LIMIT_DISCOVERY_PER_MINUTE"
+    )
 
     @field_validator("database_url")
     @classmethod
@@ -127,6 +151,8 @@ class Settings(BaseSettings):
         except (ArgumentError, TypeError, ValueError) as error:
             raise ValueError("DATABASE_URL must be a valid SQLAlchemy URL") from error
 
+        if parsed.drivername == "sqlite":
+            return value
         if parsed.drivername != "postgresql+psycopg" or not parsed.host or not parsed.database:
             raise ValueError("DATABASE_URL must target PostgreSQL using the psycopg 3 driver")
         return value
@@ -165,15 +191,15 @@ class Settings(BaseSettings):
         )
         is_standalone = str(raw_flag).strip().lower() in {"1", "true", "yes", "on"}
         if is_standalone:
-            runtime_user = (
-                updated.get("database_runtime_user")
-                or updated.get("POSTGRES_APP_USER")
-                or "healthcare_runtime"
-            )
             if not (updated.get("database_url") or updated.get("DATABASE_URL")):
-                updated["database_url"] = (
-                    f"postgresql+psycopg://{runtime_user}:standalone-disabled@127.0.0.1:5432/leadx"
+                cache_raw = (
+                    updated.get("discovery_cache_path")
+                    or updated.get("DISCOVERY_CACHE_PATH")
+                    or os.environ.get("DISCOVERY_CACHE_PATH")
+                    or str(_API_ROOT / ".cache" / "discovery_cache.sqlite")
                 )
+                sqlite_app_path = (Path(str(cache_raw)).parent / "leadx_app.sqlite").as_posix()
+                updated["database_url"] = f"sqlite:///{sqlite_app_path}"
             if not (updated.get("redis_url") or updated.get("REDIS_URL")):
                 updated["redis_url"] = "redis://:standalone-disabled@127.0.0.1:6379/0"
         return updated
@@ -213,9 +239,19 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_database_role_separation(self) -> "Settings":
+        if self.app_environment == "production" and "*" in self.cors_origins:
+            raise ValueError("Wildcard '*' in CORS_ORIGINS is disallowed in production")
+        parsed = make_url(self.database_url.get_secret_value())
         if self.standalone_mode:
+            if parsed.drivername != "sqlite":
+                sqlite_app_path = (
+                    Path(self.discovery_cache_path).parent / "leadx_app.sqlite"
+                ).as_posix()
+                self.database_url = SecretStr(f"sqlite:///{sqlite_app_path}")
             return self
-        database_username = make_url(self.database_url.get_secret_value()).username
+        if parsed.drivername != "postgresql+psycopg" or not parsed.host or not parsed.database:
+            raise ValueError("DATABASE_URL must target PostgreSQL using the psycopg 3 driver")
+        database_username = parsed.username
         if self.database_runtime_user == self.database_bootstrap_user:
             raise ValueError("POSTGRES_APP_USER must differ from POSTGRES_USER")
         if database_username != self.database_runtime_user:

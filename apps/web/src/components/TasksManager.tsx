@@ -11,7 +11,7 @@ import {
   FileText,
   Trash2,
 } from "lucide-react";
-import { ExtractionTask, Practice, downloadExcelReport, FALLBACK_PRACTICES } from "../lib/api";
+import { ExtractionTask, Practice, downloadExcelReport } from "../lib/api";
 
 interface TasksManagerProps {
   tasks: ExtractionTask[];
@@ -111,11 +111,10 @@ export const TasksManager: React.FC<TasksManagerProps> = ({
                 <td className="px-6 py-4 text-right">
                   <div className="flex items-center justify-end space-x-2">
                     <button
-                      onClick={() =>
-                        downloadExcelReport(practices && practices.length > 0 ? practices : FALLBACK_PRACTICES)
-                      }
+                      onClick={() => downloadExcelReport(practices ?? [])}
+                      disabled={!practices || practices.length === 0}
                       title="Download Excel Workbook"
-                      className="inline-flex items-center space-x-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 shadow-sm hover:bg-slate-50 hover:text-blue-600"
+                      className="inline-flex items-center space-x-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 shadow-sm hover:bg-slate-50 hover:text-blue-600 disabled:opacity-40"
                     >
                       <Download className="h-3.5 w-3.5" />
                       <span>XLSX</span>

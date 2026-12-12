@@ -1,4 +1,11 @@
-"""Private encrypted storage for API keys on the local backend host."""
+"""Private encrypted storage for API keys on the local backend host.
+
+Supports Windows DPAPI (`dpapi-v2`) on Windows desktops and maintained
+authenticated encryption (`aes-256-gcm`, version 2) on Linux/Docker or
+when an explicit `VAULT_MASTER_KEY` is supplied. Automatically migrates
+legacy v1 vaults (`hmac-ctr` / `dpapi`) on read and supports passphrase-
+protected key backup and recovery without exposing plaintext secrets.
+"""
 
 from __future__ import annotations
 
@@ -7,18 +14,34 @@ import ctypes
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 from app.core.config import Settings
 
+logger = logging.getLogger(__name__)
+
 AIProviderChoice = Literal["auto", "gemini", "openai", "heuristic"]
 SecretSource = Literal["vault", "env", "none"]
+
+_VAULT_AAD_V2 = b"leadx-private-vault-v2"
+_RECOVERY_AAD_V2 = b"leadx-vault-recovery-v2"
+_PBKDF2_ITERATIONS = 600_000
+
+
+class VaultError(RuntimeError):
+    """Raised when vault encryption, decryption, or recovery operations fail safely."""
 
 
 @dataclass
@@ -146,7 +169,35 @@ def _dpapi_unprotect(ciphertext: bytes) -> bytes | None:
         return None
 
 
+def _parse_configured_master_key(settings: Settings) -> bytes | None:
+    raw_secret = (
+        settings.vault_master_key.get_secret_value().strip()
+        if settings.vault_master_key
+        else ""
+    )
+    if not raw_secret:
+        return None
+    # Accept exact 64-char hex, base64 32-byte key, or derive 256-bit key via SHA-256
+    if re.fullmatch(r"[0-9a-fA-F]{64}", raw_secret):
+        return bytes.fromhex(raw_secret)
+    try:
+        decoded = base64.b64decode(raw_secret.encode("ascii"), validate=True)
+        if len(decoded) == 32:
+            return decoded
+    except Exception:
+        pass
+    return hashlib.sha256(raw_secret.encode("utf-8")).digest()
+
+
+def _key_fingerprint(key: bytes) -> str:
+    return hashlib.sha256(b"leadx-key-fp:" + key).hexdigest()[:16]
+
+
 def _load_or_create_master_key(settings: Settings) -> bytes:
+    configured = _parse_configured_master_key(settings)
+    if configured is not None:
+        return configured
+
     key_path = vault_key_path(settings)
     key_path.parent.mkdir(parents=True, exist_ok=True)
     if key_path.exists():
@@ -159,7 +210,40 @@ def _load_or_create_master_key(settings: Settings) -> bytes:
     return key
 
 
-def _keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
+def _get_existing_master_key(settings: Settings) -> bytes | None:
+    configured = _parse_configured_master_key(settings)
+    if configured is not None:
+        return configured
+    key_path = vault_key_path(settings)
+    if key_path.exists():
+        raw = key_path.read_bytes()
+        if len(raw) >= 32:
+            return raw[:32]
+    return None
+
+
+def _encrypt_aes_gcm(
+    key: bytes, plaintext: bytes, *, aad: bytes = _VAULT_AAD_V2
+) -> tuple[bytes, bytes]:
+    if len(key) != 32:
+        raise VaultError("Vault encryption key must be 256 bits.")
+    nonce = secrets.token_bytes(12)
+    ciphertext = AESGCM(key).encrypt(nonce, plaintext, aad)
+    return nonce, ciphertext
+
+
+def _decrypt_aes_gcm(
+    key: bytes, nonce: bytes, ciphertext: bytes, *, aad: bytes = _VAULT_AAD_V2
+) -> bytes | None:
+    if len(key) != 32 or len(nonce) != 12 or len(ciphertext) < 16:
+        return None
+    try:
+        return AESGCM(key).decrypt(nonce, ciphertext, aad)
+    except InvalidTag:
+        return None
+
+
+def _legacy_v1_keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
     out = bytearray()
     counter = 0
     while len(out) < length:
@@ -169,17 +253,8 @@ def _keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
     return bytes(out[:length])
 
 
-def _encrypt_with_key(key: bytes, plaintext: bytes) -> bytes:
-    enc_key = hashlib.sha256(key + b"enc").digest()
-    mac_key = hashlib.sha256(key + b"mac").digest()
-    nonce = secrets.token_bytes(16)
-    stream = _keystream(enc_key, nonce, len(plaintext))
-    cipher = bytes(a ^ b for a, b in zip(plaintext, stream, strict=True))
-    tag = hmac.new(mac_key, nonce + cipher, hashlib.sha256).digest()
-    return nonce + tag + cipher
-
-
-def _decrypt_with_key(key: bytes, token: bytes) -> bytes | None:
+def _decrypt_legacy_v1_with_key(key: bytes, token: bytes) -> bytes | None:
+    """Decrypt legacy v1 (`hmac-ctr`) vaults solely for one-way migration to AES-256-GCM."""
     if len(token) < 48:
         return None
     enc_key = hashlib.sha256(key + b"enc").digest()
@@ -190,7 +265,7 @@ def _decrypt_with_key(key: bytes, token: bytes) -> bytes | None:
     expected = hmac.new(mac_key, nonce + cipher, hashlib.sha256).digest()
     if not hmac.compare_digest(tag, expected):
         return None
-    stream = _keystream(enc_key, nonce, len(cipher))
+    stream = _legacy_v1_keystream(enc_key, nonce, len(cipher))
     return bytes(a ^ b for a, b in zip(cipher, stream, strict=True))
 
 
@@ -222,6 +297,13 @@ def _serialize_vault(payload: VaultPayload) -> bytes:
 def _clean_int(val: object, min_v: int, max_v: int) -> int | None:
     if isinstance(val, int) and not isinstance(val, bool):
         return max(min_v, min(max_v, val))
+    return None
+
+
+def _clean_opt(value: str | None) -> str | None:
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned or None
     return None
 
 
@@ -266,62 +348,184 @@ def _deserialize_vault(raw_bytes: bytes) -> VaultPayload:
     )
 
 
-def _clean_opt(value: str | None) -> str | None:
-    if isinstance(value, str):
-        cleaned = value.strip()
-        return cleaned or None
-    return None
-
-
 def load_vault(settings: Settings) -> VaultPayload:
-    """Read privately stored API secrets from disk without touching .env or logs."""
+    """Read privately stored API secrets and auto-migrate legacy v1 envelopes to v2."""
     vpath = vault_file_path(settings)
     if not vpath.exists():
         return VaultPayload()
     try:
         envelope = json.loads(vpath.read_text(encoding="utf-8"))
-        scheme = envelope.get("scheme")
-        raw_b64 = envelope.get("data", "")
-        raw_bytes = base64.b64decode(raw_b64.encode("ascii"))
+        version = int(envelope.get("version") or 1)
+        scheme = str(envelope.get("scheme") or "")
         plaintext: bytes | None = None
-        if scheme == "dpapi":
+        needs_migration = version < 2
+
+        if scheme in {"dpapi", "dpapi-v2"}:
+            raw_bytes = base64.b64decode(str(envelope.get("data", "")).encode("ascii"))
             plaintext = _dpapi_unprotect(raw_bytes)
+        elif scheme == "aes-256-gcm":
+            key = _get_existing_master_key(settings)
+            if key is not None:
+                nonce = base64.b64decode(str(envelope.get("nonce", "")).encode("ascii"))
+                ciphertext = base64.b64decode(str(envelope.get("data", "")).encode("ascii"))
+                plaintext = _decrypt_aes_gcm(key, nonce, ciphertext, aad=_VAULT_AAD_V2)
         elif scheme == "hmac-ctr":
-            key_path = vault_key_path(settings)
-            if key_path.exists():
-                plaintext = _decrypt_with_key(key_path.read_bytes()[:32], raw_bytes)
+            key = _get_existing_master_key(settings)
+            if key is not None:
+                raw_bytes = base64.b64decode(str(envelope.get("data", "")).encode("ascii"))
+                plaintext = _decrypt_legacy_v1_with_key(key, raw_bytes)
+                needs_migration = plaintext is not None
+
         if not plaintext:
+            logger.warning(
+                "Failed to decrypt private vault envelope (scheme=%s).",
+                scheme or "unknown",
+            )
             return VaultPayload()
-        return _deserialize_vault(plaintext)
-    except Exception:
+
+        payload = _deserialize_vault(plaintext)
+        if needs_migration:
+            try:
+                save_vault(settings, payload)
+                logger.info("Migrated legacy private vault envelope to v2.")
+            except Exception as mig_exc:
+                logger.warning("Legacy vault migration skipped (%s).", type(mig_exc).__name__)
+        return payload
+    except Exception as exc:
+        logger.warning("Private vault read failed safely (%s).", type(exc).__name__)
         return VaultPayload()
 
 
-def save_vault(settings: Settings, payload: VaultPayload) -> VaultPayload:
-    """Encrypt and save API secrets privately on the backend filesystem."""
+def save_vault(
+    settings: Settings,
+    payload: VaultPayload,
+    *,
+    prefer_dpapi: bool = True,
+) -> VaultPayload:
+    """Encrypt and save API secrets privately using Windows DPAPI or AES-256-GCM (v2)."""
     vpath = vault_file_path(settings)
     vpath.parent.mkdir(parents=True, exist_ok=True)
 
     plaintext = _serialize_vault(payload)
-    dpapi_blob = _dpapi_protect(plaintext)
+    use_explicit_key = _parse_configured_master_key(settings) is not None
+    dpapi_blob = _dpapi_protect(plaintext) if (prefer_dpapi and not use_explicit_key) else None
+
     if dpapi_blob is not None:
-        envelope = {
-            "version": 1,
-            "scheme": "dpapi",
+        envelope: dict[str, Any] = {
+            "version": 2,
+            "scheme": "dpapi-v2",
             "data": base64.b64encode(dpapi_blob).decode("ascii"),
         }
     else:
         master_key = _load_or_create_master_key(settings)
-        encrypted = _encrypt_with_key(master_key, plaintext)
+        nonce, encrypted = _encrypt_aes_gcm(master_key, plaintext, aad=_VAULT_AAD_V2)
         envelope = {
-            "version": 1,
-            "scheme": "hmac-ctr",
+            "version": 2,
+            "scheme": "aes-256-gcm",
+            "key_id": _key_fingerprint(master_key),
+            "nonce": base64.b64encode(nonce).decode("ascii"),
             "data": base64.b64encode(encrypted).decode("ascii"),
         }
 
     vpath.write_text(json.dumps(envelope, indent=2), encoding="utf-8")
     _restrict_permissions(vpath)
     return payload
+
+
+def _derive_recovery_key(passphrase: str, salt: bytes) -> bytes:
+    kdf = PBKDF2HMAC(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=salt,
+        iterations=_PBKDF2_ITERATIONS,
+    )
+    return kdf.derive(passphrase.encode("utf-8"))
+
+
+def export_key_recovery_bundle(settings: Settings, recovery_passphrase: str) -> dict[str, Any]:
+    """Export an encrypted backup bundle of the vault master key protected by passphrase."""
+    clean_pass = (recovery_passphrase or "").strip()
+    if len(clean_pass) < 12:
+        raise VaultError("Recovery passphrase must be at least 12 characters long.")
+
+    master_key = _load_or_create_master_key(settings)
+    salt = secrets.token_bytes(16)
+    wrapping_key = _derive_recovery_key(clean_pass, salt)
+    nonce, encrypted_key = _encrypt_aes_gcm(wrapping_key, master_key, aad=_RECOVERY_AAD_V2)
+    return {
+        "version": 2,
+        "scheme": "pbkdf2-aes-256-gcm",
+        "iterations": _PBKDF2_ITERATIONS,
+        "key_id": _key_fingerprint(master_key),
+        "salt": base64.b64encode(salt).decode("ascii"),
+        "nonce": base64.b64encode(nonce).decode("ascii"),
+        "wrapped_key": base64.b64encode(encrypted_key).decode("ascii"),
+    }
+
+
+def restore_vault_recovery_bundle(
+    settings: Settings, bundle: dict[str, Any], recovery_passphrase: str
+) -> str:
+    """Restore a vault master key from a passphrase-encrypted recovery bundle."""
+    clean_pass = (recovery_passphrase or "").strip()
+    if not clean_pass:
+        raise VaultError("Recovery passphrase is required.")
+    if str(bundle.get("scheme") or "") != "pbkdf2-aes-256-gcm":
+        raise VaultError("Unsupported recovery bundle scheme.")
+
+    try:
+        salt = base64.b64decode(str(bundle["salt"]).encode("ascii"))
+        nonce = base64.b64decode(str(bundle["nonce"]).encode("ascii"))
+        wrapped = base64.b64decode(str(bundle["wrapped_key"]).encode("ascii"))
+    except Exception as exc:
+        raise VaultError("Recovery bundle format is invalid.") from exc
+
+    iterations = int(bundle.get("iterations") or _PBKDF2_ITERATIONS)
+    kdf = PBKDF2HMAC(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=salt,
+        iterations=max(100_000, iterations),
+    )
+    wrapping_key = kdf.derive(clean_pass.encode("utf-8"))
+    master_key = _decrypt_aes_gcm(wrapping_key, nonce, wrapped, aad=_RECOVERY_AAD_V2)
+    if master_key is None or len(master_key) != 32:
+        raise VaultError("Recovery passphrase invalid or bundle failed authentication tag check.")
+
+    expected_fp = str(bundle.get("key_id") or "")
+    actual_fp = _key_fingerprint(master_key)
+    if expected_fp and expected_fp != actual_fp:
+        raise VaultError("Restored key fingerprint does not match bundle metadata.")
+
+    key_path = vault_key_path(settings)
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    key_path.write_bytes(master_key)
+    _restrict_permissions(key_path)
+    return actual_fp
+
+
+def get_vault_metadata(settings: Settings) -> dict[str, Any]:
+    """Return non-secret encryption metadata about the current vault envelope."""
+    vpath = vault_file_path(settings)
+    master = _get_existing_master_key(settings)
+    key_fp = _key_fingerprint(master) if master else None
+    if not vpath.exists():
+        return {
+            "exists": False,
+            "version": 2,
+            "scheme": "dpapi-v2" if os.name == "nt" else "aes-256-gcm",
+            "key_id": key_fp,
+        }
+    try:
+        envelope = json.loads(vpath.read_text(encoding="utf-8"))
+        return {
+            "exists": True,
+            "version": int(envelope.get("version") or 1),
+            "scheme": str(envelope.get("scheme") or "unknown"),
+            "key_id": envelope.get("key_id") or key_fp,
+        }
+    except Exception:
+        return {"exists": True, "version": 0, "scheme": "unreadable", "key_id": key_fp}
 
 
 def mask_secret(value: str | None) -> str | None:

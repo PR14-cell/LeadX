@@ -208,12 +208,12 @@ export const LeadDossierDrawer: React.FC<LeadDossierDrawerProps> = ({
                 <div>
                   <div className="flex justify-between font-semibold text-slate-700 mb-1">
                     <span>Reachability &amp; Key Contacts</span>
-                    <span>{enrichment?.reachability_score ?? 20} / 25</span>
+                    <span>{enrichment?.reachability_score ?? 0} / 25</span>
                   </div>
                   <div className="h-1.5 w-full bg-blue-100 rounded-full overflow-hidden">
                     <div
                       className="h-1.5 bg-emerald-600 rounded-full"
-                      style={{ width: `${((enrichment?.reachability_score ?? 20) / 25) * 100}%` }}
+                      style={{ width: `${((enrichment?.reachability_score ?? 0) / 25) * 100}%` }}
                     />
                   </div>
                 </div>
@@ -221,12 +221,12 @@ export const LeadDossierDrawer: React.FC<LeadDossierDrawerProps> = ({
                 <div>
                   <div className="flex justify-between font-semibold text-slate-700 mb-1">
                     <span>Registry Verification</span>
-                    <span>{enrichment?.verification_score ?? 18} / 20</span>
+                    <span>{enrichment?.verification_score ?? 0} / 100</span>
                   </div>
                   <div className="h-1.5 w-full bg-blue-100 rounded-full overflow-hidden">
                     <div
                       className="h-1.5 bg-teal-600 rounded-full"
-                      style={{ width: `${((enrichment?.verification_score ?? 18) / 20) * 100}%` }}
+                      style={{ width: `${enrichment?.verification_score ?? 0}%` }}
                     />
                   </div>
                 </div>

@@ -6,13 +6,24 @@ import uuid
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
-from app.core.security import get_current_user_optional
+from app.core.rate_limit import rate_limit_discovery, rate_limit_expensive
+from app.core.security import require_permissions
 from app.db.session import get_db_session
+from app.models.core import Practice
+from app.models.research import (
+    DiscoveryRun,
+    LeadFeedbackEvent,
+    ResearchSubject,
+    ScoringWeightVersion,
+    StrategyConfig,
+    VerificationQueueItem,
+)
 from app.models.security import User
 from app.schemas.research import (
     AICrossReferenceRequest,
@@ -28,33 +39,47 @@ from app.schemas.research import (
     DeduplicateResponse,
     DeepInspectRequest,
     DeepInspectResponse,
+    DiscoveryRunRead,
     HostHealthItem,
     IntegrationsStatusResponse,
     KeySlotStatus,
+    LeadFeedbackCreateRequest,
+    LeadFeedbackRead,
     LeadScoreBreakdown,
     OutboundSafetySettings,
     PracticeEnrichmentResponse,
     SavedLeadStatusPatch,
     SavedLeadsUpsertRequest,
     SaveSecretsRequest,
+    ScoringVersionRead,
     SearchHistoryItem,
     SecretsStatusResponse,
+    StrategyConfigRead,
+    VaultEncryptionMeta,
+    VaultRecoveryExportRequest,
+    VaultRecoveryExportResponse,
+    VaultRecoveryRestoreRequest,
+    VaultRecoveryRestoreResponse,
+    VerificationQueueItemRead,
+    VerificationResolveRequest,
     VerifySecretRequest,
     VerifySecretResponse,
+    VersionRollbackRequest,
     WarmCacheRequest,
     WarmCacheResponse,
     WebsiteIntelligenceRead,
     WebsiteResearchRequest,
 )
 from app.services import (
-    ai_reasoning as ai_service,
-)
-from app.services import (
+    adaptive_planner,
     browser_inspector,
+    job_runner,
     local_cache,
     outbound_guard,
+    scoring_calibration,
     secrets_vault,
 )
+from app.services import ai_reasoning as ai_service
 from app.services import dedupe as dedupe_service
 from app.services import discovery as discovery_service
 from app.services import google_maps as gmaps_service
@@ -80,9 +105,9 @@ def research_website(
     payload: WebsiteResearchRequest,
     session: Annotated[Session, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_settings)],
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("research:execute"))],
 ) -> WebsiteIntelligenceRead:
-    actor_user_id = current_user.id if current_user else None
+    actor_user_id = current_user.id
     try:
         return web_service.research_practice_website(
             session,
@@ -107,7 +132,7 @@ def research_website(
 def get_website_intelligence(
     practice_id: uuid.UUID,
     session: Annotated[Session, Depends(get_db_session)],
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("research:read"))],
 ) -> WebsiteIntelligenceRead:
     intel = web_service.get_practice_website_intelligence(session, practice_id)
     if not intel:
@@ -126,7 +151,7 @@ def get_website_intelligence(
 def calculate_practice_score(
     practice_id: uuid.UUID,
     session: Annotated[Session, Depends(get_db_session)],
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("research:execute"))],
 ) -> LeadScoreBreakdown:
     try:
         return scoring_service.calculate_lead_score(session, practice_id)
@@ -142,7 +167,7 @@ def calculate_practice_score(
 def get_practice_enrichment(
     practice_id: uuid.UUID,
     session: Annotated[Session, Depends(get_db_session)],
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("research:read"))],
 ) -> PracticeEnrichmentResponse:
     try:
         return scoring_service.enrich_practice(session, practice_id)
@@ -153,12 +178,13 @@ def get_practice_enrichment(
 @router.post(
     "/npi/batch-enrich",
     response_model=BatchNPIEnrichmentResponse,
+    dependencies=[Depends(rate_limit_expensive)],
     summary="Batch enrich a list of 10-digit NPIs with registry, EHR signals, and AI scores",
 )
 async def batch_enrich_npis(
     payload: BatchNPIEnrichmentRequest,
     settings: Annotated[Settings, Depends(get_settings)],
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("research:execute"))],
 ) -> BatchNPIEnrichmentResponse:
     items = await discovery_service.batch_enrich_npi_items(
         payload.npis,
@@ -166,41 +192,65 @@ async def batch_enrich_npis(
         enrich_ai_score=payload.enrich_ai_score,
         settings=settings,
     )
-    return BatchNPIEnrichmentResponse(enriched_count=len(items), items=items)
+    enriched = sum(
+        1 for item in items if item.enrichment_status in {"verified", "partially_enriched"}
+    )
+    return BatchNPIEnrichmentResponse(enriched_count=enriched, items=items)
 
 
 @router.post(
     "/discover",
     response_model=AllSourceDiscoveryResponse,
+    dependencies=[Depends(rate_limit_discovery)],
     summary="Discover healthcare practices across CMS NPI & open sources with caching",
 )
 async def discover_leads(
     payload: AllSourceDiscoveryRequest,
+    session: Annotated[Session, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_settings)],
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("research:execute"))],
 ) -> AllSourceDiscoveryResponse:
-    return await discovery_service.discover_all_sources(payload, settings=settings)
+    return await discovery_service.discover_all_sources(
+        payload,
+        settings=settings,
+        db_session=session,
+        actor_user_id=current_user.id,
+    )
 
 
 @router.post(
     "/discover/stream",
+    dependencies=[Depends(rate_limit_discovery)],
     summary="Stream live counters during healthcare lead discovery",
 )
 async def discover_leads_stream(
     request: Request,
     payload: AllSourceDiscoveryRequest,
+    session: Annotated[Session, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_settings)],
+    current_user: Annotated[User, Depends(require_permissions("research:execute"))],
 ) -> StreamingResponse:
     queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+    db_bind = session.get_bind()
 
     async def _on_progress(event: dict[str, Any]) -> None:
         await queue.put(event)
 
     async def _runner() -> None:
         try:
-            await discovery_service.discover_all_sources(
-                payload, settings=settings, on_progress=_on_progress
-            )
+            with Session(db_bind, autoflush=False, expire_on_commit=False) as stream_db:
+                try:
+                    await discovery_service.discover_all_sources(
+                        payload,
+                        settings=settings,
+                        on_progress=_on_progress,
+                        db_session=stream_db,
+                        actor_user_id=current_user.id,
+                    )
+                    stream_db.commit()
+                except Exception:
+                    stream_db.rollback()
+                    raise
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -254,7 +304,10 @@ async def discover_leads_stream(
     response_model=DeduplicateResponse,
     summary="Remove duplicates using double validation (>=2 matching identity signals)",
 )
-def deduplicate_leads(payload: DeduplicateRequest) -> DeduplicateResponse:
+def deduplicate_leads(
+    payload: DeduplicateRequest,
+    current_user: Annotated[User, Depends(require_permissions("leads:write"))],
+) -> DeduplicateResponse:
     kept, removed, rules = dedupe_service.deduplicate_records(payload.items)
     return DeduplicateResponse(
         before_count=len(payload.items),
@@ -272,6 +325,7 @@ def deduplicate_leads(payload: DeduplicateRequest) -> DeduplicateResponse:
 )
 def get_search_history(
     settings: Annotated[Settings, Depends(get_settings)],
+    current_user: Annotated[User, Depends(require_permissions("history:read"))],
 ) -> list[SearchHistoryItem]:
     rows = local_cache.list_history(settings.discovery_cache_path, limit=50)
     return [SearchHistoryItem(**r) for r in rows]
@@ -285,6 +339,7 @@ def get_search_history(
 def get_history_run(
     run_id: str,
     settings: Annotated[Settings, Depends(get_settings)],
+    current_user: Annotated[User, Depends(require_permissions("history:read"))],
 ) -> AllSourceDiscoveryResponse:
     saved = local_cache.get_history_run(settings.discovery_cache_path, run_id)
     if not saved:
@@ -304,6 +359,7 @@ def get_history_run(
 def delete_history_run(
     run_id: str,
     settings: Annotated[Settings, Depends(get_settings)],
+    current_user: Annotated[User, Depends(require_permissions("history:delete"))],
 ) -> Response:
     local_cache.delete_history_run(settings.discovery_cache_path, run_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -312,11 +368,13 @@ def delete_history_run(
 @router.post(
     "/history/warm-cache",
     response_model=WarmCacheResponse,
+    dependencies=[Depends(rate_limit_expensive)],
     summary="Slowly refresh the most recent cached search queries sequentially",
 )
 async def warm_history_cache(
     payload: WarmCacheRequest,
     settings: Annotated[Settings, Depends(get_settings)],
+    current_user: Annotated[User, Depends(require_permissions("research:execute"))],
 ) -> WarmCacheResponse:
     rows = local_cache.list_history(settings.discovery_cache_path, limit=30)
     unique_runs: list[dict[str, Any]] = []
@@ -405,7 +463,7 @@ async def warm_history_cache(
 )
 def sync_lead_to_crm(
     payload: CRMSyncRequest,
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("leads:write"))],
 ) -> CRMSyncResponse:
     prefix_map = {"hubspot": "HS", "salesforce": "SF", "webhook": "WH"}
     crm_id_prefix = prefix_map.get(payload.destination, "CRM")
@@ -426,6 +484,7 @@ def sync_lead_to_crm(
 )
 def get_integrations_status(
     settings: Annotated[Settings, Depends(get_settings)],
+    current_user: Annotated[User, Depends(require_permissions("research:read"))],
 ) -> IntegrationsStatusResponse:
     return discovery_service.get_integrations_status(settings)
 
@@ -510,6 +569,7 @@ def _build_secrets_status(settings: Settings) -> SecretsStatusResponse:
             ),
         ),
         host_health=health_rows,
+        vault_encryption=VaultEncryptionMeta(**secrets_vault.get_vault_metadata(settings)),
     )
 
 
@@ -520,6 +580,7 @@ def _build_secrets_status(settings: Settings) -> SecretsStatusResponse:
 )
 def get_private_secrets_status(
     settings: Annotated[Settings, Depends(get_settings)],
+    current_user: Annotated[User, Depends(require_permissions("secrets:read"))],
 ) -> SecretsStatusResponse:
     return _build_secrets_status(settings)
 
@@ -532,6 +593,7 @@ def get_private_secrets_status(
 def update_private_secrets(
     payload: SaveSecretsRequest,
     settings: Annotated[Settings, Depends(get_settings)],
+    current_user: Annotated[User, Depends(require_permissions("secrets:write"))],
 ) -> SecretsStatusResponse:
     current = secrets_vault.load_vault(settings)
 
@@ -619,12 +681,55 @@ def update_private_secrets(
 
 
 @router.post(
+    "/secrets/recovery/export",
+    response_model=VaultRecoveryExportResponse,
+    dependencies=[Depends(rate_limit_expensive)],
+    summary="Export a passphrase-protected encrypted backup of the vault master key",
+)
+def export_vault_recovery_key(
+    payload: VaultRecoveryExportRequest,
+    settings: Annotated[Settings, Depends(get_settings)],
+    current_user: Annotated[User, Depends(require_permissions("secrets:write"))],
+) -> VaultRecoveryExportResponse:
+    try:
+        bundle = secrets_vault.export_key_recovery_bundle(settings, payload.recovery_passphrase)
+    except secrets_vault.VaultError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
+    return VaultRecoveryExportResponse(bundle=bundle, key_id=str(bundle.get("key_id") or ""))
+
+
+@router.post(
+    "/secrets/recovery/restore",
+    response_model=VaultRecoveryRestoreResponse,
+    dependencies=[Depends(rate_limit_expensive)],
+    summary="Restore a vault master key from a passphrase-protected recovery bundle",
+)
+def restore_vault_recovery_key(
+    payload: VaultRecoveryRestoreRequest,
+    settings: Annotated[Settings, Depends(get_settings)],
+    current_user: Annotated[User, Depends(require_permissions("secrets:write"))],
+) -> VaultRecoveryRestoreResponse:
+    try:
+        key_id = secrets_vault.restore_vault_recovery_bundle(
+            settings, payload.bundle, payload.recovery_passphrase
+        )
+    except secrets_vault.VaultError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
+    return VaultRecoveryRestoreResponse(restored=True, key_id=key_id)
+
+
+@router.post(
     "/outbound/reset",
     response_model=SecretsStatusResponse,
     summary="Reset open host circuit breakers and inspect live outbound health",
 )
 def reset_outbound_circuit_breakers(
     settings: Annotated[Settings, Depends(get_settings)],
+    current_user: Annotated[User, Depends(require_permissions("outbound:admin"))],
     host: str | None = None,
 ) -> SecretsStatusResponse:
     outbound_guard.reset_host_circuit(host)
@@ -634,11 +739,13 @@ def reset_outbound_circuit_breakers(
 @router.post(
     "/deep-inspect",
     response_model=DeepInspectResponse,
+    dependencies=[Depends(rate_limit_expensive)],
     summary="Opt-in per-lead site inspection via browser (when enabled) or safe HTTP fallback",
 )
 async def deep_inspect_lead_site(
     payload: DeepInspectRequest,
     settings: Annotated[Settings, Depends(get_settings)],
+    current_user: Annotated[User, Depends(require_permissions("research:execute"))],
 ) -> DeepInspectResponse:
     discovery_service._apply_outbound_policy(settings)
     result = await browser_inspector.inspect_site_with_browser(
@@ -650,11 +757,13 @@ async def deep_inspect_lead_site(
 @router.post(
     "/secrets/verify",
     response_model=VerifySecretResponse,
+    dependencies=[Depends(rate_limit_expensive)],
     summary="Verify a provided or privately stored API key directly against the provider",
 )
 async def verify_provider_secret(
     payload: VerifySecretRequest,
     settings: Annotated[Settings, Depends(get_settings)],
+    current_user: Annotated[User, Depends(require_permissions("secrets:verify"))],
 ) -> VerifySecretResponse:
     eff = secrets_vault.resolve_effective_secrets(settings)
     candidate_key = (payload.api_key or "").strip()
@@ -702,11 +811,13 @@ async def verify_provider_secret(
 @router.post(
     "/enrich-csv",
     response_model=AllSourceDiscoveryResponse,
+    dependencies=[Depends(rate_limit_expensive)],
     summary="Enrich uploaded CSV clinic rows via NPPES, website discovery, onsite scraping, and AI",
 )
 async def enrich_uploaded_csv(
     payload: CsvEnrichRequest,
     settings: Annotated[Settings, Depends(get_settings)],
+    current_user: Annotated[User, Depends(require_permissions("research:execute"))],
 ) -> AllSourceDiscoveryResponse:
     return await discovery_service.enrich_csv_rows(payload, settings=settings)
 
@@ -717,6 +828,7 @@ async def enrich_uploaded_csv(
 )
 def get_saved_leads(
     settings: Annotated[Settings, Depends(get_settings)],
+    current_user: Annotated[User, Depends(require_permissions("practices:read"))],
 ) -> list[dict[str, Any]]:
     return local_cache.list_saved_leads(settings.discovery_cache_path, limit=500)
 
@@ -728,6 +840,7 @@ def get_saved_leads(
 def put_saved_leads(
     payload: SavedLeadsUpsertRequest,
     settings: Annotated[Settings, Depends(get_settings)],
+    current_user: Annotated[User, Depends(require_permissions("leads:write"))],
     replace: bool = False,
 ) -> dict[str, int]:
     if replace:
@@ -745,6 +858,7 @@ def patch_saved_lead_status(
     lead_id: str,
     payload: SavedLeadStatusPatch,
     settings: Annotated[Settings, Depends(get_settings)],
+    current_user: Annotated[User, Depends(require_permissions("leads:write"))],
 ) -> dict[str, Any]:
     ok = local_cache.update_saved_lead_status(
         settings.discovery_cache_path, lead_id, payload.outreach_status
@@ -765,6 +879,7 @@ def patch_saved_lead_status(
 def remove_saved_lead(
     lead_id: str,
     settings: Annotated[Settings, Depends(get_settings)],
+    current_user: Annotated[User, Depends(require_permissions("leads:delete"))],
 ) -> Response:
     local_cache.delete_saved_lead(settings.discovery_cache_path, lead_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -777,6 +892,7 @@ def remove_saved_lead(
 )
 def clear_all_saved_leads(
     settings: Annotated[Settings, Depends(get_settings)],
+    current_user: Annotated[User, Depends(require_permissions("leads:delete"))],
 ) -> Response:
     local_cache.clear_saved_leads(settings.discovery_cache_path)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -785,12 +901,13 @@ def clear_all_saved_leads(
 @router.post(
     "/ai-cross-reference",
     response_model=AICrossReferenceResponse,
+    dependencies=[Depends(rate_limit_expensive)],
     summary="Cross-reference CMS NPI data against web text using Gemini, OpenAI, or rules",
 )
 def cross_reference_lead(
     payload: AICrossReferenceRequest,
     settings: Annotated[Settings, Depends(get_settings)],
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("research:execute"))],
 ) -> AICrossReferenceResponse:
     overrides = payload.api_overrides
     return ai_service.execute_ai_cross_reference(
@@ -800,4 +917,378 @@ def cross_reference_lead(
         override_api_key=overrides.ai_api_key if overrides else None,
         override_model=overrides.ai_model if overrides else None,
     )
+
+
+@router.post(
+    "/runs",
+    response_model=DiscoveryRunRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit_discovery)],
+    summary="Launch a persistent, resumable background discovery run",
+)
+async def create_background_discovery_run(
+    request: Request,
+    payload: AllSourceDiscoveryRequest,
+    session: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    current_user: Annotated[User, Depends(require_permissions("research:execute"))],
+) -> DiscoveryRunRead:
+    factory = getattr(request.app.state, "session_factory", None)
+    run = job_runner.create_and_launch_discovery_run(
+        session,
+        session_factory=factory,
+        request=payload,
+        settings=settings,
+        actor_user_id=current_user.id,
+    )
+    return DiscoveryRunRead.model_validate(run, from_attributes=True)
+
+
+@router.get(
+    "/runs",
+    response_model=list[DiscoveryRunRead],
+    summary="List recent persistent discovery runs and resource telemetry",
+)
+def list_discovery_runs(
+    session: Annotated[Session, Depends(get_db_session)],
+    current_user: Annotated[User, Depends(require_permissions("history:read"))],
+    limit: int = Query(default=25, ge=1, le=100),
+) -> list[DiscoveryRunRead]:
+    rows = session.scalars(
+        select(DiscoveryRun).order_by(DiscoveryRun.created_at.desc()).limit(limit)
+    ).all()
+    return [DiscoveryRunRead.model_validate(r, from_attributes=True) for r in rows]
+
+
+@router.get(
+    "/runs/{run_id}",
+    response_model=DiscoveryRunRead,
+    summary="Get state and telemetry of a persistent discovery run",
+)
+def get_discovery_run(
+    run_id: uuid.UUID,
+    session: Annotated[Session, Depends(get_db_session)],
+    current_user: Annotated[User, Depends(require_permissions("history:read"))],
+) -> DiscoveryRunRead:
+    run = session.get(DiscoveryRun, run_id)
+    if not run:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Discovery run not found."
+        )
+    return DiscoveryRunRead.model_validate(run, from_attributes=True)
+
+
+@router.post(
+    "/runs/{run_id}/{action}",
+    response_model=DiscoveryRunRead,
+    summary="Pause, cancel, resume, or retry a discovery run",
+)
+async def control_background_run(
+    run_id: uuid.UUID,
+    action: str,
+    request: Request,
+    session: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    current_user: Annotated[User, Depends(require_permissions("research:execute"))],
+) -> DiscoveryRunRead:
+    if action not in {"pause", "cancel", "resume", "retry"}:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Unsupported run action.",
+        )
+    factory = getattr(request.app.state, "session_factory", None)
+    try:
+        run = job_runner.control_discovery_run(
+            session,
+            run_id=run_id,
+            action=action,  # type: ignore[arg-type]
+            session_factory=factory,
+            settings=settings,
+            actor_user_id=current_user.id,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    if not run:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Discovery run not found."
+        )
+    return DiscoveryRunRead.model_validate(run, from_attributes=True)
+
+
+@router.get(
+    "/verification-queue",
+    response_model=list[VerificationQueueItemRead],
+    summary="List prioritized unresolved verification gaps awaiting intelligent resolution",
+)
+def list_verification_queue(
+    session: Annotated[Session, Depends(get_db_session)],
+    current_user: Annotated[User, Depends(require_permissions("practices:read"))],
+    status_filter: str = Query(default="pending"),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> list[VerificationQueueItemRead]:
+    stmt = (
+        select(VerificationQueueItem, ResearchSubject.practice_id, Practice.practice_name)
+        .join(ResearchSubject, ResearchSubject.id == VerificationQueueItem.subject_id)
+        .outerjoin(Practice, Practice.id == ResearchSubject.practice_id)
+    )
+    if status_filter != "all":
+        stmt = stmt.where(VerificationQueueItem.status == status_filter)
+    rows = session.execute(
+        stmt.order_by(
+            VerificationQueueItem.priority_score.desc(),
+            VerificationQueueItem.created_at.desc(),
+        ).limit(limit)
+    ).all()
+    items: list[VerificationQueueItemRead] = []
+    for q_item, p_id, p_name in rows:
+        data = VerificationQueueItemRead.model_validate(q_item, from_attributes=True)
+        data.practice_id = p_id
+        data.practice_name = p_name
+        items.append(data)
+    return items
+
+
+@router.post(
+    "/verification-queue/{item_id}/resolve",
+    response_model=VerificationQueueItemRead,
+    dependencies=[Depends(rate_limit_expensive)],
+    summary="Execute the next best verification check on one queued field gap",
+)
+async def resolve_verification_item(
+    item_id: uuid.UUID,
+    payload: VerificationResolveRequest,
+    session: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    current_user: Annotated[User, Depends(require_permissions("research:execute"))],
+) -> VerificationQueueItemRead:
+    item = await job_runner.process_verification_queue_item(
+        session,
+        item_id=item_id,
+        settings=settings,
+        mark_unresolved_reason=payload.mark_unresolved_reason,
+    )
+    if not item:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Verification queue item not found."
+        )
+    subj = session.get(ResearchSubject, item.subject_id)
+    prac = session.get(Practice, subj.practice_id) if subj and subj.practice_id else None
+    out = VerificationQueueItemRead.model_validate(item, from_attributes=True)
+    out.practice_id = prac.id if prac else None
+    out.practice_name = prac.practice_name if prac else None
+    return out
+
+
+@router.post(
+    "/feedback",
+    response_model=LeadFeedbackRead,
+    status_code=status.HTTP_201_CREATED,
+    summary="Submit outreach/verification feedback to calibrate sources and scoring weights",
+)
+def submit_lead_feedback(
+    payload: LeadFeedbackCreateRequest,
+    session: Annotated[Session, Depends(get_db_session)],
+    current_user: Annotated[User, Depends(require_permissions("leads:write"))],
+) -> LeadFeedbackRead:
+    try:
+        ev = job_runner.record_lead_feedback(
+            session,
+            feedback_type=payload.feedback_type,
+            subject_id=payload.subject_id,
+            practice_id=payload.practice_id,
+            practice_name=payload.practice_name,
+            npi=payload.npi,
+            website_url=payload.website_url,
+            phone=payload.phone,
+            outcome_value=payload.outcome_value,
+            notes=payload.notes,
+            source_name=payload.source_name,
+            actor_user_id=current_user.id,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
+    return LeadFeedbackRead.model_validate(ev, from_attributes=True)
+
+
+@router.get(
+    "/feedback",
+    response_model=list[LeadFeedbackRead],
+    summary="List recent team feedback events",
+)
+def list_lead_feedback(
+    session: Annotated[Session, Depends(get_db_session)],
+    current_user: Annotated[User, Depends(require_permissions("practices:read"))],
+    limit: int = Query(default=50, ge=1, le=200),
+) -> list[LeadFeedbackRead]:
+    rows = session.scalars(
+        select(LeadFeedbackEvent).order_by(LeadFeedbackEvent.created_at.desc()).limit(limit)
+    ).all()
+    return [LeadFeedbackRead.model_validate(r, from_attributes=True) for r in rows]
+
+
+@router.get(
+    "/telemetry",
+    summary="Get complete LeadX adaptive intelligence dashboard telemetry KPIs",
+)
+def get_intelligence_telemetry(
+    session: Annotated[Session, Depends(get_db_session)],
+    current_user: Annotated[User, Depends(require_permissions("practices:read"))],
+) -> dict[str, Any]:
+    return job_runner.build_intelligence_telemetry(session)
+
+
+@router.get(
+    "/evidence/by-practice/{practice_id}",
+    summary="Inspect complete field evidence timeline, score breakdown, queue gaps, and feedback",
+)
+def get_practice_evidence_timeline(
+    practice_id: uuid.UUID,
+    session: Annotated[Session, Depends(get_db_session)],
+    current_user: Annotated[User, Depends(require_permissions("practices:read"))],
+) -> dict[str, Any]:
+    timeline = job_runner.get_subject_evidence_timeline(session, practice_id=practice_id)
+    if not timeline:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Practice evidence timeline not found."
+        )
+    return timeline
+
+
+@router.get(
+    "/evidence/by-lead",
+    summary="Lookup persisted field evidence timeline for a discovered lead by name/NPI/domain",
+)
+def lookup_lead_evidence_timeline(
+    practice_name: str,
+    session: Annotated[Session, Depends(get_db_session)],
+    current_user: Annotated[User, Depends(require_permissions("practices:read"))],
+    npi: str | None = None,
+    website_url: str | None = None,
+    phone: str | None = None,
+) -> dict[str, Any]:
+    subj = job_runner.resolve_subject_for_lead_hint(
+        session,
+        practice_name=practice_name,
+        npi=npi,
+        website_url=website_url,
+        phone=phone,
+        create_if_missing=False,
+    )
+    if not subj:
+        return {
+            "subject_id": None,
+            "practice_id": None,
+            "practice_name": practice_name,
+            "scores": None,
+            "field_evidence": [],
+            "verification_history": [],
+            "verification_queue": [],
+            "feedback_events": [],
+        }
+    return job_runner.get_subject_evidence_timeline(session, subject_id=subj.id) or {}
+
+
+@router.get(
+    "/strategies",
+    response_model=list[StrategyConfigRead],
+    summary="Inspect versioned adaptive discovery strategies",
+)
+def list_strategies(
+    session: Annotated[Session, Depends(get_db_session)],
+    current_user: Annotated[User, Depends(require_permissions("practices:read"))],
+) -> list[StrategyConfigRead]:
+    adaptive_planner.ensure_active_strategy(session)
+    rows = session.scalars(select(StrategyConfig).order_by(StrategyConfig.created_at.desc())).all()
+    return [StrategyConfigRead.model_validate(r, from_attributes=True) for r in rows]
+
+
+@router.post(
+    "/strategies/adapt",
+    response_model=StrategyConfigRead,
+    summary="Evaluate discovery outcomes and publish a bounded adaptive strategy version",
+)
+def adapt_discovery_strategy(
+    session: Annotated[Session, Depends(get_db_session)],
+    current_user: Annotated[User, Depends(require_permissions("outbound:admin"))],
+    min_feedback_samples: int = Query(default=4, ge=1, le=100),
+) -> StrategyConfigRead:
+    cfg = adaptive_planner.evaluate_and_adapt_strategy(
+        session, min_feedback_samples=min_feedback_samples
+    )
+    return StrategyConfigRead.model_validate(cfg, from_attributes=True)
+
+
+@router.post(
+    "/strategies/rollback",
+    response_model=StrategyConfigRead,
+    summary="Rollback active discovery strategy to an earlier saved version",
+)
+def rollback_discovery_strategy(
+    payload: VersionRollbackRequest,
+    session: Annotated[Session, Depends(get_db_session)],
+    current_user: Annotated[User, Depends(require_permissions("outbound:admin"))],
+) -> StrategyConfigRead:
+    cfg = adaptive_planner.rollback_strategy(session, payload.version_tag)
+    if not cfg:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Strategy '{payload.version_tag}' not found.",
+        )
+    return StrategyConfigRead.model_validate(cfg, from_attributes=True)
+
+
+@router.get(
+    "/scoring-versions",
+    response_model=list[ScoringVersionRead],
+    summary="Inspect historical and active 5-axis scoring weight versions",
+)
+def list_scoring_versions(
+    session: Annotated[Session, Depends(get_db_session)],
+    current_user: Annotated[User, Depends(require_permissions("practices:read"))],
+) -> list[ScoringVersionRead]:
+    scoring_calibration.ensure_active_scoring_version(session)
+    rows = session.scalars(
+        select(ScoringWeightVersion).order_by(ScoringWeightVersion.created_at.desc())
+    ).all()
+    return [ScoringVersionRead.model_validate(r, from_attributes=True) for r in rows]
+
+
+@router.post(
+    "/scoring-versions/calibrate",
+    response_model=ScoringVersionRead,
+    summary="Calibrate scoring weights from outreach & verification feedback outcomes",
+)
+def calibrate_scoring_versions(
+    session: Annotated[Session, Depends(get_db_session)],
+    current_user: Annotated[User, Depends(require_permissions("outbound:admin"))],
+    min_feedback_samples: int = Query(default=5, ge=1, le=100),
+) -> ScoringVersionRead:
+    ver = scoring_calibration.calibrate_scoring_weights(
+        session, min_feedback_samples=min_feedback_samples
+    )
+    return ScoringVersionRead.model_validate(ver, from_attributes=True)
+
+
+@router.post(
+    "/scoring-versions/rollback",
+    response_model=ScoringVersionRead,
+    summary="Rollback active 5-axis scoring weights to an earlier version",
+)
+def rollback_scoring_versions(
+    payload: VersionRollbackRequest,
+    session: Annotated[Session, Depends(get_db_session)],
+    current_user: Annotated[User, Depends(require_permissions("outbound:admin"))],
+) -> ScoringVersionRead:
+    ver = scoring_calibration.rollback_scoring_version(session, payload.version_tag)
+    if not ver:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Scoring version '{payload.version_tag}' not found.",
+        )
+    return ScoringVersionRead.model_validate(ver, from_attributes=True)
 

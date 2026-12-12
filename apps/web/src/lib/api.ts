@@ -1,3 +1,15 @@
+export type PhoneType =
+  | "verified_direct"
+  | "likely_direct"
+  | "main_reception"
+  | "shared_reception"
+  | "centralized_scheduling"
+  | "likely_ivr"
+  | "toll_free"
+  | "fax"
+  | "unknown"
+  | "direct_local";
+
 export interface Practice {
   id: string;
   name: string;
@@ -6,12 +18,21 @@ export interface Practice {
   legal_name?: string | null;
   website_url?: string | null;
   primary_phone?: string | null;
-  phone_type?: "direct_local" | "toll_free" | "likely_ivr" | "unknown";
+  phone_type?: PhoneType;
+  phone_confidence?: number | null;
   phone_type_note?: string | null;
+  npi_status?: "verified" | "not_found" | "lookup_failed" | "partially_enriched" | null;
   enumeration_date?: string | null;
+  provider_npi_enumeration_date?: string | null;
+  organization_npi_enumeration_date?: string | null;
+  confirmed_opening_date?: string | null;
+  estimated_opening_period?: string | null;
+  recency_confidence?: "confirmed" | "estimated" | "unknown" | null;
   domain_registered_date?: string | null;
   domain_age_days?: number | null;
   is_newly_opened?: boolean;
+  ownership_type?: string | null;
+  ownership_note?: string | null;
   priority_reasons?: string[];
   primary_email?: string | null;
   emails?: string[];
@@ -25,7 +46,9 @@ export interface Practice {
   specialty?: string;
   state?: string;
   city?: string;
-  npi?: string;
+  npi?: string | null;
+  enrichment_status?: "verified" | "not_found" | "lookup_failed" | "partially_enriched";
+  enrichment_error?: string | null;
   created_at?: string;
   updated_at?: string;
   provider_count?: number;
@@ -41,9 +64,33 @@ export interface Practice {
   location_count?: number;
   employee_count?: number;
   lead_score?: number;
+  verification_score?: number | null;
+  rcm_opportunity_score?: number | null;
+  identity_confidence?: number | null;
+  business_existence_confidence?: number | null;
+  contact_accuracy_confidence?: number | null;
+  practice_independence_confidence?: number | null;
+  scoring_version?: string | null;
+  score_explanations?: Record<string, string[]>;
+  rcm_signals?: {
+    billing_coding_hiring?: boolean;
+    front_desk_hiring?: boolean;
+    prior_auth_mentions?: boolean;
+    accepted_insurances?: string[];
+    hiring_evidence?: string[];
+    new_provider_announcements?: string[];
+    expansion_signals?: string[];
+  };
+  activity_signals?: string[];
+  source_reliability_score?: number | null;
+  service_recommendations?: string[];
+  field_evidence?: Record<string, any>;
+  data_quality_issues?: Array<Record<string, any>>;
+  is_demo_data?: boolean;
   tier?: "TIER_1_ENTERPRISE" | "TIER_2_HIGH_VALUE" | "TIER_3_QUALIFIED" | "TIER_4_UNVERIFIED";
   google_rating?: number | null;
   google_reviews_count?: number | null;
+  review_status?: "known" | "verified_zero" | "unknown" | string | null;
   google_maps_url?: string;
   business_status?: string | null;
   accepting_new_patients?: boolean | null;
@@ -111,6 +158,9 @@ export interface LeadScoreBreakdown {
   tech_score: number;
   reachability_score: number;
   verification_score: number;
+  rcm_opportunity_score?: number;
+  ownership_type?: string | null;
+  service_recommendations?: string[];
   breakdown: {
     scale: { score: number; max: number; details: string };
     tech: { score: number; max: number; details: string };
@@ -137,6 +187,9 @@ export interface PracticeEnrichment {
   tech_score: number;
   reachability_score: number;
   verification_score: number;
+  rcm_opportunity_score?: number;
+  ownership_type?: string | null;
+  service_recommendations?: string[];
   rationale: string[];
   sales_brief: SalesBrief;
   website_intelligence?: {
@@ -199,309 +252,148 @@ export function safeExternalHref(rawUrl?: string | null): string | undefined {
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "/api/v1";
 
+export interface AuthUser {
+  id: string;
+  email: string;
+  is_active: boolean;
+  mfa_enabled: boolean;
+  roles: string[];
+  permissions: string[];
+  last_login_at?: string | null;
+}
+
+export interface AuthStatus {
+  initialized: boolean;
+  standalone_mode: boolean;
+}
+
+async function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const url = path.startsWith("http") ? path : `${API_BASE}${path}`;
+  return fetch(url, {
+    ...init,
+    credentials: "include",
+    headers: {
+      Accept: "application/json",
+      ...(init.headers || {}),
+    },
+  });
+}
+
+export async function fetchAuthStatus(): Promise<AuthStatus> {
+  const res = await apiFetch("/auth/status", { cache: "no-store" });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, "Failed to read auth status"));
+  }
+  return res.json();
+}
+
+export async function fetchCurrentUser(): Promise<AuthUser | null> {
+  const res = await apiFetch("/auth/me", { cache: "no-store" });
+  if (res.status === 401 || res.status === 403) {
+    return null;
+  }
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, "Failed to verify session"));
+  }
+  return res.json();
+}
+
+export async function loginUser(email: string, password: string): Promise<AuthUser> {
+  const res = await apiFetch("/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password }),
+  });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, "Sign in failed"));
+  }
+  const data = await res.json();
+  return data.user;
+}
+
+export async function bootstrapAdmin(email: string, password: string): Promise<AuthUser> {
+  const res = await apiFetch("/auth/bootstrap", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password }),
+  });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, "Administrator setup failed"));
+  }
+  const data = await res.json();
+  return data.user;
+}
+
+export async function logoutUser(): Promise<void> {
+  await apiFetch("/auth/logout", { method: "POST" });
+}
+
 export function normalizePractice(p: any): Practice {
   return {
     id: p.id || `p_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-    name: p.name || p.practice_name || "Healthcare Medical Group",
+    name: p.name || p.practice_name || p.facility_name || "Unnamed Practice",
+    facility_name: p.facility_name ?? null,
+    provider_name: p.provider_name ?? null,
     legal_name: p.legal_name || p.legal_business_name || null,
     website_url: p.website_url || null,
-    primary_phone: p.primary_phone || p.main_phone || "(555) 234-5678",
-    primary_email: p.primary_email || p.business_email || null,
+    primary_phone: p.primary_phone ?? p.main_phone ?? p.phone ?? null,
+    phone_type: p.phone_type || "unknown",
+    phone_confidence: p.phone_confidence ?? null,
+    phone_type_note: p.phone_type_note ?? null,
+    npi_status: p.npi_status ?? null,
+    enumeration_date: p.enumeration_date ?? null,
+    provider_npi_enumeration_date: p.provider_npi_enumeration_date ?? null,
+    organization_npi_enumeration_date: p.organization_npi_enumeration_date ?? null,
+    confirmed_opening_date: p.confirmed_opening_date ?? null,
+    estimated_opening_period: p.estimated_opening_period ?? null,
+    recency_confidence: p.recency_confidence ?? null,
+    domain_registered_date: p.domain_registered_date ?? null,
+    domain_age_days: p.domain_age_days ?? null,
+    is_newly_opened: p.is_newly_opened ?? false,
+    ownership_type: p.ownership_type ?? null,
+    ownership_note: p.ownership_note ?? null,
+    priority_reasons: Array.isArray(p.priority_reasons) ? p.priority_reasons : undefined,
+    primary_email: p.primary_email ?? p.business_email ?? p.email ?? null,
+    emails: Array.isArray(p.emails) ? p.emails : undefined,
     status: p.status || "active",
-    verification_status: p.verification_status || "verified",
-    specialty: p.specialty || p.organization_type || "Primary Care / Multispecialty",
-    state: p.state || "IL",
-    city: p.city || "Chicago",
-    npi: p.npi || "1098472910",
-    created_at: p.created_at || new Date().toISOString(),
-    updated_at: p.updated_at || new Date().toISOString(),
-    provider_count: p.provider_count ?? 6,
-    location_count: p.location_count ?? 2,
-    employee_count: p.employee_count ?? 15,
-    lead_score: p.lead_score ?? (p.tier === "TIER_1_ENTERPRISE" ? 90 : 78),
-    tier: p.tier || "TIER_2_HIGH_VALUE",
-    google_rating: p.google_rating ?? 4.8,
-    google_reviews_count: p.google_reviews_count ?? 85,
-    google_maps_url: p.google_maps_url || `https://maps.google.com/?q=${encodeURIComponent(p.name || "Clinic")}`,
-    social_profiles: p.social_profiles || {
-      linkedin: `https://linkedin.com/company/${(p.name || "clinic").toLowerCase().replace(/[^a-z0-9]/g, "")}`,
-      facebook: `https://facebook.com/${(p.name || "clinic").toLowerCase().replace(/[^a-z0-9]/g, "")}`,
-    },
-    clinical_directories: p.clinical_directories || {
-      doximity_url: `https://www.doximity.com/clinic/${(p.name || "clinic").toLowerCase().replace(/[^a-z0-9]/g, "-")}`,
-      healthgrades_url: `https://www.healthgrades.com/group-directory/${(p.state || "il").toLowerCase()}/${(p.city || "chicago").toLowerCase()}`,
-    },
-    ai_verification: p.ai_verification || {
-      confidence: 96.5,
-      match_status: "VERIFIED_HIGH_CONFIDENCE",
-      discrepancies_count: 0,
-      reasoning: "Matched CMS NPPES, Google Maps, and domain details.",
-    },
-    sources_scraped: p.sources_scraped || [
-      "CMS NPPES NPI Registry",
-      "Google Maps Places",
-      "Practice Website",
-      "Bing Search",
-      "Doximity",
-      "LinkedIn",
-    ],
-    detected_technologies: p.detected_technologies || {
-      ehr: ["Epic Systems"],
-      patient_portal: ["MyChart"],
-      online_scheduling: ["Zocdoc Enterprise"],
-    },
+    verification_status: p.verification_status || "unverified",
+    outreach_status: p.outreach_status || "new",
+    specialty: p.specialty || p.organization_type || undefined,
+    state: p.state || undefined,
+    city: p.city || undefined,
+    npi: p.npi ?? null,
+    created_at: p.created_at ?? undefined,
+    updated_at: p.updated_at ?? undefined,
+    provider_count: p.provider_count ?? p.users_count ?? undefined,
+    users_count: p.users_count ?? p.provider_count ?? undefined,
+    location_count: p.location_count ?? undefined,
+    employee_count: p.employee_count ?? undefined,
+    lead_score: p.lead_score ?? undefined,
+    verification_score: p.verification_score ?? null,
+    rcm_opportunity_score: p.rcm_opportunity_score ?? null,
+    source_reliability_score: p.source_reliability_score ?? null,
+    service_recommendations: Array.isArray(p.service_recommendations) ? p.service_recommendations : undefined,
+    field_evidence: p.field_evidence ?? undefined,
+    data_quality_issues: Array.isArray(p.data_quality_issues) ? p.data_quality_issues : undefined,
+    is_demo_data: Boolean(p.is_demo_data),
+    tier: p.tier ?? undefined,
+    google_rating: p.google_rating ?? p.rating ?? null,
+    google_reviews_count: p.google_reviews_count ?? p.reviews_count ?? null,
+    review_status: p.review_status ?? null,
+    google_maps_url: p.google_maps_url ?? undefined,
+    social_profiles: p.social_profiles ?? undefined,
+    clinical_directories: p.clinical_directories ?? undefined,
+    ai_verification: p.ai_verification ?? undefined,
+    sources_scraped: Array.isArray(p.sources_scraped) ? p.sources_scraped : undefined,
+    detected_technologies: p.detected_technologies ?? undefined,
   };
 }
 
-export const FALLBACK_PRACTICES: Practice[] = [
-  {
-    id: "a1000000-0000-0000-0000-000000000001",
-    name: "Beacon Health Physicians",
-    legal_name: "Beacon Health Physicians Medical Group PC",
-    specialty: "Primary Care / Internal Medicine",
-    state: "CA",
-    city: "San Francisco",
-    npi: "1098765432",
-    website_url: "https://www.beaconhealth.example.org",
-    primary_phone: "(415) 555-0192",
-    primary_email: "contact@beaconhealth.example.org",
-    status: "active",
-    verification_status: "verified",
-    provider_count: 14,
-    location_count: 3,
-    employee_count: 35,
-    lead_score: 92,
-    tier: "TIER_1_ENTERPRISE",
-    google_rating: 4.9,
-    google_reviews_count: 184,
-    google_maps_url: "https://maps.google.com/?q=Beacon+Health+Physicians+San+Francisco",
-    detected_technologies: {
-      ehr: ["Epic Systems"],
-      patient_portal: ["MyChart"],
-      online_scheduling: ["Zocdoc Enterprise"],
-      telehealth: ["Epic Telehealth"],
-      billing: ["Epic Resolute"],
-    },
-    updated_at: new Date(Date.now() - 3600000 * 2).toISOString(),
-  },
-  {
-    id: "a1000000-0000-0000-0000-000000000002",
-    name: "Summit Cardiovascular Specialists",
-    legal_name: "Summit Cardio Care Associates LLC",
-    specialty: "Cardiology",
-    state: "IL",
-    city: "Chicago",
-    npi: "1284759301",
-    website_url: "https://www.summitcardio.example.com",
-    primary_phone: "(312) 555-0144",
-    primary_email: "referrals@summitcardio.example.com",
-    status: "active",
-    verification_status: "verified",
-    provider_count: 8,
-    location_count: 2,
-    employee_count: 18,
-    lead_score: 84,
-    tier: "TIER_2_HIGH_VALUE",
-    google_rating: 4.8,
-    google_reviews_count: 92,
-    google_maps_url: "https://maps.google.com/?q=Summit+Cardiovascular+Specialists+Chicago",
-    detected_technologies: {
-      ehr: ["AthenaHealth"],
-      patient_portal: ["AthenaPatient"],
-      online_scheduling: ["AthenaClarity"],
-      billing: ["AthenaCollector"],
-    },
-    updated_at: new Date(Date.now() - 3600000 * 12).toISOString(),
-  },
-  {
-    id: "a1000000-0000-0000-0000-000000000003",
-    name: "Metro Orthopedic & Sports Medicine",
-    legal_name: "Metropolitan Bone & Joint Center LLC",
-    specialty: "Orthopedic Surgery",
-    state: "NY",
-    city: "New York",
-    npi: "1928374650",
-    website_url: "https://www.metroortho.example.com",
-    primary_phone: "(212) 555-0188",
-    primary_email: "info@metroortho.example.com",
-    status: "active",
-    verification_status: "verified",
-    provider_count: 6,
-    location_count: 1,
-    employee_count: 12,
-    lead_score: 76,
-    tier: "TIER_2_HIGH_VALUE",
-    google_rating: 4.7,
-    google_reviews_count: 68,
-    google_maps_url: "https://maps.google.com/?q=Metro+Orthopedic+New+York",
-    detected_technologies: {
-      ehr: ["NextGen Healthcare"],
-      online_scheduling: ["NexHealth"],
-      billing: ["NextGen RCM"],
-    },
-    updated_at: new Date(Date.now() - 3600000 * 24).toISOString(),
-  },
-  {
-    id: "a1000000-0000-0000-0000-000000000004",
-    name: "Pinecrest Family Care Center",
-    legal_name: "Pinecrest Primary Care Associates",
-    specialty: "Family Medicine",
-    state: "TX",
-    city: "Austin",
-    npi: "1483920194",
-    website_url: "https://www.pinecrestcare.example.com",
-    primary_phone: "(512) 555-0120",
-    primary_email: "frontdesk@pinecrestcare.example.com",
-    status: "active",
-    verification_status: "in_review",
-    provider_count: 3,
-    location_count: 1,
-    employee_count: 7,
-    lead_score: 58,
-    tier: "TIER_3_QUALIFIED",
-    google_rating: 4.4,
-    google_reviews_count: 31,
-    google_maps_url: "https://maps.google.com/?q=Pinecrest+Family+Care+Austin",
-    detected_technologies: {
-      ehr: ["eClinicalWorks"],
-      patient_portal: ["Healow"],
-    },
-    updated_at: new Date(Date.now() - 3600000 * 48).toISOString(),
-  },
-  {
-    id: "a1000000-0000-0000-0000-000000000005",
-    name: "Oakridge Dermatology & Skin Surgery",
-    legal_name: "Oakridge Derm Surgery PLLC",
-    specialty: "Dermatology",
-    state: "FL",
-    city: "Miami",
-    npi: "1859302847",
-    website_url: "https://www.oakridgederm.example.com",
-    primary_phone: "(305) 555-0177",
-    primary_email: "appointments@oakridgederm.example.com",
-    status: "active",
-    verification_status: "unverified",
-    provider_count: 2,
-    location_count: 1,
-    employee_count: 4,
-    lead_score: 42,
-    tier: "TIER_4_UNVERIFIED",
-    google_rating: 4.2,
-    google_reviews_count: 19,
-    google_maps_url: "https://maps.google.com/?q=Oakridge+Dermatology+Miami",
-    detected_technologies: {
-      ehr: ["Modernizing Medicine (ModMed)"],
-    },
-    updated_at: new Date(Date.now() - 3600000 * 72).toISOString(),
-  },
-  {
-    id: "a1000000-0000-0000-0000-000000000006",
-    name: "Pacific Coast Pediatric Care",
-    legal_name: "Pacific Coast Pediatrics Inc",
-    specialty: "Pediatrics",
-    state: "CA",
-    city: "San Diego",
-    npi: "1678901234",
-    website_url: "https://www.pacificpediatrics.example.com",
-    primary_phone: "(619) 555-0133",
-    primary_email: "care@pacificpediatrics.example.com",
-    status: "active",
-    verification_status: "verified",
-    provider_count: 7,
-    location_count: 2,
-    employee_count: 15,
-    lead_score: 81,
-    tier: "TIER_2_HIGH_VALUE",
-    google_rating: 4.9,
-    google_reviews_count: 112,
-    google_maps_url: "https://maps.google.com/?q=Pacific+Coast+Pediatrics+San+Diego",
-    detected_technologies: {
-      ehr: ["Epic Systems"],
-      patient_portal: ["MyChart"],
-      online_scheduling: ["Klara"],
-    },
-    updated_at: new Date(Date.now() - 3600000 * 5).toISOString(),
-  },
-];
+export const FALLBACK_PRACTICES: Practice[] = [];
 
-export const INITIAL_TASKS: ExtractionTask[] = [
-  {
-    id: "task_01j8m49z2q",
-    name: "Cardiology in Illinois (CMS & EHR)",
-    category: "Cardiology",
-    location: "IL, United States",
-    limit: 25,
-    status: "completed",
-    records_extracted: 8,
-    duration_sec: 1.4,
-    created_at: new Date(Date.now() - 3600000 * 3).toISOString(),
-    enrichments: ["NPI Registry", "EHR Detection", "AI Scoring"],
-  },
-  {
-    id: "task_01j8m11a8k",
-    name: "Primary Care & Internal Med (California)",
-    category: "Primary Care",
-    location: "CA, United States",
-    limit: 50,
-    status: "completed",
-    records_extracted: 14,
-    duration_sec: 2.1,
-    created_at: new Date(Date.now() - 3600000 * 24).toISOString(),
-    enrichments: ["NPI Registry", "EHR Detection", "Contact Discovery"],
-  },
-  {
-    id: "task_01j8kx77bb",
-    name: "Orthopedic Surgery Groups (New York)",
-    category: "Orthopedics",
-    location: "NY, United States",
-    limit: 10,
-    status: "completed",
-    records_extracted: 6,
-    duration_sec: 0.9,
-    created_at: new Date(Date.now() - 3600000 * 48).toISOString(),
-    enrichments: ["NPI Registry", "AI Scoring"],
-  },
-];
+export const INITIAL_TASKS: ExtractionTask[] = [];
 
-export const INITIAL_AUTOMATIONS: ScheduledScraper[] = [
-  {
-    id: "sched_01",
-    name: "Weekly Illinois Cardiology Monitor",
-    category: "Cardiology",
-    state: "IL",
-    frequency: "weekly",
-    destination: "webhook",
-    webhook_url: "https://hooks.zapier.com/hooks/catch/198273/b4982a",
-    is_active: true,
-    next_run: "In 3 days (Monday 08:00 AM)",
-    last_run: "3 days ago",
-    leads_collected: 42,
-  },
-  {
-    id: "sched_02",
-    name: "Daily California Primary Care Sync",
-    category: "Primary Care",
-    state: "CA",
-    frequency: "daily",
-    destination: "database",
-    is_active: true,
-    next_run: "Tomorrow at 06:00 AM",
-    last_run: "18 hours ago",
-    leads_collected: 88,
-  },
-  {
-    id: "sched_03",
-    name: "Monthly Texas Orthopedics Sweep",
-    category: "Orthopedics",
-    state: "TX",
-    frequency: "monthly",
-    destination: "email",
-    is_active: false,
-    next_run: "Paused",
-    last_run: "14 days ago",
-    leads_collected: 24,
-  },
-];
+export const INITIAL_AUTOMATIONS: ScheduledScraper[] = [];
 
 export async function fetchPractices(params?: {
   search?: string;
@@ -519,49 +411,18 @@ export async function fetchPractices(params?: {
   if (params?.limit) query.set("limit", params.limit.toString());
   if (params?.offset) query.set("offset", params.offset.toString());
 
-  try {
-    const res = await fetch(`${API_BASE}/entities/practices?${query.toString()}`, {
-      headers: { Accept: "application/json" },
-      cache: "no-store",
-    });
-    if (res.ok) {
-      const data = await res.json();
-      const rawList = data.items || data.results || (Array.isArray(data) ? data : []);
-      if (rawList.length > 0) {
-        return {
-          items: rawList.map(normalizePractice),
-          total: data.total ?? rawList.length,
-        };
-      }
-    }
-  } catch {
-    // API server offline or fallback
+  const res = await apiFetch(`/entities/practices?${query.toString()}`, {
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, "Failed to load practices"));
   }
-
-  // Client-side filtering of fallback data
-  let items = [...FALLBACK_PRACTICES];
-  if (params?.search) {
-    const s = params.search.toLowerCase();
-    items = items.filter(
-      (p) =>
-        p.name.toLowerCase().includes(s) ||
-        p.legal_name?.toLowerCase().includes(s) ||
-        p.specialty?.toLowerCase().includes(s) ||
-        p.city?.toLowerCase().includes(s) ||
-        p.state?.toLowerCase().includes(s) ||
-        p.website_url?.toLowerCase().includes(s)
-    );
-  }
-  if (params?.specialty && params.specialty !== "ALL") {
-    items = items.filter((p) => p.specialty?.toLowerCase().includes(params.specialty!.toLowerCase()));
-  }
-  if (params?.state && params.state !== "ALL") {
-    items = items.filter((p) => p.state?.toUpperCase() === params.state!.toUpperCase());
-  }
-  if (params?.verification_status && params.verification_status !== "ALL") {
-    items = items.filter((p) => p.verification_status === params.verification_status);
-  }
-  return { items, total: items.length };
+  const data = await res.json();
+  const rawList = data.items || data.results || (Array.isArray(data) ? data : []);
+  return {
+    items: rawList.map(normalizePractice),
+    total: data.total ?? rawList.length,
+  };
 }
 
 const _UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -571,162 +432,152 @@ export async function fetchPracticeEnrichment(
   fallbackPractice?: Practice
 ): Promise<PracticeEnrichment> {
   if (_UUID_RE.test(practiceId)) {
-    try {
-      const res = await fetch(`${API_BASE}/research/scoring/${practiceId}`, {
-        headers: { Accept: "application/json" },
-      });
-      if (res.ok) {
+    const res = await apiFetch(`/research/scoring/${practiceId}`, {
+      cache: "no-store",
+    });
+    if (res.ok) {
       const data = await res.json();
       const leadScore = data.lead_score || {};
-      const scoreVal = data.score ?? leadScore.total_score ?? 82;
+      const scoreVal = data.score ?? leadScore.total_score ?? 0;
       return {
         practice_id: data.practice_id || practiceId,
-        practice_name: data.practice_name || fallbackPractice?.name || "Healthcare Practice",
+        practice_name: data.practice_name || fallbackPractice?.name || "Practice",
         score: scoreVal,
-        tier: data.tier ?? leadScore.tier ?? "TIER_1_ENTERPRISE",
-        scale_score: data.scale_score ?? leadScore.scale_score ?? 24,
-        tech_score: data.tech_score ?? leadScore.technology_score ?? 22,
-        reachability_score: data.reachability_score ?? leadScore.reachability_score ?? 20,
-        verification_score: data.verification_score ?? leadScore.verification_score ?? 18,
-        rationale: data.rationale ?? (leadScore.summary ? [leadScore.summary] : [
-          "High provider density with confirmed CMS NPPES listing.",
-          "Modern EHR infrastructure detected with portal connectivity.",
-        ]),
+        tier: data.tier ?? leadScore.tier ?? "TIER_4_UNVERIFIED",
+        scale_score: data.scale_score ?? leadScore.scale_score ?? 0,
+        tech_score: data.tech_score ?? leadScore.technology_score ?? 0,
+        reachability_score: data.reachability_score ?? leadScore.reachability_score ?? 0,
+        verification_score:
+          data.verification_score ??
+          leadScore.verification_reliability_score ??
+          leadScore.verification_score ??
+          0,
+        rcm_opportunity_score:
+          data.rcm_opportunity_score ??
+          leadScore.rcm_opportunity_score ??
+          fallbackPractice?.rcm_opportunity_score ??
+          undefined,
+        ownership_type:
+          data.ownership_type ??
+          leadScore.ownership_type ??
+          fallbackPractice?.ownership_type ??
+          null,
+        service_recommendations:
+          data.service_recommendations ??
+          leadScore.service_recommendations ??
+          fallbackPractice?.service_recommendations ??
+          [],
+        rationale:
+          data.rationale ??
+          (leadScore.summary ? [leadScore.summary] : []),
         sales_brief: data.sales_brief ?? {
-          angle: leadScore.recommended_angle || "Scheduling & EHR Integration",
-          pitch:
-            leadScore.summary ||
-            "Practice has an active patient portal; focus outreach on front-desk workflow and scheduling sync.",
-          target_persona: "Practice Administrator / Medical Director",
-          urgency: scoreVal >= 80 ? "HIGH" : "MEDIUM",
+          angle: leadScore.recommended_angle || "Direct outreach",
+          pitch: leadScore.summary || "",
+          target_persona: "Practice Administrator",
+          urgency: scoreVal >= 80 ? "HIGH" : scoreVal >= 60 ? "MEDIUM" : "STANDARD",
         },
-        website_intelligence: data.website_intelligence || {
-          has_patient_portal: true,
-          has_online_scheduling: true,
-          has_telehealth: true,
-          has_bill_pay: false,
-          ehr_system: "Epic Systems",
-        },
-        detected_technologies: data.detected_technologies || fallbackPractice?.detected_technologies || {
-          ehr: ["Epic Systems"],
-          patient_portal: ["MyChart"],
-        },
-        evidence_count: data.evidence_count ?? 6,
-        location_count: data.location_count ?? 2,
-        provider_count: data.provider_count ?? 8,
-        employee_count: data.employee_count ?? 20,
+        website_intelligence: data.website_intelligence ?? null,
+        detected_technologies:
+          data.detected_technologies || fallbackPractice?.detected_technologies || {},
+        evidence_count: data.evidence_count ?? 0,
+        location_count: data.location_count ?? fallbackPractice?.location_count ?? 1,
+        provider_count: data.provider_count ?? fallbackPractice?.provider_count ?? 0,
+        employee_count: data.employee_count ?? fallbackPractice?.employee_count ?? 0,
       };
-      }
-    } catch {
-      // Fallback simulation
+    }
+    if (!fallbackPractice) {
+      throw new Error(await extractApiError(res, "Failed to load practice scoring"));
     }
   }
 
-  const practice =
-    fallbackPractice ||
-    FALLBACK_PRACTICES.find((p) => p.id === practiceId) ||
-    FALLBACK_PRACTICES[0];
-  const score = practice.lead_score || 82;
+  if (!fallbackPractice) {
+    throw new Error("Practice enrichment requires an active backend record.");
+  }
+
+  const score = fallbackPractice.lead_score ?? 0;
   return {
-    practice_id: practice.id,
-    practice_name: practice.name,
-    score: score,
-    tier: practice.tier || "TIER_1_ENTERPRISE",
-    scale_score: Math.min(30, Math.round(score * 0.3)),
-    tech_score: Math.min(25, Math.round(score * 0.25)),
-    reachability_score: Math.min(25, Math.round(score * 0.25)),
-    verification_score: Math.min(20, Math.round(score * 0.2)),
-    rationale: [
-      `${practice.users_count || practice.provider_count || 1} clinicians / users listed`,
-      `Located in ${practice.city || "US"}${practice.state ? `, ${practice.state}` : ""}`,
-      ...(practice.google_rating
-        ? [`Google rating: ${practice.google_rating} (${practice.google_reviews_count || 0} reviews)`]
-        : []),
-      `EHR: ${practice.detected_technologies?.ehr?.join(", ") || "Not detected"}`,
-      `NPI: ${practice.npi || "Unmatched"}`,
-    ],
+    practice_id: fallbackPractice.id,
+    practice_name: fallbackPractice.name,
+    score,
+    tier: fallbackPractice.tier || "TIER_4_UNVERIFIED",
+    scale_score: 0,
+    tech_score: 0,
+    reachability_score: 0,
+    verification_score: fallbackPractice.verification_score ?? 0,
+    rcm_opportunity_score: fallbackPractice.rcm_opportunity_score ?? undefined,
+    ownership_type: fallbackPractice.ownership_type ?? null,
+    service_recommendations: fallbackPractice.service_recommendations ?? [],
+    rationale: fallbackPractice.priority_reasons ?? [],
     sales_brief: {
-      angle: practice.detected_technologies?.ehr?.length
-        ? `${practice.detected_technologies.ehr[0]} workflow integration`
-        : "Patient scheduling & intake",
-      pitch:
-        practice.ai_verification?.reasoning ||
-        "Verified practice profile. Direct phone and location confirmed.",
+      angle: fallbackPractice.detected_technologies?.ehr?.length
+        ? `${fallbackPractice.detected_technologies.ehr[0]} workflow fit`
+        : "Outreach qualification",
+      pitch: fallbackPractice.ai_verification?.reasoning || "",
       target_persona: "Practice Administrator",
       urgency: score >= 80 ? "HIGH" : score >= 60 ? "MEDIUM" : "STANDARD",
     },
-    website_intelligence: {
-      website_url: practice.website_url || undefined,
-      has_patient_portal: Boolean(practice.detected_technologies?.patient_portal?.length),
-      has_online_scheduling: Boolean(practice.detected_technologies?.online_scheduling?.length),
-      has_telehealth: Boolean(practice.detected_technologies?.telehealth?.length),
-      has_bill_pay: Boolean(practice.detected_technologies?.billing?.length),
-      ehr_system: practice.detected_technologies?.ehr?.[0] || null,
-      detected_technologies: practice.detected_technologies || {},
-    },
-    detected_technologies: practice.detected_technologies || {},
-    evidence_count: practice.sources_scraped?.length || 4,
-    location_count: practice.location_count || 1,
-    provider_count: practice.provider_count || 1,
-    employee_count: practice.employee_count || 5,
+    website_intelligence: fallbackPractice.website_url
+      ? {
+          website_url: fallbackPractice.website_url,
+          has_patient_portal: Boolean(fallbackPractice.detected_technologies?.patient_portal?.length),
+          has_online_scheduling: Boolean(fallbackPractice.booking_cta_found),
+          has_telehealth: Boolean(fallbackPractice.telehealth_available),
+          has_bill_pay: Boolean(fallbackPractice.detected_technologies?.billing?.length),
+          ehr_system: fallbackPractice.detected_technologies?.ehr?.[0] || null,
+          detected_technologies: fallbackPractice.detected_technologies || {},
+        }
+      : null,
+    detected_technologies: fallbackPractice.detected_technologies || {},
+    evidence_count: fallbackPractice.sources_scraped?.length || 0,
+    location_count: fallbackPractice.location_count ?? 1,
+    provider_count: fallbackPractice.provider_count ?? fallbackPractice.users_count ?? 0,
+    employee_count: fallbackPractice.employee_count ?? 0,
   };
 }
 
 export async function calculatePracticeScore(practiceId: string): Promise<LeadScoreBreakdown> {
-  if (_UUID_RE.test(practiceId)) {
-    try {
-      const res = await fetch(`${API_BASE}/research/scoring/${practiceId}`, {
-        method: "POST",
-        headers: { Accept: "application/json" },
-      });
-      if (res.ok) {
-      const data = await res.json();
-      return {
-        practice_id: practiceId,
-        total_score: data.total_score ?? 88,
-        tier: data.tier ?? "TIER_1_ENTERPRISE",
-        scale_score: data.scale_score ?? 28,
-        tech_score: data.tech_score ?? data.technology_score ?? 22,
-        reachability_score: data.reachability_score ?? 20,
-        verification_score: data.verification_score ?? 18,
-        breakdown: data.breakdown || {
-          scale: { score: data.scale_score ?? 28, max: 30, details: "Active providers and physical clinic sites" },
-          tech: { score: data.tech_score ?? data.technology_score ?? 22, max: 25, details: "EHR and portal adoption" },
-          reachability: { score: data.reachability_score ?? 20, max: 25, details: "Verified phone, email, and web contacts" },
-          verification: { score: data.verification_score ?? 18, max: 20, details: "CMS NPPES NPI Registry cross-reference" },
-        },
-        rationale: data.rationale ?? (data.summary ? [data.summary] : [
-          "Large enterprise scale with multi-site footprint",
-          "High-adoption digital front door with active portal",
-          "Verified against CMS NPPES Registry",
-        ]),
-        calculated_at: new Date().toISOString(),
-      };
-      }
-    } catch {
-      // Fallback simulation
-    }
+  if (!_UUID_RE.test(practiceId)) {
+    throw new Error("Save this practice as a database entity first to calculate persistent scoring.");
   }
-
+  const res = await apiFetch(`/research/scoring/${practiceId}`, {
+    method: "POST",
+  });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, "Score calculation failed"));
+  }
+  const data = await res.json();
+  const totalScore = data.total_score ?? 0;
   return {
     practice_id: practiceId,
-    total_score: 88,
-    tier: "TIER_1_ENTERPRISE",
-    scale_score: 28,
-    tech_score: 22,
-    reachability_score: 20,
-    verification_score: 18,
-    breakdown: {
-      scale: { score: 28, max: 30, details: "12 active providers and 3 locations" },
-      tech: { score: 22, max: 25, details: "Epic Systems EHR, MyChart patient portal, Zocdoc scheduling" },
-      reachability: { score: 20, max: 25, details: "Direct phone, corporate domain email, web form detected" },
-      verification: { score: 18, max: 20, details: "NPI-2 Organization Registry match with 98% confidence" },
+    total_score: totalScore,
+    tier: data.tier ?? "TIER_4_UNVERIFIED",
+    scale_score: data.scale_score ?? 0,
+    tech_score: data.tech_score ?? data.technology_score ?? 0,
+    reachability_score: data.reachability_score ?? 0,
+    verification_score:
+      data.verification_reliability_score ?? data.verification_score ?? 0,
+    rcm_opportunity_score: data.rcm_opportunity_score ?? undefined,
+    ownership_type: data.ownership_type ?? null,
+    service_recommendations: data.service_recommendations ?? [],
+    breakdown: data.breakdown || {
+      scale: { score: data.scale_score ?? 0, max: 30, details: "Recorded practice scale" },
+      tech: {
+        score: data.tech_score ?? data.technology_score ?? 0,
+        max: 25,
+        details: "Verified digital front door & EHR signals",
+      },
+      reachability: {
+        score: data.reachability_score ?? 0,
+        max: 25,
+        details: "Verified phone, email, and domain signals",
+      },
+      verification: {
+        score: data.verification_score ?? 0,
+        max: 20,
+        details: "CMS NPPES and source reliability check",
+      },
     },
-    rationale: [
-      "Large enterprise scale with multi-site footprint",
-      "High-adoption digital front door with active portal",
-      "Verified against CMS NPPES Registry",
-    ],
+    rationale: data.rationale ?? (data.summary ? [data.summary] : []),
     calculated_at: new Date().toISOString(),
   };
 }
@@ -746,112 +597,48 @@ export async function searchNPI(query: {
   if (query.state) payload.state = query.state.trim().toUpperCase();
   if (query.specialty) payload.specialty = query.specialty.trim();
 
-  try {
-    const res = await fetch(`${API_BASE}/research/npi/search`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      body: JSON.stringify(payload),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      const mappedResults: NPIRecord[] = (data.results || []).map((r: any) => {
-        const addresses = Array.isArray(r.addresses) ? r.addresses : [];
-        const loc =
-          addresses.find((a: any) => a?.address_purpose === "LOCATION") || addresses[0] || {};
-        const entityType =
-          String(r.entity_type || "").toLowerCase() === "individual" || !r.is_organization
-            ? "individual"
-            : "organization";
-        return {
-          npi: String(r.npi || ""),
-          entity_type: entityType,
-          name: r.display_name || r.organization_name || r.name || "Provider",
-          first_name: r.first_name ?? null,
-          last_name: r.last_name ?? null,
-          credential: r.credential ?? null,
-          primary_specialty: r.primary_specialty ?? null,
-          taxonomy_code: r.primary_taxonomy_code ?? r.taxonomy_code ?? null,
-          address_line1: loc.address_1 ?? r.address_line1 ?? null,
-          city: loc.city ?? r.city ?? null,
-          state: loc.state ?? r.state ?? null,
-          postal_code: loc.postal_code ? String(loc.postal_code).slice(0, 5) : r.postal_code ?? null,
-          phone: loc.telephone_number ?? r.phone ?? null,
-          status: r.status || "A",
-          match_confidence:
-            typeof r.local_match_confidence === "number"
-              ? Math.round(r.local_match_confidence * 100)
-              : r.match_confidence,
-        };
-      });
-      return {
-        results: mappedResults,
-        total_count: data.count ?? mappedResults.length,
-        cached: Boolean(data.cached),
-        source: "CMS NPPES NPI Registry v2.1",
-      };
-    }
-  } catch {
-    // Fallback mock search results
+  const res = await apiFetch("/research/npi/search", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, "NPI lookup failed"));
   }
-
-  const term = (query.search_term || query.npi || "Healthcare").toLowerCase();
-  const mockResults: NPIRecord[] = [
-    {
-      npi: "1098765432",
-      entity_type: "organization",
-      name: `${query.search_term || "Columbia Valley"} Medical Partners`,
-      primary_specialty: query.specialty || "Internal Medicine / Group Practice",
-      taxonomy_code: "193200000X",
-      address_line1: "742 Evergreen Terrace, Suite 300",
-      city: "Springfield",
-      state: query.state || "IL",
-      postal_code: "62704",
-      phone: "(555) 789-0123",
-      status: "A",
-      match_confidence: 96,
-    },
-    {
-      npi: "1184759302",
-      entity_type: "individual",
-      name: "Dr. Sarah Jenkins, MD",
-      first_name: "Sarah",
-      last_name: "Jenkins",
-      credential: "MD",
-      primary_specialty: "Cardiology",
-      taxonomy_code: "207RC0000X",
-      address_line1: "1200 Health Parkway",
-      city: "Chicago",
-      state: query.state || "IL",
-      postal_code: "60611",
-      phone: "(555) 890-1234",
-      status: "A",
-      match_confidence: 89,
-    },
-    {
-      npi: "1928374650",
-      entity_type: "organization",
-      name: "Great Lakes Orthopedic Institute",
-      primary_specialty: "Orthopedic Surgery",
-      taxonomy_code: "207X00000X",
-      address_line1: "450 Lakeshore Drive",
-      city: "Evanston",
-      state: query.state || "IL",
-      postal_code: "60201",
-      phone: "(555) 901-2345",
-      status: "A",
-      match_confidence: 85,
-    },
-  ];
-
+  const data = await res.json();
+  const mappedResults: NPIRecord[] = (data.results || []).map((r: any) => {
+    const addresses = Array.isArray(r.addresses) ? r.addresses : [];
+    const loc =
+      addresses.find((a: any) => a?.address_purpose === "LOCATION") || addresses[0] || {};
+    const entityType =
+      String(r.entity_type || "").toLowerCase() === "individual" || !r.is_organization
+        ? "individual"
+        : "organization";
+    return {
+      npi: String(r.npi || ""),
+      entity_type: entityType,
+      name: r.display_name || r.organization_name || r.name || "Provider",
+      first_name: r.first_name ?? null,
+      last_name: r.last_name ?? null,
+      credential: r.credential ?? null,
+      primary_specialty: r.primary_specialty ?? null,
+      taxonomy_code: r.primary_taxonomy_code ?? r.taxonomy_code ?? null,
+      address_line1: loc.address_1 ?? r.address_line1 ?? null,
+      city: loc.city ?? r.city ?? null,
+      state: loc.state ?? r.state ?? null,
+      postal_code: loc.postal_code ? String(loc.postal_code).slice(0, 5) : r.postal_code ?? null,
+      phone: loc.telephone_number ?? r.phone ?? null,
+      status: r.status || "A",
+      match_confidence:
+        typeof r.local_match_confidence === "number"
+          ? Math.round(r.local_match_confidence * 100)
+          : r.match_confidence,
+    };
+  });
   return {
-    results: mockResults.filter((r) =>
-      r.name.toLowerCase().includes(term) || r.npi.includes(term) || term === "healthcare"
-    ),
-    total_count: 3,
-    cached: false,
+    results: mappedResults,
+    total_count: data.count ?? mappedResults.length,
+    cached: Boolean(data.cached),
     source: "CMS NPPES NPI Registry v2.1",
   };
 }
@@ -863,105 +650,65 @@ export async function importNPIRecord(payload: {
   auto_create_location?: boolean;
   auto_create_practice?: boolean;
 }): Promise<{ message: string; npi: string; practice_id?: string; provider_id?: string }> {
-  try {
-    const res = await fetch(`${API_BASE}/research/npi/import`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      body: JSON.stringify({
-        npi: payload.npi,
-        practice_id: payload.practice_id || null,
-        auto_affiliate: payload.auto_affiliate ?? true,
-      }),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      return {
-        message: data.message,
-        npi: data.npi,
-        practice_id: data.entity_type === "practice" ? data.entity_id : undefined,
-        provider_id: data.entity_type === "provider" ? data.entity_id : undefined,
-      };
-    }
-  } catch {
-    // Simulation
+  const res = await apiFetch("/research/npi/import", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      npi: payload.npi,
+      practice_id: payload.practice_id || null,
+      auto_affiliate: payload.auto_affiliate ?? true,
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, "NPI import failed"));
   }
-
+  const data = await res.json();
   return {
-    message: `Successfully imported NPI ${payload.npi} into local clinical database.`,
-    npi: payload.npi,
-    practice_id: "a1000000-0000-0000-0000-000000000099",
+    message: data.message,
+    npi: data.npi,
+    practice_id: data.entity_type === "practice" ? data.entity_id : undefined,
+    provider_id: data.entity_type === "provider" ? data.entity_id : undefined,
   };
 }
 
 export async function batchEnrichNPIs(npis: string[]): Promise<Practice[]> {
-  try {
-    const res = await fetch(`${API_BASE}/research/npi/batch-enrich`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      body: JSON.stringify({ npis, enrich_ehr: true, enrich_ai_score: true }),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      return (data.items || []).map((item: any, i: number) => ({
-        id: `batch_${Date.now()}_${i}`,
-        name: item.name,
-        specialty: item.specialty || "Multispecialty Care",
-        state: item.state || "IL",
-        city: item.city || "Chicago",
-        npi: item.npi,
-        primary_phone: "(555) 321-0199",
-        primary_email: `contact@group${item.npi.slice(-4)}.example.org`,
-        website_url: `https://www.group${item.npi.slice(-4)}.example.org`,
-        status: "active",
-        verification_status: "verified",
-        provider_count: 5 + (i % 6),
-        location_count: 1 + (i % 3),
-        lead_score: item.lead_score || 80,
-        tier: item.tier || "TIER_2_HIGH_VALUE",
-        google_rating: 4.7,
-        google_reviews_count: 45 + i * 12,
-        detected_technologies: {
-          ehr: item.ehr_detected || ["Epic Systems"],
-          patient_portal: ["MyChart"],
-        },
-      }));
-    }
-  } catch {
-    // Fallback simulation
-  }
-
-  return npis.map((rawNpi, i) => {
-    const n = rawNpi.trim();
-    return {
-      id: `batch_${Date.now()}_${i}`,
-      name: `Healthcare Clinical Group #${n.slice(-4)}`,
-      specialty: i % 2 === 0 ? "Cardiology" : "Family Medicine",
-      state: i % 2 === 0 ? "IL" : "CA",
-      city: i % 2 === 0 ? "Chicago" : "Los Angeles",
-      npi: n,
-      primary_phone: "(555) 888-0199",
-      primary_email: `referrals@npi${n}.example.com`,
-      website_url: `https://www.healthpartners${n.slice(-4)}.example.org`,
-      status: "active",
-      verification_status: "verified",
-      provider_count: 6,
-      location_count: 2,
-      lead_score: 82,
-      tier: "TIER_2_HIGH_VALUE",
-      google_rating: 4.8,
-      google_reviews_count: 64,
-      detected_technologies: {
-        ehr: ["AthenaHealth"],
-        patient_portal: ["AthenaPatient"],
-      },
-    };
+  const res = await apiFetch("/research/npi/batch-enrich", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ npis, enrich_ehr: true, enrich_ai_score: true }),
   });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, "Batch NPI enrichment failed"));
+  }
+  const data = await res.json();
+  return (data.items || []).map((item: any, i: number) => ({
+    id: `batch_${item.npi || i}_${Date.now()}`,
+    name: item.name || `NPI ${item.npi}`,
+    specialty: item.specialty ?? undefined,
+    state: item.state ?? undefined,
+    city: item.city ?? undefined,
+    npi: item.npi,
+    enrichment_status: item.enrichment_status ?? "lookup_failed",
+    enrichment_error: item.error_detail ?? null,
+    enumeration_date: item.enumeration_date ?? null,
+    status: "active",
+    verification_status:
+      item.enrichment_status === "verified"
+        ? "verified"
+        : item.enrichment_status === "partially_enriched"
+          ? "in_review"
+          : "unverified",
+    lead_score: item.lead_score ?? undefined,
+    verification_score: item.verification_score ?? null,
+    rcm_opportunity_score: item.rcm_opportunity_score ?? null,
+    service_recommendations: Array.isArray(item.service_recommendations)
+      ? item.service_recommendations
+      : [],
+    tier: item.tier ?? undefined,
+    detected_technologies: {
+      ehr: Array.isArray(item.ehr_detected) ? item.ehr_detected : [],
+    },
+  }));
 }
 
 export async function syncLeadToCRM(payload: {
@@ -971,28 +718,15 @@ export async function syncLeadToCRM(payload: {
   deal_notes?: string;
   webhook_url?: string;
 }): Promise<{ status: string; destination: string; crm_record_id: string }> {
-  try {
-    const res = await fetch(`${API_BASE}/research/crm-sync`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      body: JSON.stringify(payload),
-    });
-    if (res.ok) {
-      return await res.json();
-    }
-  } catch {
-    // Fallback simulation
+  const res = await apiFetch("/research/crm-sync", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, "CRM sync failed"));
   }
-
-  const prefix = payload.destination === "hubspot" ? "HS" : payload.destination === "salesforce" ? "SF" : "WH";
-  return {
-    status: "success",
-    destination: payload.destination,
-    crm_record_id: `${prefix}-${Math.floor(100000 + Math.random() * 900000)}`,
-  };
+  return res.json();
 }
 
 export interface AICrossReferenceResult {
@@ -1064,6 +798,13 @@ export interface HostHealthItem {
   last_reason?: string | null;
 }
 
+export interface VaultEncryptionMeta {
+  exists: boolean;
+  version: number;
+  scheme: string;
+  key_id?: string | null;
+}
+
 export interface SecretsStatus {
   npi_registry_status: "live" | "unconfigured";
   npi_registry_url: string;
@@ -1075,6 +816,7 @@ export interface SecretsStatus {
   openai: KeySlotStatus;
   outbound_safety?: OutboundSafetySettings;
   host_health?: HostHealthItem[];
+  vault_encryption?: VaultEncryptionMeta;
 }
 
 export interface SaveSecretsPayload {
@@ -1130,27 +872,21 @@ export interface VerifySecretResponse {
 }
 
 export async function fetchSecretsStatus(): Promise<SecretsStatus> {
-  const res = await fetch(`${API_BASE}/research/secrets`, {
-    headers: { Accept: "application/json" },
-    cache: "no-store",
-  });
+  const res = await apiFetch("/research/secrets", { cache: "no-store" });
   if (!res.ok) {
-    throw new Error(`Failed to fetch secrets status (${res.status})`);
+    throw new Error(await extractApiError(res, "Failed to fetch secrets status"));
   }
   return res.json();
 }
 
 export async function savePrivateSecrets(payload: SaveSecretsPayload): Promise<SecretsStatus> {
-  const res = await fetch(`${API_BASE}/research/secrets`, {
+  const res = await apiFetch("/research/secrets", {
     method: "PUT",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json",
-    },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    throw new Error(`Failed to store API keys (${res.status})`);
+    throw new Error(await extractApiError(res, "Failed to store API keys"));
   }
   return res.json();
 }
@@ -1161,68 +897,77 @@ export async function verifyProviderSecret(payload: {
   model?: string;
   base_url?: string;
 }): Promise<VerifySecretResponse> {
-  const res = await fetch(`${API_BASE}/research/secrets/verify`, {
+  const res = await apiFetch("/research/secrets/verify", {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json",
-    },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    throw new Error(`Verification request failed (${res.status})`);
+    throw new Error(await extractApiError(res, "Verification request failed"));
+  }
+  return res.json();
+}
+
+export async function exportVaultRecovery(
+  recovery_passphrase: string
+): Promise<{ bundle: Record<string, unknown>; key_id: string }> {
+  const res = await apiFetch("/research/secrets/recovery/export", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ recovery_passphrase }),
+  });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, "Vault recovery export failed"));
+  }
+  return res.json();
+}
+
+export async function restoreVaultRecovery(
+  bundle: Record<string, unknown>,
+  recovery_passphrase: string
+): Promise<{ restored: boolean; key_id: string }> {
+  const res = await apiFetch("/research/secrets/recovery/restore", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ bundle, recovery_passphrase }),
+  });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, "Vault recovery restore failed"));
   }
   return res.json();
 }
 
 export async function resetOutboundCircuitBreakers(host?: string): Promise<SecretsStatus> {
   const qs = host ? `?host=${encodeURIComponent(host)}` : "";
-  const res = await fetch(`${API_BASE}/research/outbound/reset${qs}`, {
+  const res = await apiFetch(`/research/outbound/reset${qs}`, {
     method: "POST",
-    headers: { Accept: "application/json" },
   });
   if (!res.ok) {
-    throw new Error(`Failed to reset circuit breakers (${res.status})`);
+    throw new Error(await extractApiError(res, "Failed to reset circuit breakers"));
   }
   return res.json();
 }
 
 export async function deepInspectLeadSite(websiteUrl: string): Promise<DeepInspectResult> {
-  const res = await fetch(`${API_BASE}/research/deep-inspect`, {
+  const res = await apiFetch("/research/deep-inspect", {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json",
-    },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ website_url: websiteUrl }),
   });
   if (!res.ok) {
-    throw new Error(`Site inspection failed (${res.status})`);
+    throw new Error(await extractApiError(res, "Site inspection failed"));
   }
   return res.json();
 }
 
 export async function fetchIntegrationsStatus(): Promise<IntegrationsStatus> {
-  try {
-    const res = await fetch(`${API_BASE}/research/integrations/status`, {
-      headers: { Accept: "application/json" },
-      cache: "no-store",
-    });
-    if (res.ok) {
-      return await res.json();
-    }
-  } catch {
-    // Offline fallback
+  const res = await apiFetch("/research/integrations/status", {
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, "Failed to load integration status"));
   }
-  return {
-    npi_registry_status: "unconfigured",
-    npi_registry_url: "https://npiregistry.cms.hhs.gov/api/",
-    cms_npi_configured: false,
-    google_maps_configured: false,
-    gemini_configured: false,
-    openai_configured: false,
-    active_ai_model: "Rule-based check",
-  };
+  return res.json();
 }
 
 export async function crossReferenceLead(payload: {
@@ -1238,33 +983,15 @@ export async function crossReferenceLead(payload: {
   npi_taxonomy?: string;
   api_overrides?: RuntimeApiOverrides;
 }): Promise<AICrossReferenceResult> {
-  try {
-    const res = await fetch(`${API_BASE}/research/ai-cross-reference`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      body: JSON.stringify(payload),
-    });
-    if (res.ok) {
-      return await res.json();
-    }
-  } catch {
-    // Fallback simulation
+  const res = await apiFetch("/research/ai-cross-reference", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, "AI cross-reference failed"));
   }
-
-  return {
-    verification_confidence: 94.5,
-    match_status: "VERIFIED_HIGH_CONFIDENCE",
-    ai_reasoning: `Matched ${payload.practice_name} with CMS NPI ${payload.npi || "record"}.`,
-    discrepancies: [],
-    detected_ehr_tech: ["Epic Systems"],
-    detected_patient_portal: "Epic MyChart",
-    b2b_sales_angle: `Focus on patient intake and scheduling workflows for ${payload.state || "local"} offices.`,
-    llm_model_used: "Rule-based check",
-    computed_at: new Date().toISOString(),
-  };
+  return res.json();
 }
 
 export interface DiscoveryRequestPayload {
@@ -1280,11 +1007,12 @@ export interface DiscoveryRequestPayload {
   limit: number;
   all_available?: boolean;
   max_reviews?: number | null;
-  line_filter?: "any" | "direct_local" | "new_small_direct";
+  line_filter?: "any" | "verified_direct" | "likely_direct" | "direct_local" | "new_small_direct";
   exclude_chains?: boolean;
   excluded_brands?: string[];
   dedupe_shared_directors?: boolean;
   force_refresh?: boolean;
+  allow_demo_fallback?: boolean;
   sources: {
     npi: boolean;
     google_maps: boolean;
@@ -1311,6 +1039,8 @@ export interface DiscoveryResult {
   history_id?: string | null;
   duplicates_removed: number;
   emails_found: number;
+  strategy_version_tag?: string | null;
+  token_usage?: Record<string, any>;
   warnings?: string[];
   items: Practice[];
 }
@@ -1378,7 +1108,8 @@ function mapDiscoveredItem(item: any): Practice {
     state: item.state,
     city: item.city,
     postal_code: item.postal_code ?? null,
-    npi: item.npi,
+    npi: item.npi ?? null,
+    npi_status: item.npi_status ?? null,
     website_url: item.website_url ?? null,
     website_footprint: item.website_footprint ?? (item.website_url ? "full_site" : "none"),
     site_status: item.site_status ?? (item.website_url ? "unchecked" : "no_site"),
@@ -1389,17 +1120,28 @@ function mapDiscoveredItem(item: any): Practice {
     chain_matched: item.chain_matched ?? null,
     primary_phone: item.phone || item.primary_phone || null,
     phone_type: item.phone_type || "unknown",
+    phone_confidence: item.phone_confidence ?? null,
     phone_type_note: item.phone_type_note ?? null,
     enumeration_date: item.enumeration_date ?? null,
+    provider_npi_enumeration_date: item.provider_npi_enumeration_date ?? null,
+    organization_npi_enumeration_date: item.organization_npi_enumeration_date ?? null,
+    confirmed_opening_date: item.confirmed_opening_date ?? null,
+    estimated_opening_period: item.estimated_opening_period ?? null,
+    recency_confidence: item.recency_confidence ?? null,
     domain_registered_date: item.domain_registered_date ?? null,
     domain_age_days: item.domain_age_days ?? null,
     is_newly_opened: Boolean(item.is_newly_opened),
+    ownership_type: item.ownership_type ?? null,
+    ownership_note: item.ownership_note ?? null,
     priority_reasons: Array.isArray(item.priority_reasons) ? item.priority_reasons : [],
     primary_email: item.email ?? null,
     emails: Array.isArray(item.emails) ? item.emails : item.email ? [item.email] : [],
     email_mx_valid: item.email_mx_valid ?? null,
     status: item.business_status === "CLOSED_PERMANENTLY" ? "inactive" : "active",
-    verification_status: item.discrepancies_count === 0 ? "verified" : "in_review",
+    verification_status:
+      item.discrepancies_count === 0 && (item.verification_score ?? 0) >= 60
+        ? "verified"
+        : "in_review",
     outreach_status: "new",
     provider_count: item.users_count ?? 1,
     users_count: item.users_count ?? 1,
@@ -1407,11 +1149,31 @@ function mapDiscoveredItem(item: any): Practice {
     location_count: 1,
     employee_count: item.users_count ?? 1,
     lead_score: item.lead_score,
+    verification_score: item.verification_score ?? null,
+    rcm_opportunity_score: item.rcm_opportunity_score ?? null,
+    identity_confidence: item.identity_confidence ?? null,
+    business_existence_confidence: item.business_existence_confidence ?? null,
+    contact_accuracy_confidence: item.contact_accuracy_confidence ?? null,
+    practice_independence_confidence: item.practice_independence_confidence ?? null,
+    scoring_version: item.scoring_version ?? null,
+    score_explanations: item.score_explanations ?? {},
+    rcm_signals: item.rcm_signals ?? {},
+    activity_signals: Array.isArray(item.activity_signals) ? item.activity_signals : [],
+    source_reliability_score: item.source_reliability_score ?? null,
+    service_recommendations: Array.isArray(item.service_recommendations)
+      ? item.service_recommendations
+      : [],
+    field_evidence: item.field_evidence ?? undefined,
+    data_quality_issues: Array.isArray(item.data_quality_issues)
+      ? item.data_quality_issues
+      : [],
+    is_demo_data: Boolean(item.is_demo_data),
     tier: item.tier,
     google_rating: item.rating ?? null,
     google_reviews_count: item.reviews_count ?? null,
+    review_status: item.review_status ?? null,
     google_maps_url: item.google_maps_url ?? undefined,
-    business_status: item.business_status ?? "OPERATIONAL",
+    business_status: item.business_status ?? null,
     accepting_new_patients: item.accepting_new_patients ?? null,
     telehealth_available: Boolean(item.telehealth_available),
     social_profiles: {
@@ -1456,6 +1218,8 @@ function mapDiscoveryResponse(data: any): DiscoveryResult {
     history_id: data.history_id ?? null,
     duplicates_removed: data.duplicates_removed ?? 0,
     emails_found: data.emails_found ?? mapped.filter((m) => Boolean(m.primary_email)).length,
+    strategy_version_tag: data.strategy_version_tag ?? null,
+    token_usage: data.token_usage ?? {},
     warnings: Array.isArray(data.warnings) ? data.warnings : [],
     items: mapped,
   };
@@ -1482,12 +1246,9 @@ export async function discoverAllSourceLeads(
   payload: DiscoveryRequestPayload,
   options?: { signal?: AbortSignal }
 ): Promise<DiscoveryResult> {
-  const res = await fetch(`${API_BASE}/research/discover`, {
+  const res = await apiFetch("/research/discover", {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json",
-    },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
     signal: options?.signal,
   });
@@ -1508,7 +1269,7 @@ export async function discoverAllSourceLeadsStream(
   let streamExplicitError: Error | null = null;
 
   try {
-    const res = await fetch(`${API_BASE}/research/discover/stream`, {
+    const res = await apiFetch("/research/discover/stream", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -1611,100 +1372,56 @@ export async function deduplicateLeadsDoubleCheck(practices: Practice[]): Promis
   duplicates_removed: number;
   matched_rules: string[];
 }> {
-  try {
-    const res = await fetch(`${API_BASE}/research/deduplicate`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      body: JSON.stringify({
-        items: practices.map((p) => ({
-          ...p,
-          facility_name: p.facility_name || p.name,
-          phone: p.primary_phone,
-          email: p.primary_email,
-        })),
-      }),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      const restored: Practice[] = (data.items || []).map((row: any) => ({
-        ...row,
-        name: row.name || row.facility_name,
-        primary_phone: row.primary_phone ?? row.phone ?? null,
-        primary_email: row.primary_email ?? row.email ?? null,
-      }));
-      return {
-        items: restored,
-        duplicates_removed: data.duplicates_removed ?? 0,
-        matched_rules: data.matched_rules ?? [],
-      };
-    }
-  } catch {
-    // Fallback client-side double check
+  const res = await apiFetch("/research/deduplicate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      items: practices.map((p) => ({
+        ...p,
+        facility_name: p.facility_name || p.name,
+        phone: p.primary_phone,
+        email: p.primary_email,
+      })),
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, "Deduplication failed"));
   }
-
-  // Client-side double validation fallback (>= 2 independent signals)
-  const kept: Practice[] = [];
-  const matchedRules: string[] = [];
-  let removed = 0;
-
-  for (const cand of practices) {
-    let dup = false;
-    for (const ex of kept) {
-      const signals: string[] = [];
-      if (cand.npi && cand.npi !== "Unmatched" && ex.npi === cand.npi) signals.push("npi");
-      const phA = (ex.primary_phone || "").replace(/\D/g, "").slice(-10);
-      const phB = (cand.primary_phone || "").replace(/\D/g, "").slice(-10);
-      if (phA && phA.length >= 7 && phA === phB) signals.push("phone");
-      if (ex.name.trim().toLowerCase() === cand.name.trim().toLowerCase()) signals.push("name");
-      const adA = (ex.address || "").split(",")[0].trim().toLowerCase();
-      const adB = (cand.address || "").split(",")[0].trim().toLowerCase();
-      if (adA && adA === adB && (ex.postal_code || ex.city) === (cand.postal_code || cand.city)) {
-        signals.push("address");
-      }
-      if (signals.length >= 2) {
-        dup = true;
-        matchedRules.push(`${cand.name} (${signals.join("+")})`);
-        removed++;
-        break;
-      }
-    }
-    if (!dup) kept.push(cand);
-  }
-
-  return { items: kept, duplicates_removed: removed, matched_rules: matchedRules };
+  const data = await res.json();
+  const restored: Practice[] = (data.items || []).map((row: any) => ({
+    ...row,
+    name: row.name || row.facility_name,
+    primary_phone: row.primary_phone ?? row.phone ?? null,
+    primary_email: row.primary_email ?? row.email ?? null,
+  }));
+  return {
+    items: restored,
+    duplicates_removed: data.duplicates_removed ?? 0,
+    matched_rules: data.matched_rules ?? [],
+  };
 }
 
 export async function fetchSearchHistory(): Promise<SearchHistoryItem[]> {
-  try {
-    const res = await fetch(`${API_BASE}/research/history`, {
-      headers: { Accept: "application/json" },
-      cache: "no-store",
-    });
-    if (res.ok) {
-      return await res.json();
-    }
-  } catch {
-    // Offline fallback
+  const res = await apiFetch("/research/history", { cache: "no-store" });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, "Failed to load search history"));
   }
-  return [];
+  return res.json();
 }
 
 export async function loadHistoryRun(runId: string): Promise<DiscoveryResult> {
-  const res = await fetch(`${API_BASE}/research/history/${runId}`, {
-    headers: { Accept: "application/json" },
-    cache: "no-store",
-  });
+  const res = await apiFetch(`/research/history/${runId}`, { cache: "no-store" });
   if (!res.ok) {
-    throw new Error(`Failed to load history run ${runId}`);
+    throw new Error(await extractApiError(res, `Failed to load history run ${runId}`));
   }
   return mapDiscoveryResponse(await res.json());
 }
 
 export async function deleteHistoryRun(runId: string): Promise<void> {
-  await fetch(`${API_BASE}/research/history/${runId}`, { method: "DELETE" });
+  const res = await apiFetch(`/research/history/${runId}`, { method: "DELETE" });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, `Failed to delete history run ${runId}`));
+  }
 }
 
 export interface WarmCacheResult {
@@ -1716,41 +1433,33 @@ export interface WarmCacheResult {
 }
 
 export async function warmHistoryCache(limit = 3): Promise<WarmCacheResult> {
-  const res = await fetch(`${API_BASE}/research/history/warm-cache`, {
+  const res = await apiFetch("/research/history/warm-cache", {
     method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ limit }),
   });
   if (!res.ok) {
-    throw new Error(`Cache warmup failed (${res.status})`);
+    throw new Error(await extractApiError(res, "Cache warmup failed"));
   }
   return res.json();
 }
 
 export async function fetchSavedLeads(): Promise<Practice[]> {
-  try {
-    const res = await fetch(`${API_BASE}/research/saved-leads`, {
-      headers: { Accept: "application/json" },
-      cache: "no-store",
-    });
-    if (res.ok) {
-      return await res.json();
-    }
-  } catch {
-    // Offline fallback
+  const res = await apiFetch("/research/saved-leads", { cache: "no-store" });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, "Failed to load saved leads"));
   }
-  return [];
+  return res.json();
 }
 
 export async function upsertSavedLeads(items: Practice[], replace = false): Promise<void> {
-  try {
-    await fetch(`${API_BASE}/research/saved-leads?replace=${replace ? "true" : "false"}`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ items }),
-    });
-  } catch {
-    // Non-fatal
+  const res = await apiFetch(`/research/saved-leads?replace=${replace ? "true" : "false"}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ items }),
+  });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, "Failed to save leads"));
   }
 }
 
@@ -1758,22 +1467,20 @@ export async function updateSavedLeadStatus(
   leadId: string,
   outreach_status: Practice["outreach_status"]
 ): Promise<void> {
-  try {
-    await fetch(`${API_BASE}/research/saved-leads/${leadId}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ outreach_status: outreach_status || "new" }),
-    });
-  } catch {
-    // Non-fatal
+  const res = await apiFetch(`/research/saved-leads/${leadId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ outreach_status: outreach_status || "new" }),
+  });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, "Failed to update lead status"));
   }
 }
 
 export async function clearSavedLeadsApi(): Promise<void> {
-  try {
-    await fetch(`${API_BASE}/research/saved-leads`, { method: "DELETE" });
-  } catch {
-    // Non-fatal
+  const res = await apiFetch("/research/saved-leads", { method: "DELETE" });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, "Failed to clear saved leads"));
   }
 }
 
@@ -1794,16 +1501,13 @@ export async function enrichUploadedCsv(payload: {
   scrape_websites?: boolean;
   ai_cross_reference?: boolean;
 }): Promise<DiscoveryResult> {
-  const res = await fetch(`${API_BASE}/research/enrich-csv`, {
+  const res = await apiFetch("/research/enrich-csv", {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json",
-    },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    throw new Error(`CSV enrichment failed (${res.status})`);
+    throw new Error(await extractApiError(res, "CSV enrichment failed"));
   }
   return mapDiscoveryResponse(await res.json());
 }
@@ -1816,7 +1520,7 @@ export async function downloadExcelReport(practices: Practice[]): Promise<boolea
   try {
     const res =
       practices.length > 0
-        ? await fetch(`${API_BASE}/exports/leads/records/excel`, {
+        ? await apiFetch("/exports/leads/records/excel", {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
@@ -1824,7 +1528,7 @@ export async function downloadExcelReport(practices: Practice[]): Promise<boolea
             },
             body: JSON.stringify({ items: practices }),
           })
-        : await fetch(`${API_BASE}/exports/leads/excel`, {
+        : await apiFetch("/exports/leads/excel", {
             headers: {
               Accept: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/json",
             },
@@ -1843,10 +1547,9 @@ export async function downloadExcelReport(practices: Practice[]): Promise<boolea
       return true;
     }
   } catch {
-    // API server offline or network failure, fall back to client-side CSV
+    // Fall back to client-side CSV when Excel endpoint cannot be reached
   }
 
-  // Graceful client-side export fallback
   exportToCsv(practices);
   return false;
 }
@@ -1868,7 +1571,29 @@ export function exportCustomColumnsCsv(practices: Practice[], selectedFields: st
     postal_code: { label: "ZIP / Postal Code", getValue: (p) => p.postal_code || "" },
     phone: { label: "Primary Phone", getValue: (p) => p.primary_phone || "" },
     phone_type: { label: "Phone Type", getValue: (p) => p.phone_type || "unknown" },
+    phone_confidence: {
+      label: "Phone Confidence",
+      getValue: (p) => (p.phone_confidence !== undefined && p.phone_confidence !== null ? p.phone_confidence : ""),
+    },
     enumeration_date: { label: "Opened / NPI Date", getValue: (p) => p.enumeration_date || "" },
+    provider_npi_enumeration_date: {
+      label: "Provider NPI Date",
+      getValue: (p) => p.provider_npi_enumeration_date || "",
+    },
+    organization_npi_enumeration_date: {
+      label: "Org NPI Date",
+      getValue: (p) => p.organization_npi_enumeration_date || "",
+    },
+    confirmed_opening_date: {
+      label: "Confirmed Opening Date",
+      getValue: (p) => p.confirmed_opening_date || "",
+    },
+    estimated_opening_period: {
+      label: "Estimated Opening Period",
+      getValue: (p) => p.estimated_opening_period || "",
+    },
+    recency_confidence: { label: "Recency Confidence", getValue: (p) => p.recency_confidence || "" },
+    ownership_type: { label: "Ownership Classification", getValue: (p) => p.ownership_type || "" },
     domain_registered_date: {
       label: "Domain Registered Date",
       getValue: (p) => p.domain_registered_date || "",
@@ -1885,12 +1610,18 @@ export function exportCustomColumnsCsv(practices: Practice[], selectedFields: st
     booking_cta_found: { label: "Booking CTA", getValue: (p) => (p.booking_cta_found ? "Yes" : "No") },
     google_rating: {
       label: "Google Rating",
-      getValue: (p) => (p.google_rating ? `${p.google_rating} (${p.google_reviews_count || 0} reviews)` : ""),
+      getValue: (p) =>
+        p.google_rating !== undefined && p.google_rating !== null
+          ? p.google_reviews_count !== undefined && p.google_reviews_count !== null
+            ? `${p.google_rating} (${p.google_reviews_count} reviews)`
+            : `${p.google_rating} (reviews unknown)`
+          : "",
     },
     reviews_count: {
       label: "Reviews Count",
       getValue: (p) => (p.google_reviews_count !== undefined && p.google_reviews_count !== null ? p.google_reviews_count : ""),
     },
+    review_status: { label: "Review Status", getValue: (p) => p.review_status || "unknown" },
     providers: { label: "No. of Users / Providers", getValue: (p) => p.users_count ?? p.provider_count ?? 1 },
     address_provider_density: {
       label: "Address Provider Density",
@@ -1913,8 +1644,23 @@ export function exportCustomColumnsCsv(practices: Practice[], selectedFields: st
     yelp: { label: "Yelp", getValue: (p) => p.clinical_directories?.yelp_url || "" },
     linkedin: { label: "LinkedIn", getValue: (p) => p.social_profiles?.linkedin || "" },
     facebook: { label: "Facebook", getValue: (p) => p.social_profiles?.facebook || "" },
-    lead_score: { label: "Lead Score", getValue: (p) => p.lead_score ?? 60 },
-    tier: { label: "Tier", getValue: (p) => p.tier || "TIER_2_HIGH_VALUE" },
+    lead_score: {
+      label: "Lead Score",
+      getValue: (p) => (p.lead_score !== undefined && p.lead_score !== null ? p.lead_score : ""),
+    },
+    verification_score: {
+      label: "Verification Score",
+      getValue: (p) => (p.verification_score !== undefined && p.verification_score !== null ? p.verification_score : ""),
+    },
+    rcm_opportunity_score: {
+      label: "RCM Opportunity Score",
+      getValue: (p) => (p.rcm_opportunity_score !== undefined && p.rcm_opportunity_score !== null ? p.rcm_opportunity_score : ""),
+    },
+    service_recommendations: {
+      label: "Service Recommendations",
+      getValue: (p) => (p.service_recommendations || []).join("; "),
+    },
+    tier: { label: "Tier", getValue: (p) => p.tier || "" },
     ehr: { label: "EHR System", getValue: (p) => (p.detected_technologies?.ehr || []).join("; ") },
     portal: { label: "Patient Portal", getValue: (p) => (p.detected_technologies?.patient_portal || []).join("; ") },
     scheduling: { label: "Online Scheduling", getValue: (p) => (p.detected_technologies?.online_scheduling || []).join("; ") },
@@ -1961,6 +1707,7 @@ export function exportToCsv(practices: Practice[]): void {
     "enumeration_date",
     "phone",
     "phone_type",
+    "ownership_type",
     "email",
     "address",
     "city",
@@ -1974,9 +1721,314 @@ export function exportToCsv(practices: Practice[]): void {
     "address_provider_density",
     "priority_reasons",
     "ai_confidence",
+    "verification_score",
+    "rcm_opportunity_score",
     "linkedin",
     "lead_score",
+    "service_recommendations",
     "ehr",
     "outreach_status",
   ]);
+}
+
+export type LeadFeedbackType =
+  | "correct_practice"
+  | "wrong_practice"
+  | "correct_provider_affiliation"
+  | "incorrect_provider_affiliation"
+  | "correct_phone"
+  | "disconnected_phone"
+  | "shared_reception"
+  | "direct_office_line_confirmed"
+  | "independent_practice"
+  | "corporate_owned_practice"
+  | "decision_maker_identified"
+  | "interested"
+  | "not_interested"
+  | "follow_up_required"
+  | "converted_customer";
+
+export interface SourceReliabilityMetric {
+  name: string;
+  reliability: number;
+  alpha_success: number;
+  beta_failure: number;
+  avg_latency_ms: number;
+  avg_cost_usd: number;
+  health_status: string;
+}
+
+export interface IntelligenceTelemetry {
+  total_discovered_practices: number;
+  verified_independent_practices: number;
+  high_priority_rcm_opportunities: number;
+  verification_success_rate: number;
+  duplicate_rate: number;
+  false_positive_rate: number;
+  source_reliability: SourceReliabilityMetric[];
+  leads_awaiting_verification: number;
+  discovery_cost_usd: number;
+  ai_token_usage: {
+    prompt_tokens: number;
+    completion_tokens: number;
+    total_tokens: number;
+    runs_count: number;
+  };
+  average_time_per_qualified_lead_ms: number;
+  lead_quality_by_specialty: Array<{
+    specialty: string;
+    count: number;
+    avg_rcm_score: number;
+    avg_identity_confidence: number;
+  }>;
+  lead_quality_by_geography: Array<{
+    state: string;
+    count: number;
+    avg_rcm_score: number;
+  }>;
+  conversion_feedback: {
+    total_events: number;
+    interested: number;
+    converted_customer: number;
+    by_type: Record<string, number>;
+  };
+  active_strategy_version: string;
+  active_scoring_version: string;
+  identity_gate_threshold: number;
+}
+
+export interface VerificationQueueItem {
+  id: string;
+  subject_id: string;
+  practice_id?: string | null;
+  practice_name?: string | null;
+  field_name: string;
+  issue_category: string;
+  priority_score: number;
+  expected_value: number;
+  recommended_action?: string | null;
+  status: string;
+  attempts: number;
+  last_error?: string | null;
+  resolution_note?: string | null;
+  resolved_at?: string | null;
+  created_at?: string | null;
+}
+
+export interface BackgroundDiscoveryRun {
+  id: string;
+  query_summary: string;
+  status: string;
+  strategy_version_tag: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  estimated_cost_usd: number;
+  source_calls: number;
+  cache_hits: number;
+  leads_found: number;
+  verified_independent_count: number;
+  high_priority_rcm_count: number;
+  duplicates_removed: number;
+  duration_ms?: number | null;
+  error_message?: string | null;
+  created_at?: string | null;
+}
+
+export interface LeadEvidenceTimeline {
+  subject_id: string | null;
+  practice_id: string | null;
+  practice_name: string | null;
+  scores?: Record<string, any> | null;
+  field_evidence: Array<{
+    id: string;
+    field_name: string;
+    observed_value: any;
+    source?: string | null;
+    source_url?: string | null;
+    evidence_status: string;
+    confidence?: number | null;
+    extraction_method?: string | null;
+    first_observed_at?: string | null;
+    collected_at?: string | null;
+    conflicting_values: any[];
+  }>;
+  verification_history: Array<{
+    id: string;
+    field_name: string;
+    previous_value?: any;
+    new_value?: any;
+    verification_method?: string;
+    status: string;
+    reason?: string | null;
+    changed_at?: string | null;
+  }>;
+  verification_queue: Array<{
+    id: string;
+    field_name: string;
+    issue_category: string;
+    priority_score: number;
+    recommended_action?: string | null;
+    status: string;
+    resolution_note?: string | null;
+  }>;
+  feedback_events: Array<{
+    id: string;
+    feedback_type: string;
+    notes?: string | null;
+    source_name?: string | null;
+    created_at?: string | null;
+  }>;
+}
+
+export interface StrategyVersion {
+  id: string;
+  version_tag: string;
+  description?: string | null;
+  decision_thresholds?: Record<string, number> | null;
+  metrics_snapshot?: Record<string, any> | null;
+  is_active: boolean;
+  is_baseline: boolean;
+  parent_version_tag?: string | null;
+  created_at?: string | null;
+}
+
+export interface ScoringVersion {
+  id: string;
+  version_tag: string;
+  weights?: Record<string, number> | null;
+  identity_gate_threshold: number;
+  calibration_notes?: string | null;
+  evaluation_metrics?: Record<string, any> | null;
+  is_active: boolean;
+  created_at?: string | null;
+}
+
+export async function fetchIntelligenceTelemetry(): Promise<IntelligenceTelemetry> {
+  const res = await apiFetch("/research/telemetry", { cache: "no-store" });
+  if (!res.ok) throw new Error(await extractApiError(res, "Failed to load intelligence telemetry"));
+  return res.json();
+}
+
+export async function fetchVerificationQueue(statusFilter = "pending"): Promise<VerificationQueueItem[]> {
+  const res = await apiFetch(
+    `/research/verification-queue?status_filter=${encodeURIComponent(statusFilter)}`,
+    { cache: "no-store" }
+  );
+  if (!res.ok) throw new Error(await extractApiError(res, "Failed to load verification queue"));
+  return res.json();
+}
+
+export async function resolveVerificationItem(
+  itemId: string,
+  markUnresolvedReason?: string
+): Promise<VerificationQueueItem> {
+  const res = await apiFetch(`/research/verification-queue/${itemId}/resolve`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mark_unresolved_reason: markUnresolvedReason || null }),
+  });
+  if (!res.ok) throw new Error(await extractApiError(res, "Failed to resolve verification item"));
+  return res.json();
+}
+
+export async function fetchDiscoveryRuns(): Promise<BackgroundDiscoveryRun[]> {
+  const res = await apiFetch("/research/runs", { cache: "no-store" });
+  if (!res.ok) throw new Error(await extractApiError(res, "Failed to load discovery runs"));
+  return res.json();
+}
+
+export async function controlDiscoveryRun(
+  runId: string,
+  action: "pause" | "cancel" | "resume" | "retry"
+): Promise<BackgroundDiscoveryRun> {
+  const res = await apiFetch(`/research/runs/${runId}/${action}`, { method: "POST" });
+  if (!res.ok) throw new Error(await extractApiError(res, "Run control action failed"));
+  return res.json();
+}
+
+export async function submitLeadFeedback(payload: {
+  practice_id?: string;
+  practice_name?: string;
+  npi?: string | null;
+  website_url?: string | null;
+  phone?: string | null;
+  feedback_type: LeadFeedbackType;
+  notes?: string;
+  source_name?: string;
+}): Promise<any> {
+  const res = await apiFetch("/research/feedback", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await extractApiError(res, "Failed to submit feedback"));
+  return res.json();
+}
+
+export async function fetchLeadEvidenceTimeline(practice: Practice): Promise<LeadEvidenceTimeline> {
+  if (_UUID_RE.test(practice.id)) {
+    const res = await apiFetch(`/research/evidence/by-practice/${practice.id}`, {
+      cache: "no-store",
+    });
+    if (res.ok) return res.json();
+  }
+  const params = new URLSearchParams({
+    practice_name: practice.facility_name || practice.name,
+  });
+  if (practice.npi && practice.npi !== "Unmatched") params.set("npi", practice.npi);
+  if (practice.website_url) params.set("website_url", practice.website_url);
+  if (practice.primary_phone) params.set("phone", practice.primary_phone);
+  const res = await apiFetch(`/research/evidence/by-lead?${params.toString()}`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(await extractApiError(res, "Failed to load evidence timeline"));
+  return res.json();
+}
+
+export async function fetchStrategies(): Promise<StrategyVersion[]> {
+  const res = await apiFetch("/research/strategies", { cache: "no-store" });
+  if (!res.ok) throw new Error(await extractApiError(res, "Failed to load strategies"));
+  return res.json();
+}
+
+export async function adaptDiscoveryStrategy(): Promise<StrategyVersion> {
+  const res = await apiFetch("/research/strategies/adapt?min_feedback_samples=1", {
+    method: "POST",
+  });
+  if (!res.ok) throw new Error(await extractApiError(res, "Failed to adapt strategy"));
+  return res.json();
+}
+
+export async function rollbackDiscoveryStrategy(versionTag: string): Promise<StrategyVersion> {
+  const res = await apiFetch("/research/strategies/rollback", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ version_tag: versionTag }),
+  });
+  if (!res.ok) throw new Error(await extractApiError(res, "Failed to rollback strategy"));
+  return res.json();
+}
+
+export async function fetchScoringVersions(): Promise<ScoringVersion[]> {
+  const res = await apiFetch("/research/scoring-versions", { cache: "no-store" });
+  if (!res.ok) throw new Error(await extractApiError(res, "Failed to load scoring versions"));
+  return res.json();
+}
+
+export async function calibrateScoringVersion(): Promise<ScoringVersion> {
+  const res = await apiFetch("/research/scoring-versions/calibrate?min_feedback_samples=1", {
+    method: "POST",
+  });
+  if (!res.ok) throw new Error(await extractApiError(res, "Failed to calibrate scoring"));
+  return res.json();
+}
+
+export async function rollbackScoringVersion(versionTag: string): Promise<ScoringVersion> {
+  const res = await apiFetch("/research/scoring-versions/rollback", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ version_tag: versionTag }),
+  });
+  if (!res.ok) throw new Error(await extractApiError(res, "Failed to rollback scoring version"));
+  return res.json();
 }

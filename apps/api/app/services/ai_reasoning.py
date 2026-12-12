@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+import time
 from datetime import UTC, datetime
 from typing import Any
 
@@ -12,7 +13,7 @@ from app.schemas.research import (
     AICrossReferenceResponse,
     DiscrepancyItem,
 )
-from app.services import outbound_guard, secrets_vault
+from app.services import adaptive_planner, outbound_guard, secrets_vault
 from app.services.outbound import OutboundPolicyError, validate_outbound_url_syntax
 
 logger = logging.getLogger(__name__)
@@ -383,6 +384,7 @@ def cross_reference_with_gemini(
     }
 
     try:
+        t0 = time.perf_counter()
         with httpx.Client(timeout=20.0) as client:
             resp = outbound_guard.guarded_sync_request(
                 client, "POST", url, headers=headers, json=request_body
@@ -400,11 +402,22 @@ def cross_reference_with_gemini(
                 return heuristic_cross_reference(payload, model_tag="Gemini-EmptyResponse")
 
             text_val = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict))
-            return _parse_llm_json_response(
+            res = _parse_llm_json_response(
                 text_val or "{}",
                 payload,
                 model_label=model_name,
             )
+            usage = data.get("usageMetadata", {}) if isinstance(data, dict) else {}
+            if isinstance(usage, dict):
+                p_tok = int(usage.get("promptTokenCount") or 0)
+                c_tok = int(usage.get("candidatesTokenCount") or 0)
+                res.prompt_tokens = p_tok
+                res.completion_tokens = c_tok
+                res.estimated_cost_usd = adaptive_planner.estimate_token_cost_usd(
+                    model_name, p_tok, c_tok
+                )
+            res.latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+            return res
     except Exception as exc:
         logger.error("Exception while calling Gemini API: %s", type(exc).__name__)
         return heuristic_cross_reference(
@@ -437,6 +450,7 @@ def cross_reference_with_openai(
     headers = {"Authorization": f"Bearer {api_key.strip()}", "Content-Type": "application/json"}
 
     try:
+        t0 = time.perf_counter()
         with httpx.Client(timeout=20.0) as client:
             resp = outbound_guard.guarded_sync_request(
                 client, "POST", endpoint, headers=headers, json=body
@@ -460,9 +474,20 @@ def cross_reference_with_openai(
             if not content:
                 return heuristic_cross_reference(payload, model_tag="OpenAI-EmptyResponse")
 
-            return _parse_llm_json_response(
+            res = _parse_llm_json_response(
                 content, payload, model_label=model_name
             )
+            usage = data.get("usage", {}) if isinstance(data, dict) else {}
+            if isinstance(usage, dict):
+                p_tok = int(usage.get("prompt_tokens") or 0)
+                c_tok = int(usage.get("completion_tokens") or 0)
+                res.prompt_tokens = p_tok
+                res.completion_tokens = c_tok
+                res.estimated_cost_usd = adaptive_planner.estimate_token_cost_usd(
+                    model_name, p_tok, c_tok
+                )
+            res.latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+            return res
     except Exception as exc:
         logger.error("Exception while calling OpenAI API: %s", type(exc).__name__)
         return heuristic_cross_reference(
@@ -478,7 +503,7 @@ def execute_ai_cross_reference(
     override_api_key: str | None = None,
     override_model: str | None = None,
 ) -> AICrossReferenceResponse:
-    """Dispatch cross-referencing task to Gemini, OpenAI, or heuristic fallback."""
+    """Dispatch cross-referencing task using task complexity routing to save tokens."""
     effective = secrets_vault.resolve_effective_secrets(settings)
     provider = (override_provider or effective.ai_provider or "auto").lower().strip()
 
@@ -488,6 +513,28 @@ def execute_ai_cross_reference(
             model_tag="Rule-based check (rules only)",
         )
 
+    compact_payload = payload
+    if (
+        payload.task_complexity == "routine"
+        and payload.website_text_sample
+        and len(payload.website_text_sample) > 650
+    ):
+        compact_payload = payload.model_copy(
+            update={"website_text_sample": payload.website_text_sample[:650]}
+        )
+
+    is_complex = payload.task_complexity == "complex"
+    gemini_target = (
+        getattr(settings, "gemini_escalation_model", "gemini-2.5-pro")
+        if is_complex
+        else effective.gemini_model
+    )
+    openai_target = (
+        getattr(settings, "openai_escalation_model", "gpt-4o")
+        if is_complex
+        else effective.openai_model
+    )
+
     clean_override_key = (override_api_key or "").strip()
     if clean_override_key:
         resolved_provider = (
@@ -495,29 +542,29 @@ def execute_ai_cross_reference(
         )
         if resolved_provider == "openai":
             return cross_reference_with_openai(
-                payload,
+                compact_payload,
                 api_key=clean_override_key,
-                model_name=override_model or effective.openai_model,
+                model_name=override_model or openai_target,
                 base_url=effective.openai_base_url,
             )
         return cross_reference_with_gemini(
-            payload,
+            compact_payload,
             api_key=clean_override_key,
-            model_name=override_model or effective.gemini_model,
+            model_name=override_model or gemini_target,
         )
 
     if provider in {"auto", "gemini"} and effective.gemini_api_key:
         return cross_reference_with_gemini(
-            payload,
+            compact_payload,
             api_key=effective.gemini_api_key,
-            model_name=override_model or effective.gemini_model,
+            model_name=override_model or gemini_target,
         )
 
     if provider in {"auto", "openai"} and effective.openai_api_key:
         return cross_reference_with_openai(
-            payload,
+            compact_payload,
             api_key=effective.openai_api_key,
-            model_name=override_model or effective.openai_model,
+            model_name=override_model or openai_target,
             base_url=effective.openai_base_url,
         )
 

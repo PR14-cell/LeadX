@@ -118,9 +118,14 @@ export const BulkEnricher: React.FC<BulkEnricherProps> = ({
     try {
       const results = await batchEnrichNPIs(parsedNpis);
       setEnrichedResults(results);
-      onAddLeadsToGrid(results);
-    } catch {
-      alert("Batch lookup failed.");
+      const saveable = results.filter(
+        (r) => r.enrichment_status !== "lookup_failed" && r.enrichment_status !== "not_found"
+      );
+      if (saveable.length > 0) {
+        onAddLeadsToGrid(saveable);
+      }
+    } catch (err) {
+      alert(err instanceof Error ? err.message : "Batch lookup failed.");
     } finally {
       setIsProcessing(false);
     }
@@ -152,8 +157,8 @@ export const BulkEnricher: React.FC<BulkEnricherProps> = ({
       });
       setEnrichedResults(res.items);
       onAddLeadsToGrid(res.items);
-    } catch {
-      alert("CSV enrichment failed. Check backend server status.");
+    } catch (err) {
+      alert(err instanceof Error ? err.message : "CSV enrichment failed. Check backend server status.");
     } finally {
       setIsProcessing(false);
     }
@@ -306,7 +311,7 @@ export const BulkEnricher: React.FC<BulkEnricherProps> = ({
                 <tr>
                   <th className="px-4 py-2.5">Name</th>
                   <th className="px-4 py-2.5">NPI</th>
-                  <th className="px-4 py-2.5">Email &amp; Web</th>
+                  <th className="px-4 py-2.5">Status / Contact</th>
                   <th className="px-4 py-2.5">Location</th>
                   <th className="px-4 py-2.5">Score</th>
                 </tr>
@@ -314,16 +319,55 @@ export const BulkEnricher: React.FC<BulkEnricherProps> = ({
               <tbody className="divide-y divide-zinc-100">
                 {enrichedResults.map((lead) => (
                   <tr key={lead.id} className="hover:bg-zinc-50">
-                    <td className="px-4 py-2.5 font-medium text-zinc-900">{lead.name}</td>
-                    <td className="px-4 py-2.5 font-mono text-zinc-500">{lead.npi}</td>
+                    <td className="px-4 py-2.5 font-medium text-zinc-900">
+                      <div>{lead.name}</div>
+                      {lead.service_recommendations && lead.service_recommendations.length > 0 && (
+                        <div className="text-[10px] font-normal text-zinc-500 mt-0.5">
+                          {lead.service_recommendations.slice(0, 2).join(" · ")}
+                        </div>
+                      )}
+                    </td>
+                    <td className="px-4 py-2.5 font-mono text-zinc-500">{lead.npi || "—"}</td>
                     <td className="px-4 py-2.5 text-zinc-700">
-                      {lead.primary_email || lead.website_url || "—"}
+                      {lead.enrichment_status && (
+                        <span
+                          className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-medium mr-1.5 ${
+                            lead.enrichment_status === "verified"
+                              ? "bg-emerald-50 text-emerald-700"
+                              : lead.enrichment_status === "partially_enriched"
+                                ? "bg-teal-50 text-teal-700"
+                                : lead.enrichment_status === "not_found"
+                                  ? "bg-zinc-100 text-zinc-600"
+                                  : "bg-rose-50 text-rose-700"
+                          }`}
+                        >
+                          {lead.enrichment_status}
+                        </span>
+                      )}
+                      {lead.enrichment_error ? (
+                        <span className="text-[11px] text-rose-700">{lead.enrichment_error}</span>
+                      ) : (
+                        lead.primary_email || lead.website_url || "—"
+                      )}
                     </td>
                     <td className="px-4 py-2.5 text-zinc-600">
-                      {lead.city}, {lead.state}
+                      {[lead.city, lead.state].filter(Boolean).join(", ") || "—"}
                     </td>
                     <td className="px-4 py-2.5 tabular-nums text-zinc-900">
-                      {lead.lead_score} / 100
+                      {lead.lead_score != null ? (
+                        <div>
+                          <span>{lead.lead_score} / 100</span>
+                          {(lead.verification_score != null || lead.rcm_opportunity_score != null) && (
+                            <div className="text-[10px] text-zinc-500">
+                              {lead.verification_score != null ? `V:${Math.round(lead.verification_score)}` : ""}
+                              {lead.verification_score != null && lead.rcm_opportunity_score != null ? " · " : ""}
+                              {lead.rcm_opportunity_score != null ? `RCM:${Math.round(lead.rcm_opportunity_score)}` : ""}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        "—"
+                      )}
                     </td>
                   </tr>
                 ))}

@@ -75,3 +75,8 @@ class TokenResponse(BaseModel):
     token_type: str = "bearer"
     expires_in_seconds: int
     user: UserRead
+
+
+class AuthStatusResponse(BaseModel):
+    initialized: bool
+    standalone_mode: bool = False

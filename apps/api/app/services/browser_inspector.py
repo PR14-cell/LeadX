@@ -6,6 +6,7 @@ import asyncio
 import importlib
 import logging
 import re
+import weakref
 from dataclasses import asdict
 from typing import Any
 from urllib.parse import urlsplit
@@ -20,8 +21,20 @@ from app.services.outbound import (
 
 logger = logging.getLogger(__name__)
 
-_BROWSER_SEMAPHORE = asyncio.Semaphore(1)
+_BROWSER_SEMAPHORES: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, asyncio.Semaphore
+] = weakref.WeakKeyDictionary()
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+
+
+def _get_browser_semaphore() -> asyncio.Semaphore:
+    """Return a loop-bound semaphore so multi-loop runners never fail on stale loop refs."""
+    loop = asyncio.get_running_loop()
+    sem = _BROWSER_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(1)
+        _BROWSER_SEMAPHORES[loop] = sem
+    return sem
 
 
 def _extract_title(html: str) -> str | None:
@@ -94,9 +107,11 @@ async def inspect_site_with_browser(
             ),
         }
 
-    async with _BROWSER_SEMAPHORE:
+    async with _get_browser_semaphore():
+        slot_acquired = False
         try:
             await outbound_guard.acquire_host_async(host)
+            slot_acquired = True
         except outbound_guard.CircuitOpenError as exc:
             return {
                 "website_url": normalized,
@@ -154,6 +169,10 @@ async def inspect_site_with_browser(
                         await context.close()
                     await browser.close()
 
+            if slot_acquired:
+                outbound_guard.release_host_slot(host)
+                slot_acquired = False
+
             if (
                 status_code in {403, 429}
                 or outbound_guard.looks_like_bot_challenge(html)
@@ -209,6 +228,9 @@ async def inspect_site_with_browser(
                 "note": "Rendered live DOM via headless browser check and updated cache.",
             }
         except ModuleNotFoundError:
+            if slot_acquired:
+                outbound_guard.release_host_slot(host)
+                slot_acquired = False
             http_res = await onsite_scraper.scrape_onsite_website(
                 normalized,
                 timeout=5.0,
@@ -238,6 +260,9 @@ async def inspect_site_with_browser(
                 ),
             }
         except Exception as exc:
+            if slot_acquired:
+                outbound_guard.release_host_slot(host)
+                slot_acquired = False
             logger.debug("Browser inspection failed for %s: %s", normalized, type(exc).__name__)
             http_res = await onsite_scraper.scrape_onsite_website(
                 normalized,
@@ -267,4 +292,5 @@ async def inspect_site_with_browser(
                 ),
             }
         finally:
-            outbound_guard.release_host_slot(host)
+            if slot_acquired:
+                outbound_guard.release_host_slot(host)

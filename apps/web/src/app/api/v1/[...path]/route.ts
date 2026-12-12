@@ -33,9 +33,13 @@ async function forwardRequest(
   const contentType = req.headers.get("content-type");
   const accept = req.headers.get("accept");
   const auth = req.headers.get("authorization");
+  const cookie = req.headers.get("cookie");
+  const forwardedProto = req.headers.get("x-forwarded-proto");
   if (contentType) forwardHeaders.set("content-type", contentType);
   if (accept) forwardHeaders.set("accept", accept);
   if (auth) forwardHeaders.set("authorization", auth);
+  if (cookie) forwardHeaders.set("cookie", cookie);
+  if (forwardedProto) forwardHeaders.set("x-forwarded-proto", forwardedProto);
 
   const hasBody = !["GET", "HEAD"].includes(req.method.toUpperCase());
   const bodyBuffer = hasBody ? await req.arrayBuffer() : undefined;
@@ -66,6 +70,18 @@ async function forwardRequest(
     for (const h of passthrough) {
       const val = upstream.headers.get(h);
       if (val) respHeaders.set(h, val);
+    }
+    const setCookies =
+      typeof upstream.headers.getSetCookie === "function"
+        ? upstream.headers.getSetCookie()
+        : [];
+    if (setCookies.length > 0) {
+      for (const c of setCookies) {
+        respHeaders.append("set-cookie", c);
+      }
+    } else {
+      const singleCookie = upstream.headers.get("set-cookie");
+      if (singleCookie) respHeaders.set("set-cookie", singleCookie);
     }
     if (!respHeaders.has("cache-control")) {
       respHeaders.set("cache-control", "no-store, no-cache, must-revalidate");

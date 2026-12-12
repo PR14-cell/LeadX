@@ -160,7 +160,7 @@ def validate_https_destination(
 ) -> tuple[str, int, str]:
     try:
         parsed = urlsplit(url)
-        port = parsed.port or 443
+        port = 443 if parsed.port is None else parsed.port
     except ValueError as error:
         raise OutboundPolicyError("Destination URL is invalid") from error
     if (
@@ -174,7 +174,11 @@ def validate_https_destination(
         raise OutboundPolicyError("Only credential-free HTTPS URLs on port 443 are permitted")
 
     host = parsed.hostname.rstrip(".").encode("idna").decode("ascii").casefold()
-    if host in _BLOCKED_HOSTS or host == "localhost" or host.endswith((".localhost", ".local")):
+    if (
+        host in _BLOCKED_HOSTS
+        or host in {"localhost", "0.0.0.0"}
+        or host.endswith((".localhost", ".local", ".internal", ".lan"))
+    ):
         raise OutboundPolicyError("Destination hostname is blocked")
     addresses = resolver(host, port)
     if not addresses:
@@ -257,8 +261,13 @@ class SafeOutboundClient:
             if response.status != 304 and content_type not in _ALLOWED_CONTENT_TYPES:
                 raise OutboundPolicyError("Response content type is not permitted")
             content_length = response.getheader("Content-Length")
-            if content_length and int(content_length) > self._max_response_bytes:
-                raise OutboundPolicyError("Response exceeds the configured size limit")
+            if content_length:
+                try:
+                    declared_len = int(content_length.strip())
+                except ValueError as error:
+                    raise OutboundFetchError("Malformed Content-Length header") from error
+                if declared_len < 0 or declared_len > self._max_response_bytes:
+                    raise OutboundPolicyError("Response exceeds the configured size limit")
             body = response.read(self._max_response_bytes + 1)
             if len(body) > self._max_response_bytes:
                 raise OutboundPolicyError("Response exceeds the configured size limit")

@@ -84,6 +84,7 @@ _PRIORITY_PREFIXES = (
 )
 _CONTACT_PATH_HINTS = ("/contact", "/contact-us", "/appointments", "/appointment", "/location")
 _TEAM_PATH_HINTS = ("/providers", "/our-doctors", "/doctors", "/team", "/staff", "/about")
+_RCM_SUBPAGE_HINTS = ("/careers", "/jobs", "/insurance", "/billing", "/patients")
 
 
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
@@ -112,6 +113,8 @@ class OnsiteIntelligence:
     booking_cta_found: bool = False
     email: str | None = None
     emails: list[str] = field(default_factory=list)
+    phones: list[str] = field(default_factory=list)
+    fax_numbers: list[str] = field(default_factory=list)
     email_mx_valid: bool | None = None
     linkedin_url: str | None = None
     facebook_url: str | None = None
@@ -123,6 +126,13 @@ class OnsiteIntelligence:
     estimated_providers_onsite: int = 0
     accepting_new_patients: bool | None = None
     telehealth_available: bool = False
+    billing_coding_hiring: bool = False
+    front_desk_hiring: bool = False
+    prior_auth_mentions: bool = False
+    accepted_insurances: list[str] = field(default_factory=list)
+    hiring_evidence: list[str] = field(default_factory=list)
+    new_provider_announcements: list[str] = field(default_factory=list)
+    expansion_signals: list[str] = field(default_factory=list)
     domain_registered_date: str | None = None
     domain_age_days: int | None = None
     text_sample: str = ""
@@ -273,7 +283,8 @@ def find_subpage_urls(base_url: str, html: str, *, limit: int = 3) -> list[str]:
             continue
         is_contact = any(hint in lower for hint in _CONTACT_PATH_HINTS)
         is_team = any(hint in lower for hint in _TEAM_PATH_HINTS)
-        if not (is_contact or is_team):
+        is_rcm = any(hint in lower for hint in _RCM_SUBPAGE_HINTS)
+        if not (is_contact or is_team or is_rcm):
             continue
 
         resolved = urljoin(base_url, href.strip())
@@ -333,22 +344,65 @@ def parse_onsite_html(website_url: str, html: str) -> OnsiteIntelligence:
     result.emails = emails[:5]
     result.email = emails[0] if emails else None
 
-    # 2. Social media links
+    # 1b. Detect fax numbers before scanning generic phone regexes so fax digits don't win phone[0]
+    fax_found: list[str] = []
+    seen_fax: set[str] = set()
+    for m in re.findall(
+        r"(?:fax|facsimile)\s*[:#\-]?\s*((?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4})",
+        html,
+        flags=re.IGNORECASE,
+    ):
+        d = re.sub(r"\D", "", m)[-10:]
+        if len(d) == 10 and d not in seen_fax:
+            seen_fax.add(d)
+            fax_found.append(m.strip())
+    result.fax_numbers = fax_found[:3]
+
+    # 1c. Phones from tel: links & visible clinic contact text (excluding explicit fax lines)
+    phones_found: list[str] = []
+    seen_phone_digits: set[str] = set()
+    for href in _HREF_RE.findall(html):
+        if href.lower().startswith("tel:"):
+            raw_p = href[4:].split("?")[0].strip()
+            d = re.sub(r"\D", "", raw_p)
+            if len(d) >= 7 and d[-10:] not in seen_phone_digits and d[-10:] not in seen_fax:
+                seen_phone_digits.add(d[-10:])
+                phones_found.append(raw_p)
+    for m in re.findall(r"(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}", html):
+        d = re.sub(r"\D", "", m)
+        if len(d) >= 10 and d[-10:] not in seen_phone_digits and d[-10:] not in seen_fax:
+            seen_phone_digits.add(d[-10:])
+            phones_found.append(m.strip())
+    result.phones = phones_found[:5]
+
+    # 2. Social media links (match hostname cleanly to ignore tracking pixels/share params)
     for href in _HREF_RE.findall(html):
         lower_href = href.lower()
         if not lower_href.startswith("http"):
             continue
-        if "linkedin.com/" in lower_href and not result.linkedin_url:
+        parsed_social = urlsplit(lower_href)
+        social_host = (parsed_social.hostname or "").removeprefix("www.")
+        social_path = parsed_social.path or ""
+        if (
+            social_host in {"linkedin.com", "lnkd.in"} or social_host.endswith(".linkedin.com")
+        ) and not result.linkedin_url:
             result.linkedin_url = href
         elif (
-            "facebook.com/" in lower_href
-            and "sharer" not in lower_href
+            (social_host == "facebook.com" or social_host.endswith(".facebook.com"))
+            and "/sharer" not in social_path
+            and not social_path.startswith("/tr")
             and not result.facebook_url
         ):
             result.facebook_url = href
-        elif "instagram.com/" in lower_href and not result.instagram_url:
+        elif (
+            (social_host == "instagram.com" or social_host.endswith(".instagram.com"))
+            and not result.instagram_url
+        ):
             result.instagram_url = href
-        elif ("twitter.com/" in lower_href or "x.com/" in lower_href) and not result.twitter_url:
+        elif (
+            social_host in {"twitter.com", "x.com"}
+            or social_host.endswith((".twitter.com", ".x.com"))
+        ) and not result.twitter_url:
             result.twitter_url = href
 
     # 3. Tech stack
@@ -375,6 +429,79 @@ def parse_onsite_html(website_url: str, html: str) -> OnsiteIntelligence:
     if any(hint in lower_text or hint in raw_lower for hint in _BOOKING_CTA_HINTS):
         result.booking_cta_found = True
 
+    # 5. Operational & RCM buying signals strictly from observed website content
+    if any(k in lower_text for k in ("now hiring", "join our team", "careers", "open positions")):
+        if any(
+            k in lower_text
+            for k in (
+                "billing",
+                "medical coder",
+                "coding specialist",
+                "revenue cycle",
+                "rcm",
+                "credentialing",
+            )
+        ):
+            result.billing_coding_hiring = True
+            result.hiring_evidence.append("Billing/coding/RCM role listed on practice site")
+        if any(
+            k in lower_text
+            for k in (
+                "front desk",
+                "receptionist",
+                "patient coordinator",
+                "medical scheduler",
+                "office manager",
+            )
+        ):
+            result.front_desk_hiring = True
+            result.hiring_evidence.append("Front-desk/scheduling hiring mentioned onsite")
+
+    insurer_map = {
+        "Medicare": "medicare",
+        "Medicaid": "medicaid",
+        "Blue Cross Blue Shield": "blue cross",
+        "Aetna": "aetna",
+        "Cigna": "cigna",
+        "UnitedHealthcare": "unitedhealthcare",
+        "Humana": "humana",
+        "Tricare": "tricare",
+    }
+    found_insurers = [label for label, token in insurer_map.items() if token in lower_text]
+    if "bcbs" in lower_text and "Blue Cross Blue Shield" not in found_insurers:
+        found_insurers.append("Blue Cross Blue Shield")
+    result.accepted_insurances = found_insurers[:8]
+
+    if any(
+        k in lower_text
+        for k in (
+            "prior authorization",
+            "pre-authorization",
+            "preauthorization",
+            "precertification",
+        )
+    ):
+        result.prior_auth_mentions = True
+
+    for pat, label in (
+        (
+            r"(?:welcomes|welcome|joined our practice|joins our practice"
+            r"|new physician)\b[^.]{0,90}",
+            "New provider onboarding",
+        ),
+        (
+            r"(?:new location|second office|grand opening|now open in|opening soon|expanded)"
+            r"\b[^.]{0,90}",
+            "Practice expansion/new location",
+        ),
+    ):
+        for match in re.finditer(pat, text_only, flags=re.IGNORECASE):
+            snippet = re.sub(r"\s+", " ", match.group(0)).strip()[:120]
+            if label == "New provider onboarding" and len(result.new_provider_announcements) < 2:
+                result.new_provider_announcements.append(snippet)
+            elif label == "Practice expansion/new location" and len(result.expansion_signals) < 2:
+                result.expansion_signals.append(snippet)
+
     result.text_sample = text_only[:1500]
     return result
 
@@ -398,6 +525,8 @@ def _merge_onsite(primary: OnsiteIntelligence, extra: OnsiteIntelligence) -> Ons
         booking_cta_found=primary.booking_cta_found or extra.booking_cta_found,
         email=combined_emails[0] if combined_emails else None,
         emails=combined_emails,
+        phones=list(dict.fromkeys([*primary.phones, *extra.phones]))[:5],
+        fax_numbers=list(dict.fromkeys([*primary.fax_numbers, *extra.fax_numbers]))[:3],
         email_mx_valid=(
             primary.email_mx_valid
             if primary.email_mx_valid is not None
@@ -419,6 +548,21 @@ def _merge_onsite(primary: OnsiteIntelligence, extra: OnsiteIntelligence) -> Ons
             else extra.accepting_new_patients
         ),
         telehealth_available=primary.telehealth_available or extra.telehealth_available,
+        billing_coding_hiring=primary.billing_coding_hiring or extra.billing_coding_hiring,
+        front_desk_hiring=primary.front_desk_hiring or extra.front_desk_hiring,
+        prior_auth_mentions=primary.prior_auth_mentions or extra.prior_auth_mentions,
+        accepted_insurances=list(
+            dict.fromkeys([*primary.accepted_insurances, *extra.accepted_insurances])
+        )[:8],
+        hiring_evidence=list(
+            dict.fromkeys([*primary.hiring_evidence, *extra.hiring_evidence])
+        )[:4],
+        new_provider_announcements=list(
+            dict.fromkeys([*primary.new_provider_announcements, *extra.new_provider_announcements])
+        )[:3],
+        expansion_signals=list(
+            dict.fromkeys([*primary.expansion_signals, *extra.expansion_signals])
+        )[:3],
         domain_registered_date=primary.domain_registered_date or extra.domain_registered_date,
         domain_age_days=(
             primary.domain_age_days
@@ -511,12 +655,16 @@ def _parse_rdap_registration(data: Any) -> tuple[str | None, int | None]:
             dt = date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
         except ValueError:
             continue
+        if dt > datetime.now(UTC).date() or dt.year < 1985:
+            continue
         if earliest is None or dt < earliest:
             earliest = dt
 
     if earliest is None:
         return None, None
-    age_days = max(0, (datetime.now(UTC).date() - earliest).days)
+    age_days = (datetime.now(UTC).date() - earliest).days
+    if age_days < 0:
+        return None, None
     return earliest.isoformat(), age_days
 
 
@@ -545,10 +693,13 @@ async def check_domain_age_rdap(
             if isinstance(reg_str, str):
                 try:
                     dt = date.fromisoformat(reg_str[:10])
-                    age_val = max(0, (datetime.now(UTC).date() - dt).days)
+                    days = (datetime.now(UTC).date() - dt).days
+                    if days < 0 or dt.year < 1985:
+                        return None, None
+                    age_val = days
                 except ValueError:
-                    pass
-            return reg_str, age_val if isinstance(age_val, int) else None
+                    return None, None
+            return reg_str, age_val if isinstance(age_val, int) and age_val >= 0 else None
 
     try:
         client_timeout = httpx.Timeout(timeout, connect=min(timeout, 2.0))
@@ -601,6 +752,8 @@ def _sync_scrape_site(
                 booking_cta_found=bool(cached.get("booking_cta_found")),
                 email=cached.get("email"),
                 emails=list(cached.get("emails", [])),
+                phones=list(cached.get("phones", [])),
+                fax_numbers=list(cached.get("fax_numbers", [])),
                 email_mx_valid=cached.get("email_mx_valid"),
                 linkedin_url=cached.get("linkedin_url"),
                 facebook_url=cached.get("facebook_url"),
@@ -612,6 +765,13 @@ def _sync_scrape_site(
                 estimated_providers_onsite=int(cached.get("estimated_providers_onsite", 0)),
                 accepting_new_patients=cached.get("accepting_new_patients"),
                 telehealth_available=bool(cached.get("telehealth_available")),
+                billing_coding_hiring=bool(cached.get("billing_coding_hiring")),
+                front_desk_hiring=bool(cached.get("front_desk_hiring")),
+                prior_auth_mentions=bool(cached.get("prior_auth_mentions")),
+                accepted_insurances=list(cached.get("accepted_insurances", [])),
+                hiring_evidence=list(cached.get("hiring_evidence", [])),
+                new_provider_announcements=list(cached.get("new_provider_announcements", [])),
+                expansion_signals=list(cached.get("expansion_signals", [])),
                 domain_registered_date=cached.get("domain_registered_date"),
                 domain_age_days=cached.get("domain_age_days"),
                 text_sample=cached.get("text_sample", ""),

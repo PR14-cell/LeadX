@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
-from app.core.security import get_current_user_optional
+from app.core.security import require_permissions
 from app.db.session import get_db_session
 from app.models.security import User
 from app.schemas.research import RecordsExcelExportRequest
@@ -21,7 +21,7 @@ router = APIRouter(prefix="/exports", tags=["Export & Reporting"])
 )
 def export_all_leads_excel(
     session: Annotated[Session, Depends(get_db_session)],
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("export:generate"))],
 ) -> Response:
     stream = export_service.generate_leads_excel(session)
     filename = "Healthcare_Lead_Intelligence_Export.xlsx"
@@ -39,7 +39,7 @@ def export_all_leads_excel(
 )
 def export_lead_records_excel(
     payload: RecordsExcelExportRequest,
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("export:generate"))],
 ) -> Response:
     stream = export_service.generate_discovered_leads_excel(payload.items)
     filename = "leadx_leads_export.xlsx"
@@ -58,7 +58,7 @@ def export_lead_records_excel(
 def export_selected_leads_excel(
     practice_ids: list[uuid.UUID],
     session: Annotated[Session, Depends(get_db_session)],
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("export:generate"))],
 ) -> Response:
     stream = export_service.generate_leads_excel(session, practice_ids=practice_ids)
     filename = "Healthcare_Leads_Selection.xlsx"

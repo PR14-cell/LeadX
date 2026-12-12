@@ -1,9 +1,10 @@
 "use client";
 
 import React from "react";
-import { Search, Table, History, Upload, Code2, KeyRound } from "lucide-react";
+import { Search, Table, History, Activity, Upload, Code2, KeyRound, LogOut } from "lucide-react";
+import { AuthUser } from "../lib/api";
 
-export type NavTab = "extractor" | "leads" | "history" | "bulk" | "api";
+export type NavTab = "extractor" | "leads" | "history" | "intelligence" | "bulk" | "api";
 
 interface SidebarProps {
   currentTab: NavTab;
@@ -14,6 +15,9 @@ interface SidebarProps {
   googleMapsActive: boolean;
   aiBrainActive: boolean;
   onOpenConnections: () => void;
+  currentUser?: AuthUser | null;
+  canManageSecrets?: boolean;
+  onSignOut?: () => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -25,6 +29,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   googleMapsActive,
   aiBrainActive,
   onOpenConnections,
+  currentUser,
+  canManageSecrets = true,
+  onSignOut,
 }) => {
   const navItems = [
     {
@@ -43,6 +50,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
       label: "History",
       count: historyCount,
       icon: <History className="h-4 w-4" />,
+    },
+    {
+      id: "intelligence" as NavTab,
+      label: "Intelligence",
+      icon: <Activity className="h-4 w-4" />,
     },
     {
       id: "bulk" as NavTab,
@@ -90,17 +102,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </nav>
 
       {/* API Status Box */}
-      <div className="p-3 border-t border-zinc-200">
+      <div className="p-3 border-t border-zinc-200 space-y-2">
         <button
           onClick={onOpenConnections}
-          className="w-full rounded-md bg-white hover:bg-zinc-100/70 p-2.5 border border-zinc-200 text-left text-xs transition"
+          disabled={!canManageSecrets}
+          title={canManageSecrets ? "Manage private API keys" : "Admin role required to edit API keys"}
+          className="w-full rounded-md bg-white hover:bg-zinc-100/70 disabled:opacity-60 disabled:cursor-not-allowed p-2.5 border border-zinc-200 text-left text-xs transition"
         >
           <div className="flex items-center justify-between text-zinc-800 font-medium mb-2">
             <span className="flex items-center space-x-1.5">
               <KeyRound className="h-3.5 w-3.5 text-zinc-500" />
               <span>Data sources</span>
             </span>
-            <span className="text-[11px] text-zinc-500">Edit</span>
+            <span className="text-[11px] text-zinc-500">{canManageSecrets ? "Edit" : "Locked"}</span>
           </div>
 
           <div className="space-y-1 text-[11px] text-zinc-600">
@@ -124,6 +138,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </div>
           </div>
         </button>
+
+        {currentUser && (
+          <div className="flex items-center justify-between rounded-md border border-zinc-200 bg-white px-2.5 py-2 text-[11px]">
+            <div className="min-w-0">
+              <div className="truncate font-medium text-zinc-800">{currentUser.email}</div>
+              <div className="truncate text-[10px] text-zinc-400 uppercase tracking-wide">
+                {currentUser.roles[0] || "user"}
+              </div>
+            </div>
+            {onSignOut && (
+              <button
+                type="button"
+                onClick={onSignOut}
+                title="Sign out"
+                className="ml-2 rounded p-1 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        )}
       </div>
     </aside>
   );

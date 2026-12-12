@@ -85,12 +85,12 @@ def _sample_cms_organization():
 
 @patch("app.services.npi.query_cms_registry", new_callable=AsyncMock)
 def test_npi_search_and_history_logging(
-    mock_query: AsyncMock, practice_client: TestClient, practice_engine
+    mock_query: AsyncMock, auth_client: TestClient, practice_engine
 ):
     mock_query.return_value = _sample_cms_individual()
 
     payload = {"first_name": "Marcus", "last_name": "Welby", "state": "CA"}
-    resp = practice_client.post("/api/v1/research/npi/search", json=payload)
+    resp = auth_client.post("/api/v1/research/npi/search", json=payload)
     assert resp.status_code == 200
     data = resp.json()
     assert data["success"] is True
@@ -111,10 +111,10 @@ def test_npi_search_and_history_logging(
 
 @patch("app.services.npi.query_cms_registry", new_callable=AsyncMock)
 def test_npi_cross_referencing_with_existing_local_provider(
-    mock_query: AsyncMock, practice_client: TestClient
+    mock_query: AsyncMock, auth_client: TestClient
 ):
     # 1. Pre-create local provider with same NPI
-    practice_client.post(
+    auth_client.post(
         "/api/v1/entities/providers",
         json={
             "npi": "1982736450",
@@ -125,7 +125,7 @@ def test_npi_cross_referencing_with_existing_local_provider(
 
     # 2. Search CMS NPI
     mock_query.return_value = _sample_cms_individual()
-    resp = practice_client.post(
+    resp = auth_client.post(
         "/api/v1/research/npi/search", json={"npi": "1982736450"}
     )
     assert resp.status_code == 200
@@ -138,11 +138,11 @@ def test_npi_cross_referencing_with_existing_local_provider(
 
 @patch("app.services.npi.query_cms_registry", new_callable=AsyncMock)
 def test_npi_import_individual_provider(
-    mock_query: AsyncMock, practice_client: TestClient, practice_engine
+    mock_query: AsyncMock, auth_client: TestClient, practice_engine
 ):
     mock_query.return_value = _sample_cms_individual()
 
-    import_resp = practice_client.post(
+    import_resp = auth_client.post(
         "/api/v1/research/npi/import",
         json={"npi": "1982736450"},
     )
@@ -164,11 +164,11 @@ def test_npi_import_individual_provider(
 
 @patch("app.services.npi.query_cms_registry", new_callable=AsyncMock)
 def test_npi_import_organization_as_practice_and_location(
-    mock_query: AsyncMock, practice_client: TestClient, practice_engine
+    mock_query: AsyncMock, auth_client: TestClient, practice_engine
 ):
     mock_query.return_value = _sample_cms_organization()
 
-    import_resp = practice_client.post(
+    import_resp = auth_client.post(
         "/api/v1/research/npi/import",
         json={"npi": "1847392015"},
     )
@@ -198,8 +198,8 @@ def test_npi_import_organization_as_practice_and_location(
 
 
 @patch("app.services.npi.query_cms_registry", new_callable=AsyncMock)
-def test_npi_lookup_not_found(mock_query: AsyncMock, practice_client: TestClient):
+def test_npi_lookup_not_found(mock_query: AsyncMock, auth_client: TestClient):
     mock_query.return_value = {"result_count": 0, "results": []}
 
-    lookup_resp = practice_client.get("/api/v1/research/npi/lookup/9999999999")
+    lookup_resp = auth_client.get("/api/v1/research/npi/lookup/9999999999")
     assert lookup_resp.status_code == 404

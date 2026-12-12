@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
-from app.core.security import get_current_user_optional
+from app.core.security import require_permissions
 from app.db.session import get_db_session
 from app.models.security import User
 from app.schemas.npi import (
@@ -29,7 +29,7 @@ async def search_npi_registry(
     payload: NPISearchRequest,
     session: Annotated[Session, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_settings)],
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("npi:search"))],
 ) -> NPISearchResponse:
     actor_user_id = current_user.id if current_user else None
     try:
@@ -52,7 +52,7 @@ async def lookup_npi_record(
     npi: str,
     session: Annotated[Session, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_settings)],
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("npi:search"))],
 ) -> NPIRecord:
     actor_user_id = current_user.id if current_user else None
     try:
@@ -81,7 +81,7 @@ async def import_npi_to_database(
     payload: NPIImportRequest,
     session: Annotated[Session, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_settings)],
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("npi:import"))],
 ) -> NPIImportResponse:
     actor_user_id = current_user.id if current_user else None
     try:

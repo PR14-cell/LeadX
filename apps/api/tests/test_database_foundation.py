@@ -141,12 +141,12 @@ def test_sqlite_foundation_creates_core_entities() -> None:
         assert stored_affiliation is not None
 
 
-def test_api_exposes_practice_endpoints(practice_client) -> None:
-    response = practice_client.get("/api/v1/entities/practices")
+def test_api_exposes_practice_endpoints(auth_client) -> None:
+    response = auth_client.get("/api/v1/entities/practices")
     assert response.status_code == 200
     assert response.json()["total"] == 0
 
-    create_response = practice_client.post(
+    create_response = auth_client.post(
         "/api/v1/entities/practices",
         json={
             "practice_name": "Lakeview Pediatrics",

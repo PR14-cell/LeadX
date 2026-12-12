@@ -34,9 +34,9 @@ def make_practice(name: str, domain: str | None) -> Practice:
 
 
 def test_practice_crud_persists_across_requests_and_audits(
-    practice_client, practice_engine
+    auth_client, practice_engine
 ) -> None:
-    created = practice_client.post(
+    created = auth_client.post(
         "/api/v1/entities/practices",
         json=practice_payload(
             "Northside Family Clinic",
@@ -51,11 +51,11 @@ def test_practice_crud_persists_across_requests_and_audits(
     assert created_body["normalized_domain"] == "northside.example"
     assert created_body["normalized_phone"] == "15551234567"
 
-    fetched = practice_client.get(f"/api/v1/entities/practices/{practice_id}")
+    fetched = auth_client.get(f"/api/v1/entities/practices/{practice_id}")
     assert fetched.status_code == 200
     assert fetched.json()["id"] == practice_id
 
-    updated = practice_client.patch(
+    updated = auth_client.patch(
         f"/api/v1/entities/practices/{practice_id}",
         json={"verification_status": "verified", "description": "Primary care"},
     )
@@ -63,9 +63,9 @@ def test_practice_crud_persists_across_requests_and_audits(
     assert updated.json()["verification_status"] == "verified"
     assert updated.json()["description"] == "Primary care"
 
-    archived = practice_client.delete(f"/api/v1/entities/practices/{practice_id}")
+    archived = auth_client.delete(f"/api/v1/entities/practices/{practice_id}")
     assert archived.status_code == 204
-    fetched_again = practice_client.get(f"/api/v1/entities/practices/{practice_id}")
+    fetched_again = auth_client.get(f"/api/v1/entities/practices/{practice_id}")
     assert fetched_again.json()["status"] == "archived"
 
     with Session(practice_engine) as session:
@@ -79,7 +79,7 @@ def test_practice_crud_persists_across_requests_and_audits(
     }
 
 
-def test_practice_filtering_sorting_and_pagination(practice_client, practice_engine) -> None:
+def test_practice_filtering_sorting_and_pagination(auth_client, practice_engine) -> None:
     with Session(practice_engine) as session:
         specialty = Specialty(
             canonical_name="Family Medicine",
@@ -89,7 +89,7 @@ def test_practice_filtering_sorting_and_pagination(practice_client, practice_eng
         session.commit()
         specialty_id = specialty.id
 
-    alpha = practice_client.post(
+    alpha = auth_client.post(
         "/api/v1/entities/practices",
         json={
             **practice_payload("Alpha Clinic", website="https://alpha.example"),
@@ -97,11 +97,11 @@ def test_practice_filtering_sorting_and_pagination(practice_client, practice_eng
             "verification_status": "verified",
         },
     ).json()
-    practice_client.post(
+    auth_client.post(
         "/api/v1/entities/practices",
         json=practice_payload("Bravo Clinic", website="https://bravo.example"),
     )
-    practice_client.post(
+    auth_client.post(
         "/api/v1/entities/practices",
         json=practice_payload("Charlie Clinic", website="https://charlie.example"),
     )
@@ -123,7 +123,7 @@ def test_practice_filtering_sorting_and_pagination(practice_client, practice_eng
         session.commit()
         location_id = location.id
 
-    page = practice_client.get(
+    page = auth_client.get(
         "/api/v1/entities/practices",
         params={"search": "clinic", "limit": 1, "offset": 1, "sort_by": "practice_name"},
     )
@@ -131,7 +131,7 @@ def test_practice_filtering_sorting_and_pagination(practice_client, practice_eng
     assert page.json()["total"] == 3
     assert page.json()["items"][0]["practice_name"] == "Bravo Clinic"
 
-    filtered = practice_client.get(
+    filtered = auth_client.get(
         "/api/v1/entities/practices",
         params={
             "specialty_id": str(specialty_id),
@@ -145,21 +145,21 @@ def test_practice_filtering_sorting_and_pagination(practice_client, practice_eng
 
 
 def test_duplicate_practice_is_rejected_by_service_and_database(
-    practice_client, practice_engine
+    auth_client, practice_engine
 ) -> None:
-    first = practice_client.post(
+    first = auth_client.post(
         "/api/v1/entities/practices",
         json=practice_payload("Lakeview Pediatrics", website="https://lakeview.example"),
     )
-    duplicate = practice_client.post(
+    duplicate = auth_client.post(
         "/api/v1/entities/practices",
         json=practice_payload("Another Name", website="https://lakeview.example"),
     )
-    no_contact = practice_client.post(
+    no_contact = auth_client.post(
         "/api/v1/entities/practices",
         json=practice_payload("No Contact Clinic"),
     )
-    duplicate_no_contact = practice_client.post(
+    duplicate_no_contact = auth_client.post(
         "/api/v1/entities/practices",
         json=practice_payload("No Contact Clinic"),
     )
@@ -183,17 +183,17 @@ def test_duplicate_practice_is_rejected_by_service_and_database(
 
 
 def test_invalid_input_and_unknown_specialty_are_rejected_without_writes(
-    practice_client, practice_engine
+    auth_client, practice_engine
 ) -> None:
-    invalid_url = practice_client.post(
+    invalid_url = auth_client.post(
         "/api/v1/entities/practices",
         json=practice_payload("Bad URL", website="file:///private/data"),
     )
-    invalid_count = practice_client.post(
+    invalid_count = auth_client.post(
         "/api/v1/entities/practices",
         json={**practice_payload("Negative Count"), "provider_count": -1},
     )
-    unknown_specialty = practice_client.post(
+    unknown_specialty = auth_client.post(
         "/api/v1/entities/practices",
         json={**practice_payload("Unknown Specialty"), "specialty_ids": [str(uuid4())]},
     )
@@ -221,7 +221,7 @@ def test_db_session_dependency_rolls_back_on_error(practice_engine) -> None:
 
 def test_model_metadata_contains_all_tables_and_expected_foreign_keys(practice_engine) -> None:
     inspector = inspect(practice_engine)
-    assert len(inspector.get_table_names()) == 26
+    assert len(inspector.get_table_names()) == 31
     location_forekeys = inspector.get_foreign_keys("practice_locations")
     assert any(
         foreign_key["referred_table"] == "practices"
@@ -241,7 +241,7 @@ def test_alembic_schema_migration_upgrade_and_downgrade(tmp_path, monkeypatch) -
     command.upgrade(config, "head")
     command.check(config)
     engine = create_engine(database_url)
-    assert len(inspect(engine).get_table_names()) == 27
+    assert len(inspect(engine).get_table_names()) == 32
 
     command.downgrade(config, "0001_enable_pgvector")
     assert inspect(engine).get_table_names() == ["alembic_version"]

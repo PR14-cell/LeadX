@@ -4,7 +4,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
-from app.core.security import get_current_user_optional
+from app.core.security import require_permissions
 from app.db.session import get_db_session
 from app.models.security import User
 from app.schemas.provider import (
@@ -44,6 +44,7 @@ def _raise_provider_error(error: Exception) -> None:
 )
 def list_providers(
     session: Annotated[Session, Depends(get_db_session)],
+    current_user: Annotated[User, Depends(require_permissions("practices:read"))],
     search: Annotated[str | None, Query(max_length=200)] = None,
     npi: Annotated[str | None, Query(max_length=10)] = None,
     specialty: Annotated[str | None, Query(max_length=160)] = None,
@@ -52,7 +53,6 @@ def list_providers(
     provider_status: Annotated[str | None, Query(alias="status")] = "active",
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
 ) -> ProviderPage:
     return provider_service.list_providers(
         session,
@@ -76,7 +76,7 @@ def list_providers(
 def create_provider(
     payload: ProviderCreate,
     session: Annotated[Session, Depends(get_db_session)],
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("practices:write"))],
 ) -> ProviderRead:
     actor_user_id = current_user.id if current_user else None
     try:
@@ -95,7 +95,7 @@ def create_provider(
 def get_provider(
     provider_id: uuid.UUID,
     session: Annotated[Session, Depends(get_db_session)],
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("practices:read"))],
 ) -> ProviderRead:
     try:
         return provider_service.get_provider(session, provider_id)
@@ -112,7 +112,7 @@ def update_provider(
     provider_id: uuid.UUID,
     payload: ProviderUpdate,
     session: Annotated[Session, Depends(get_db_session)],
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("practices:write"))],
 ) -> ProviderRead:
     actor_user_id = current_user.id if current_user else None
     try:
@@ -133,7 +133,7 @@ def add_affiliation(
     provider_id: uuid.UUID,
     payload: ProviderAffiliationCreate,
     session: Annotated[Session, Depends(get_db_session)],
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("practices:write"))],
 ) -> ProviderAffiliationRead:
     actor_user_id = current_user.id if current_user else None
     try:
@@ -152,7 +152,7 @@ def add_affiliation(
 def list_affiliations(
     provider_id: uuid.UUID,
     session: Annotated[Session, Depends(get_db_session)],
-    current_user: Annotated[User | None, Depends(get_current_user_optional)] = None,
+    current_user: Annotated[User, Depends(require_permissions("practices:read"))],
 ) -> list[ProviderAffiliationRead]:
     try:
         return provider_service.list_affiliations(session, provider_id)

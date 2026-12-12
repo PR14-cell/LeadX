@@ -55,7 +55,7 @@ def test_ai_cross_reference_catches_generic_stopword_overlap():
     assert result.verification_confidence < 85.0
 
 
-def test_discover_all_sources_endpoint(practice_client: TestClient, monkeypatch):
+def test_discover_all_sources_endpoint(auth_client: TestClient, monkeypatch):
     async def _fake_cms(*args, **kwargs):
         return {
             "results": [
@@ -78,7 +78,7 @@ def test_discover_all_sources_endpoint(practice_client: TestClient, monkeypatch)
         }
 
     monkeypatch.setattr("app.services.npi.query_cms_registry", _fake_cms)
-    resp = practice_client.post(
+    resp = auth_client.post(
         "/api/v1/research/discover",
         json={
             "category": "Cardiology",
@@ -93,8 +93,8 @@ def test_discover_all_sources_endpoint(practice_client: TestClient, monkeypatch)
     assert data["total_count"] == 1
     assert data["items"][0]["npi"] == "1112223334"
     assert data["items"][0]["name"] == "Midwest Heart Clinic"
-    assert "google.com" in (data["items"][0]["google_maps_url"] or "")
-    assert "doximity.com" in (data["items"][0]["doximity_url"] or "")
+    assert data["items"][0]["google_maps_url"] is None
+    assert data["items"][0]["doximity_url"] is None
 
 
 def test_onsite_html_scraper_extracts_socials_emails_and_providers():
@@ -126,7 +126,7 @@ def test_onsite_html_scraper_extracts_socials_emails_and_providers():
 
 
 def test_google_maps_cross_reference_discovery_and_integrations_status(
-    practice_client: TestClient, monkeypatch
+    auth_client: TestClient, monkeypatch
 ):
     from app.services.google_maps import GooglePlaceRecord
     from app.services.onsite_scraper import OnsiteIntelligence
@@ -191,11 +191,11 @@ def test_google_maps_cross_reference_discovery_and_integrations_status(
     monkeypatch.setattr("app.services.npi.query_cms_registry", _fake_cms)
     monkeypatch.setattr("app.services.onsite_scraper.scrape_onsite_website", _fake_onsite)
 
-    status_resp = practice_client.get("/api/v1/research/integrations/status")
+    status_resp = auth_client.get("/api/v1/research/integrations/status")
     assert status_resp.status_code == 200
     assert status_resp.json()["npi_registry_status"] == "live"
 
-    resp = practice_client.post(
+    resp = auth_client.post(
         "/api/v1/research/discover",
         json={
             "category": "Cardiology",
@@ -222,8 +222,8 @@ def test_google_maps_cross_reference_discovery_and_integrations_status(
     assert item["npi"] == "1112223334"
 
 
-def test_ai_cross_reference_endpoint(practice_client: TestClient):
-    resp = practice_client.post(
+def test_ai_cross_reference_endpoint(auth_client: TestClient):
+    resp = auth_client.post(
         "/api/v1/research/ai-cross-reference",
         json={
             "npi": "1122334455",
@@ -244,7 +244,7 @@ def test_ai_cross_reference_endpoint(practice_client: TestClient):
     assert data["verification_confidence"] >= 80.0
 
 
-def test_double_validation_deduplication_rule(practice_client: TestClient):
+def test_double_validation_deduplication_rule(auth_client: TestClient):
     items = [
         {
             "id": "1",
@@ -276,7 +276,7 @@ def test_double_validation_deduplication_rule(practice_client: TestClient):
             "email": "frontdesk@aspendental-chicago.com",
         },
     ]
-    resp = practice_client.post("/api/v1/research/deduplicate", json={"items": items})
+    resp = auth_client.post("/api/v1/research/deduplicate", json={"items": items})
     assert resp.status_code == 200
     data = resp.json()
     assert data["before_count"] == 3
@@ -287,7 +287,7 @@ def test_double_validation_deduplication_rule(practice_client: TestClient):
 
 
 def test_discovery_cache_revalidate_history_and_country(
-    practice_client: TestClient, monkeypatch
+    auth_client: TestClient, monkeypatch
 ):
     call_counter = {"cms": 0}
 
@@ -324,20 +324,20 @@ def test_discovery_cache_revalidate_history_and_country(
         "postal_code": "60657",
         "limit": 5,
     }
-    first = practice_client.post("/api/v1/research/discover", json=req_body)
+    first = auth_client.post("/api/v1/research/discover", json=req_body)
     assert first.status_code == 200
     assert first.json()["from_cache"] is False
     first_calls = call_counter["cms"]
     assert first_calls >= 1
 
     # Second identical search hits cache without calling CMS again
-    second = practice_client.post("/api/v1/research/discover", json=req_body)
+    second = auth_client.post("/api/v1/research/discover", json=req_body)
     assert second.status_code == 200
     assert second.json()["from_cache"] is True
     assert call_counter["cms"] == first_calls
 
     # Revalidate with force_refresh=True hits CMS again
-    third = practice_client.post(
+    third = auth_client.post(
         "/api/v1/research/discover", json={**req_body, "force_refresh": True}
     )
     assert third.status_code == 200
@@ -345,24 +345,24 @@ def test_discovery_cache_revalidate_history_and_country(
     assert call_counter["cms"] > first_calls
 
     # History contains all 3 runs and can load/delete a run
-    hist_resp = practice_client.get("/api/v1/research/history")
+    hist_resp = auth_client.get("/api/v1/research/history")
     assert hist_resp.status_code == 200
     hist = hist_resp.json()
     assert len(hist) == 3
     run_id = hist[0]["id"]
 
-    load_resp = practice_client.get(f"/api/v1/research/history/{run_id}")
+    load_resp = auth_client.get(f"/api/v1/research/history/{run_id}")
     assert load_resp.status_code == 200
     assert load_resp.json()["items"][0]["npi"] == "1231231234"
 
-    del_resp = practice_client.delete(f"/api/v1/research/history/{run_id}")
+    del_resp = auth_client.delete(f"/api/v1/research/history/{run_id}")
     assert del_resp.status_code == 204
 
 
-def test_country_canada_and_streaming_live_numbers(practice_client: TestClient):
+def test_country_canada_and_streaming_live_numbers(auth_client: TestClient):
     import json
 
-    resp = practice_client.post(
+    resp = auth_client.post(
         "/api/v1/research/discover/stream",
         json={
             "category": "Dental",
@@ -370,6 +370,7 @@ def test_country_canada_and_streaming_live_numbers(practice_client: TestClient):
             "state": "ON",
             "city": "Toronto",
             "limit": 5,
+            "allow_demo_fallback": True,
         },
     )
     assert resp.status_code == 200
@@ -381,6 +382,7 @@ def test_country_canada_and_streaming_live_numbers(practice_client: TestClient):
     final = lines[-1]["response"]
     assert final["items"][0]["country"] == "CA"
     assert final["items"][0]["state"] == "ON"
+    assert final["items"][0]["is_demo_data"] is True
 
 
 def test_onsite_scraper_obfuscated_email_and_contact_subpage():
@@ -398,7 +400,7 @@ def test_onsite_scraper_obfuscated_email_and_contact_subpage():
     assert sub == "https://sunnyclinic.org/contact-us"
 
 
-def test_complete_country_regions_and_resolution(practice_client: TestClient):
+def test_complete_country_regions_and_resolution(auth_client: TestClient):
     from app.services.regions import REGIONS_BY_COUNTRY, resolve_region_name
 
     assert len(REGIONS_BY_COUNTRY["US"]) == 52  # 50 states + DC + PR
@@ -414,13 +416,14 @@ def test_complete_country_regions_and_resolution(practice_client: TestClient):
     assert resolve_region_name("IN", "OD") == "Odisha"
     assert resolve_region_name("IN", "UK") == "Uttarakhand"
 
-    resp = practice_client.post(
+    resp = auth_client.post(
         "/api/v1/research/discover",
         json={
             "category": "Dental",
             "country": "IN",
             "state": "OD",
             "limit": 5,
+            "allow_demo_fallback": True,
         },
     )
     assert resp.status_code == 200
@@ -428,10 +431,11 @@ def test_complete_country_regions_and_resolution(practice_client: TestClient):
     assert data["items"][0]["country"] == "IN"
     assert data["items"][0]["state"] == "OD"
     assert data["items"][0]["city"] == "Odisha"
+    assert data["items"][0]["is_demo_data"] is True
 
 
 def test_private_vault_storage_never_exposes_plaintext_keys(
-    practice_client: TestClient, settings
+    auth_client: TestClient, settings
 ):
     from app.services import secrets_vault
 
@@ -439,7 +443,7 @@ def test_private_vault_storage_never_exposes_plaintext_keys(
     secret_gemini = "AIzaSyPrivateTestGeminiKey987654"
     secret_openai = "sk-proj-PrivateTestOpenAIKey654321"
 
-    save_resp = practice_client.put(
+    save_resp = auth_client.put(
         "/api/v1/research/secrets",
         json={
             "google_maps_api_key": secret_gmaps,
@@ -471,18 +475,18 @@ def test_private_vault_storage_never_exposes_plaintext_keys(
     assert secret_openai not in raw_disk
 
     # GET endpoints expose masked metadata only
-    status_resp = practice_client.get("/api/v1/research/secrets")
+    status_resp = auth_client.get("/api/v1/research/secrets")
     assert status_resp.status_code == 200
     assert secret_openai not in status_resp.text
     assert status_resp.json()["openai"]["masked_hint"] == "sk-p••••4321"
 
-    integ_resp = practice_client.get("/api/v1/research/integrations/status")
+    integ_resp = auth_client.get("/api/v1/research/integrations/status")
     assert integ_resp.status_code == 200
     assert integ_resp.json()["google_maps_configured"] is True
     assert integ_resp.json()["openai_configured"] is True
 
     # Clearing removes keys cleanly
-    clear_resp = practice_client.put(
+    clear_resp = auth_client.put(
         "/api/v1/research/secrets",
         json={"clear_google_maps": True, "clear_openai": True, "ai_provider": "auto"},
     )
@@ -492,7 +496,7 @@ def test_private_vault_storage_never_exposes_plaintext_keys(
 
 
 def test_real_provider_routing_headers_and_verification(
-    practice_client: TestClient, monkeypatch
+    auth_client: TestClient, monkeypatch
 ):
     captured: dict[str, object] = {}
 
@@ -585,7 +589,7 @@ def test_real_provider_routing_headers_and_verification(
     monkeypatch.setattr("app.services.ai_reasoning.httpx.Client", _FakeSyncClient)
 
     # 1. Google Maps verification surfaces actionable fix without leaking secret key
-    gmaps_test = practice_client.post(
+    gmaps_test = auth_client.post(
         "/api/v1/research/secrets/verify",
         json={"provider": "google_maps", "api_key": "AIzaSySecretGmapsTest"},
     )
@@ -595,11 +599,11 @@ def test_real_provider_routing_headers_and_verification(
     assert "AIzaSySecretGmapsTest" not in gmaps_test.json()["message"]
 
     # 2. Gemini sends key in x-goog-api-key header, NOT in URL query params
-    practice_client.put(
+    auth_client.put(
         "/api/v1/research/secrets",
         json={"gemini_api_key": "AIzaSyVaultGeminiKey99", "ai_provider": "gemini"},
     )
-    ai_gemini = practice_client.post(
+    ai_gemini = auth_client.post(
         "/api/v1/research/ai-cross-reference",
         json={"practice_name": "Northside Heart Clinic"},
     )
@@ -609,7 +613,7 @@ def test_real_provider_routing_headers_and_verification(
     assert captured["last_headers"]["x-goog-api-key"] == "AIzaSyVaultGeminiKey99"  # type: ignore[index]
 
     # 3. Auto-provider with sk- override key routes cleanly to OpenAI instead of Gemini
-    ai_openai = practice_client.post(
+    ai_openai = auth_client.post(
         "/api/v1/research/ai-cross-reference",
         json={
             "practice_name": "Northside Heart Clinic",
@@ -621,8 +625,8 @@ def test_real_provider_routing_headers_and_verification(
     assert ai_openai.json()["llm_model_used"] == "gpt-4o-mini"
 
 
-def test_manual_cms_nppes_setup_and_verify(practice_client: TestClient, monkeypatch):
-    initial = practice_client.get("/api/v1/research/secrets")
+def test_manual_cms_nppes_setup_and_verify(auth_client: TestClient, monkeypatch):
+    initial = auth_client.get("/api/v1/research/secrets")
     assert initial.status_code == 200
     assert initial.json()["cms_nppes"]["configured"] is False
 
@@ -631,14 +635,14 @@ def test_manual_cms_nppes_setup_and_verify(practice_client: TestClient, monkeypa
 
     monkeypatch.setattr("app.services.npi.query_cms_registry", _fake_cms)
 
-    verify = practice_client.post(
+    verify = auth_client.post(
         "/api/v1/research/secrets/verify",
         json={"provider": "cms_nppes", "base_url": "https://npiregistry.cms.hhs.gov/api/"},
     )
     assert verify.status_code == 200
     assert verify.json()["ok"] is True
 
-    saved = practice_client.put(
+    saved = auth_client.put(
         "/api/v1/research/secrets",
         json={"cms_npi_url": "https://npiregistry.cms.hhs.gov/api/", "cms_npi_enabled": True},
     )
@@ -646,7 +650,7 @@ def test_manual_cms_nppes_setup_and_verify(practice_client: TestClient, monkeypa
     assert saved.json()["cms_nppes"]["configured"] is True
     assert saved.json()["cms_nppes"]["source"] == "vault"
 
-    cleared = practice_client.put(
+    cleared = auth_client.put(
         "/api/v1/research/secrets",
         json={"clear_cms_npi": True},
     )
@@ -698,7 +702,7 @@ def test_onsite_scraper_cfemail_jsonld_agency_filter_and_subpages():
 
 
 def test_search_engine_domain_filter_and_batch_zip_plus_saved_leads(
-    practice_client: TestClient, monkeypatch
+    auth_client: TestClient, monkeypatch
 ):
     from app.services.search_engines import extract_candidate_website_from_html
 
@@ -740,7 +744,7 @@ def test_search_engine_domain_filter_and_batch_zip_plus_saved_leads(
 
     monkeypatch.setattr("app.services.npi.query_cms_registry", _fake_cms)
 
-    batch_resp = practice_client.post(
+    batch_resp = auth_client.post(
         "/api/v1/research/discover",
         json={
             "category": "Dental",
@@ -756,24 +760,24 @@ def test_search_engine_domain_filter_and_batch_zip_plus_saved_leads(
     assert "60611" in zips_queried
 
     leads = batch_resp.json()["items"]
-    put_resp = practice_client.put("/api/v1/research/saved-leads", json={"items": leads})
+    put_resp = auth_client.put("/api/v1/research/saved-leads", json={"items": leads})
     assert put_resp.status_code == 200
     assert put_resp.json()["saved"] == len(leads)
 
-    get_saved = practice_client.get("/api/v1/research/saved-leads")
+    get_saved = auth_client.get("/api/v1/research/saved-leads")
     assert get_saved.status_code == 200
     assert len(get_saved.json()) == len(leads)
 
     lead_id = leads[0]["id"]
-    patch_resp = practice_client.patch(
+    patch_resp = auth_client.patch(
         f"/api/v1/research/saved-leads/{lead_id}", json={"outreach_status": "contacted"}
     )
     assert patch_resp.status_code == 200
-    reloaded = practice_client.get("/api/v1/research/saved-leads").json()
+    reloaded = auth_client.get("/api/v1/research/saved-leads").json()
     matched = next(item for item in reloaded if item["id"] == lead_id)
     assert matched["outreach_status"] == "contacted"
 
-    csv_resp = practice_client.post(
+    csv_resp = auth_client.post(
         "/api/v1/research/enrich-csv",
         json={
             "rows": [
@@ -792,7 +796,7 @@ def test_search_engine_domain_filter_and_batch_zip_plus_saved_leads(
 
 
 def test_priority_newly_opened_small_direct_and_bing_directory_matches(
-    practice_client: TestClient, monkeypatch
+    auth_client: TestClient, monkeypatch
 ):
     from app.services.lead_qualifier import classify_phone_type
     from app.services.search_engines import extract_directory_profiles_from_html
@@ -801,7 +805,21 @@ def test_priority_newly_opened_small_direct_and_bing_directory_matches(
     assert classify_phone_type(
         "312-555-0144", website_text="Please press 1 for scheduling or dial extension 204"
     )[0] == "likely_ivr"
-    assert classify_phone_type("312-555-0144", users_count=2)[0] == "direct_local"
+    assert classify_phone_type("312-555-0144", users_count=2)[0] == "main_reception"
+    assert (
+        classify_phone_type("312-555-0144", users_count=1, is_solo_npi=True)[0]
+        == "likely_direct"
+    )
+    assert (
+        classify_phone_type(
+            "312-555-0144",
+            users_count=1,
+            onsite_phone_matched=True,
+            sources_corroborated=2,
+            is_solo_npi=True,
+        )[0]
+        == "verified_direct"
+    )
 
     bing_html = """
     <a href="https://www.yelp.com/biz/lakeview-dental-chicago">Lakeview Dental - Chicago, IL</a>
@@ -869,7 +887,7 @@ def test_priority_newly_opened_small_direct_and_bing_directory_matches(
         }
 
     monkeypatch.setattr("app.services.npi.query_cms_registry", _fake_cms)
-    resp = practice_client.post(
+    resp = auth_client.post(
         "/api/v1/research/discover",
         json={
             "category": "Dental",
@@ -886,13 +904,13 @@ def test_priority_newly_opened_small_direct_and_bing_directory_matches(
     # Newly opened small practice with direct local line ranks #1 ahead of 1-800 hospital group
     assert items[0]["npi"] == "1999999992"
     assert items[0]["is_newly_opened"] is True
-    assert items[0]["phone_type"] == "direct_local"
+    assert items[0]["phone_type"] == "likely_direct"
     assert items[1]["phone_type"] == "toll_free"
     assert items[0]["lead_score"] > items[1]["lead_score"]
 
 
 def test_custom_high_limit_above_fifty_and_validation_cap(
-    practice_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    auth_client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     observed_limits: list[str] = []
 
@@ -921,7 +939,7 @@ def test_custom_high_limit_above_fifty_and_validation_cap(
         }
 
     monkeypatch.setattr("app.services.npi.query_cms_registry", _fake_cms)
-    resp = practice_client.post(
+    resp = auth_client.post(
         "/api/v1/research/discover",
         json={
             "category": "Cardiology",
@@ -944,7 +962,7 @@ def test_custom_high_limit_above_fifty_and_validation_cap(
     assert observed_limits and int(observed_limits[0]) == 75
     assert len(resp.json()["items"]) == 75
 
-    too_high = practice_client.post(
+    too_high = auth_client.post(
         "/api/v1/research/discover",
         json={"category": "Cardiology", "limit": 501},
     )
@@ -952,7 +970,7 @@ def test_custom_high_limit_above_fifty_and_validation_cap(
 
 
 def test_new_clinic_low_reviews_minimal_site_and_chain_exclusion(
-    practice_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    auth_client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from app.services.google_maps import GooglePlaceRecord
     from app.services.lead_qualifier import (
@@ -1055,7 +1073,7 @@ def test_new_clinic_low_reviews_minimal_site_and_chain_exclusion(
         )(),
     )
 
-    resp = practice_client.post(
+    resp = auth_client.post(
         "/api/v1/research/discover",
         json={
             "category": "Urgent Care",
@@ -1065,7 +1083,7 @@ def test_new_clinic_low_reviews_minimal_site_and_chain_exclusion(
             "states": ["IL"],
             "limit": 25,
             "max_reviews": 20,
-            "line_filter": "direct_local",
+            "line_filter": "any",
             "exclude_chains": True,
             "sources": {
                 "npi": True,
@@ -1082,12 +1100,13 @@ def test_new_clinic_low_reviews_minimal_site_and_chain_exclusion(
     items = resp.json()["items"]
     assert len(items) == 1
     assert items[0]["facility_name"] == "Riverfront Solo Urgent Care"
+    assert items[0]["phone_type"] == "main_reception"
     assert items[0]["website_footprint"] == "minimal_booking"
     assert items[0]["reviews_count"] == 4
     assert items[0]["is_newly_opened"] is True
 
 
-def test_shared_director_dedupe_and_excel_records_export(practice_client: TestClient) -> None:
+def test_shared_director_dedupe_and_excel_records_export(auth_client: TestClient) -> None:
     from app.services.dedupe import deduplicate_records
 
     rows = [
@@ -1113,7 +1132,7 @@ def test_shared_director_dedupe_and_excel_records_export(practice_client: TestCl
     assert removed == 1
     assert "shared_director" in reasons[0]
 
-    excel_resp = practice_client.post(
+    excel_resp = auth_client.post(
         "/api/v1/exports/leads/records/excel",
         json={
             "items": [
@@ -1141,7 +1160,7 @@ def test_shared_director_dedupe_and_excel_records_export(practice_client: TestCl
     assert excel_resp.content[:2] == b"PK"
 
 
-def test_outbound_guard_retry_circuit_breaker_and_reset(practice_client: TestClient) -> None:
+def test_outbound_guard_retry_circuit_breaker_and_reset(auth_client: TestClient) -> None:
     import asyncio
 
     from app.services import outbound_guard
@@ -1213,7 +1232,7 @@ def test_outbound_guard_retry_circuit_breaker_and_reset(practice_client: TestCli
         warnings = outbound_guard.collect_open_circuit_warnings()
         assert any("blocked.clinic.example" in w for w in warnings)
 
-        reset_resp = practice_client.post("/api/v1/research/outbound/reset")
+        reset_resp = auth_client.post("/api/v1/research/outbound/reset")
         assert reset_resp.status_code == 200
         assert all(row["state"] != "open" for row in reset_resp.json()["host_health"])
     finally:
@@ -1222,7 +1241,7 @@ def test_outbound_guard_retry_circuit_breaker_and_reset(practice_client: TestCli
 
 
 def test_precheck_signals_and_deep_inspect_ssrf_and_safety_vault(
-    practice_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    auth_client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from app.services.onsite_scraper import parse_onsite_html
 
@@ -1250,7 +1269,7 @@ def test_precheck_signals_and_deep_inspect_ssrf_and_safety_vault(
     assert chal.reachable is False
 
     # Deep inspect rejects internal/private targets cleanly via SSRF policy
-    ssrf_resp = practice_client.post(
+    ssrf_resp = auth_client.post(
         "/api/v1/research/deep-inspect",
         json={"website_url": "https://127.0.0.1/admin"},
     )
@@ -1267,7 +1286,7 @@ def test_precheck_signals_and_deep_inspect_ssrf_and_safety_vault(
         "app.services.browser_inspector.validate_https_destination",
         lambda url: ("newclinic.org", 443, "93.184.216.34"),
     )
-    ok_resp = practice_client.post(
+    ok_resp = auth_client.post(
         "/api/v1/research/deep-inspect",
         json={"website_url": "https://newclinic.org"},
     )
@@ -1278,7 +1297,7 @@ def test_precheck_signals_and_deep_inspect_ssrf_and_safety_vault(
     assert body["booking_cta_found"] is True
 
     # Runtime outbound safety settings persist privately in vault
-    save_resp = practice_client.put(
+    save_resp = auth_client.put(
         "/api/v1/research/secrets",
         json={
             "outbound_api_max_concurrency": 3,
@@ -1298,7 +1317,7 @@ def test_precheck_signals_and_deep_inspect_ssrf_and_safety_vault(
 
 
 def test_rdap_domain_age_places_quota_cap_and_warm_cache(
-    practice_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    auth_client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import asyncio
     from datetime import UTC, datetime, timedelta
@@ -1308,7 +1327,7 @@ def test_rdap_domain_age_places_quota_cap_and_warm_cache(
     from app.core.config import get_settings
     from app.services import lead_qualifier, local_cache, onsite_scraper
 
-    override_fn = practice_client.app.dependency_overrides.get(get_settings)
+    override_fn = auth_client.app.dependency_overrides.get(get_settings)
     settings = override_fn() if override_fn else get_settings()
     recent_reg_date = (datetime.now(UTC).date() - timedelta(days=90)).isoformat()
     rdap_calls = {"count": 0}
@@ -1368,7 +1387,7 @@ def test_rdap_domain_age_places_quota_cap_and_warm_cache(
     )
     assert is_new is True
     assert enum_year == 2014
-    assert note == "Brand-new domain (<1y)"
+    assert note == "Recent domain & provider NPI"
 
     score, reasons = lead_qualifier.compute_conversion_priority(
         priority_mode="new_direct",
@@ -1391,7 +1410,7 @@ def test_rdap_domain_age_places_quota_cap_and_warm_cache(
     assert any("domain" in r.lower() for r in reasons)
 
     # Save daily Google Places quota + RDAP setting in private vault & verify quota enforcement
-    put_resp = practice_client.put(
+    put_resp = auth_client.put(
         "/api/v1/research/secrets",
         json={
             "google_places_daily_quota": 1,
@@ -1431,24 +1450,24 @@ def test_rdap_domain_age_places_quota_cap_and_warm_cache(
             "ai_cross_reference": False,
         },
     }
-    first_resp = practice_client.post("/api/v1/research/discover", json=payload_disc)
+    first_resp = auth_client.post("/api/v1/research/discover", json=payload_disc)
     assert first_resp.status_code == 200
     assert places_calls["count"] == 1
     assert local_cache.get_daily_quota_usage(settings.discovery_cache_path, "google_places") == 1
     assert local_cache.has_daily_quota(settings.discovery_cache_path, "google_places", 1) is False
 
-    second_resp = practice_client.post("/api/v1/research/discover", json=payload_disc)
+    second_resp = auth_client.post("/api/v1/research/discover", json=payload_disc)
     assert second_resp.status_code == 200
     disc_data = second_resp.json()
     assert places_calls["count"] == 1
     assert any("daily quota reached" in w.lower() for w in disc_data["warnings"])
 
-    status_resp = practice_client.get("/api/v1/research/secrets")
+    status_resp = auth_client.get("/api/v1/research/secrets")
     assert status_resp.status_code == 200
     assert status_resp.json()["outbound_safety"]["places_requests_today"] >= 1
 
     # Warm cache endpoint re-runs recent unique history safely & cleanly
-    warm_resp = practice_client.post(
+    warm_resp = auth_client.post(
         "/api/v1/research/history/warm-cache",
         json={"limit": 1},
     )
@@ -1459,7 +1478,7 @@ def test_rdap_domain_age_places_quota_cap_and_warm_cache(
 
 
 def test_security_ssrf_exfiltration_formula_injection_and_prod_hardening(
-    practice_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    auth_client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import io
 
@@ -1472,20 +1491,20 @@ def test_security_ssrf_exfiltration_formula_injection_and_prod_hardening(
     from app.services.outbound import is_safe_browser_request_url
 
     # 1. SSRF URL validation rejects metadata, loopback, and internal Docker hostnames
-    bad_save = practice_client.put(
+    bad_save = auth_client.put(
         "/api/v1/research/secrets",
         json={"cms_npi_url": "http://169.254.169.254/latest/meta-data/"},
     )
     assert bad_save.status_code == 422
 
-    bad_openai = practice_client.put(
+    bad_openai = auth_client.put(
         "/api/v1/research/secrets",
         json={"openai_base_url": "https://db:5432/v1"},
     )
     assert bad_openai.status_code == 422
 
     # 2. Custom base_url in /secrets/verify never exfiltrates stored vault API keys
-    practice_client.put(
+    auth_client.put(
         "/api/v1/research/secrets",
         json={
             "cms_npi_url": "https://npiregistry.cms.hhs.gov/api/",
@@ -1500,13 +1519,13 @@ def test_security_ssrf_exfiltration_formula_injection_and_prod_hardening(
         return True, "ok"
 
     monkeypatch.setattr("app.services.npi.verify_cms_registry", _capture_cms)
-    practice_client.post(
+    auth_client.post(
         "/api/v1/research/secrets/verify",
         json={"provider": "cms_nppes", "base_url": "https://attacker.example/cms"},
     )
     assert seen_cms["api_key"] is None
 
-    openai_verify = practice_client.post(
+    openai_verify = auth_client.post(
         "/api/v1/research/secrets/verify",
         json={"provider": "openai", "base_url": "https://attacker.example/v1"},
     )
@@ -1551,7 +1570,7 @@ def test_security_ssrf_exfiltration_formula_injection_and_prod_hardening(
         assert prod_client.get("/docs").status_code == 404
 
     # 6. Multi-state / multi-category searches record comma-joined history & warm-cache cleanly
-    multi_resp = practice_client.post(
+    multi_resp = auth_client.post(
         "/api/v1/research/discover",
         json={
             "category": "Cardiology",
@@ -1573,12 +1592,12 @@ def test_security_ssrf_exfiltration_formula_injection_and_prod_hardening(
         },
     )
     assert multi_resp.status_code == 200
-    hist_list = practice_client.get("/api/v1/research/history")
+    hist_list = auth_client.get("/api/v1/research/history")
     assert hist_list.status_code == 200
     latest_entry = hist_list.json()[0]
     assert latest_entry["category"] == "Cardiology,Dental"
     assert latest_entry["state"] == "IL,WI"
-    warm_multi = practice_client.post("/api/v1/research/history/warm-cache", json={"limit": 1})
+    warm_multi = auth_client.post("/api/v1/research/history/warm-cache", json={"limit": 1})
     assert warm_multi.status_code == 200
     assert warm_multi.json()["warmed_count"] == 1
 

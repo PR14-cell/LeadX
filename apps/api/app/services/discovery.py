@@ -1,11 +1,13 @@
 import asyncio
 import logging
 import re
+import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import quote_plus
 
 import httpx
+from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.schemas.research import (
@@ -17,15 +19,19 @@ from app.schemas.research import (
     DiscoveredLeadItem,
     IntegrationsStatusResponse,
 )
+from app.services import adaptive_planner as planner_service
 from app.services import ai_reasoning as ai_service
 from app.services import dedupe as dedupe_service
+from app.services import entity_resolution as entity_res_service
 from app.services import google_maps as gmaps_service
+from app.services import intelligence as intelligence_service
 from app.services import lead_qualifier as qualifier_service
 from app.services import local_cache, outbound_guard, secrets_vault
 from app.services import npi as npi_service
 from app.services import onsite_scraper as onsite_service
 from app.services import public_registries as registry_service
 from app.services import regions as region_service
+from app.services import scoring_calibration as scoring_cal_service
 from app.services import search_engines as search_service
 
 logger = logging.getLogger(__name__)
@@ -141,72 +147,146 @@ async def batch_enrich_npi_items(
     enrich_ai_score: bool,
     settings: Settings,
 ) -> list[BatchNPIItem]:
-    """Enrich a list of 10-digit NPIs against live CMS NPPES API with graceful fallback."""
+    """Enrich 10-digit NPIs strictly from CMS NPPES without fabricating missing data."""
     clean_npis = [n.strip() for n in npis if n.strip()]
     if not clean_npis:
         return []
 
-    async def _fetch_one(
-        index: int, npi_num: str, client: httpx.AsyncClient
-    ) -> BatchNPIItem:
-        name = f"Healthcare Provider Group #{npi_num[-4:]}"
-        specialty = "Multispecialty Clinical Care" if index % 2 == 0 else "Internal Medicine"
-        state = "IL" if index % 2 == 0 else "CA"
-        city = "Chicago" if index % 2 == 0 else "San Francisco"
-        ehr_list = (
-            ["Epic Systems", "MyChart"]
-            if enrich_ehr and index % 2 == 0
-            else (["athenahealth"] if enrich_ehr else [])
-        )
-        lead_score = 85.0 if index % 2 == 0 else 74.0
+    effective = secrets_vault.resolve_effective_secrets(settings)
+
+    async def _fetch_one(npi_num: str, client: httpx.AsyncClient) -> BatchNPIItem:
+        if not (npi_num.isdigit() and len(npi_num) == 10):
+            return BatchNPIItem(
+                npi=npi_num,
+                enrichment_status="not_found",
+                error_detail="Invalid 10-digit NPI format.",
+            )
 
         try:
             data = await npi_service.query_cms_registry(
                 {"number": npi_num, "limit": "1"},
                 client=client,
                 timeout=3.5,
+                base_url=effective.cms_npi_url,
+                api_key=effective.cms_npi_api_key,
             )
-            results = data.get("results", [])
-            if results:
-                rec = npi_service.parse_cms_raw_record(results[0])
-                name = rec.display_name
-                specialty = rec.primary_specialty or specialty
-                addr = _pick_location_address(rec.addresses)
-                if addr:
-                    city = addr.get("city") or city
-                    state = (addr.get("state") or state)[:2].upper()
-                if enrich_ai_score:
-                    ai_res = ai_service.execute_ai_cross_reference(
-                        AICrossReferenceRequest(
-                            npi=npi_num,
-                            practice_name=name,
-                            city=city,
-                            state=state,
-                            npi_official_name=rec.organization_name or rec.display_name,
-                            npi_official_address=f"{city}, {state}",
-                            npi_taxonomy=specialty,
-                        ),
-                        settings=settings,
-                    )
-                    lead_score = round(min(98.0, max(55.0, ai_res.verification_confidence)), 1)
-                    if ai_res.detected_ehr_tech:
-                        ehr_list = ai_res.detected_ehr_tech
         except Exception as exc:
-            logger.debug("Batch CMS lookup fallback for NPI %s: %s", npi_num, exc)
+            safe_msg = secrets_vault.sanitize_error_message(
+                str(exc) or type(exc).__name__, effective.cms_npi_api_key
+            )
+            logger.debug("Batch CMS lookup failed for NPI %s: %s", npi_num, safe_msg)
+            return BatchNPIItem(
+                npi=npi_num,
+                enrichment_status="lookup_failed",
+                error_detail=f"CMS NPPES lookup failed: {safe_msg}",
+            )
+
+        results = data.get("results", [])
+        if not results:
+            return BatchNPIItem(
+                npi=npi_num,
+                enrichment_status="not_found",
+                error_detail="NPI not found in CMS NPPES registry.",
+            )
+
+        rec = npi_service.parse_cms_raw_record(results[0])
+        addr = _pick_location_address(rec.addresses)
+        city = addr.get("city") if addr else None
+        state = (addr.get("state") or "")[:2].upper() or None if addr else None
+        specialty = rec.primary_specialty
+        ehr_list: list[str] = []
+        partial = addr is None
+
+        recency = qualifier_service.assess_practice_recency(
+            provider_npi_date=None if rec.is_organization else rec.enumeration_date,
+            organization_npi_date=rec.enumeration_date if rec.is_organization else None,
+        )
+        ownership_type, _ = qualifier_service.classify_practice_ownership(
+            rec.display_name,
+            legal_name=rec.organization_name,
+            users_count=2 if rec.is_organization else 1,
+        )
+        phone_val = addr.get("telephone_number") if addr else None
+        phone_cls = qualifier_service.classify_phone_intelligence(
+            phone_val,
+            users_count=2 if rec.is_organization else 1,
+            is_solo_npi=not rec.is_organization,
+        )
+
+        verif_score, rcm_score, composite_score, _ = qualifier_service.compute_separated_scores(
+            priority_mode="new_direct",
+            users_count=2 if rec.is_organization else 1,
+            phone_type=phone_cls.phone_type,
+            phone_confidence=phone_cls.confidence,
+            ownership_type=ownership_type,
+            recency=recency,
+            has_npi=True,
+            npi_is_organization=rec.is_organization,
+            has_phone=bool(phone_val),
+            has_email=False,
+            email_mx_valid=None,
+            has_website=False,
+            site_reachable=False,
+            booking_cta_found=False,
+            has_portal=False,
+            has_ehr=False,
+            reviews_count=None,
+            google_maps_matched=False,
+            website_footprint="none",
+            address_provider_density=1,
+            verified_externals=0,
+            sources_reliability=qualifier_service.SOURCE_RELIABILITY_WEIGHTS["CMS NPI Registry"],
+        )
+
+        if enrich_ai_score:
+            try:
+                ai_res = ai_service.execute_ai_cross_reference(
+                    AICrossReferenceRequest(
+                        npi=npi_num,
+                        practice_name=rec.display_name,
+                        city=city or "",
+                        state=state or "",
+                        npi_official_name=rec.organization_name or rec.display_name,
+                        npi_official_address=f"{city or ''}, {state or ''}".strip(", "),
+                        npi_taxonomy=specialty,
+                    ),
+                    settings=settings,
+                )
+                verif_score = round((verif_score + ai_res.verification_confidence) / 2.0, 1)
+                if enrich_ehr and ai_res.detected_ehr_tech:
+                    ehr_list = ai_res.detected_ehr_tech
+            except Exception:
+                partial = True
+
+        svc_recs = qualifier_service.recommend_specialty_services(
+            specialty or "General",
+            ownership_type=ownership_type,
+            detected_ehr=ehr_list,
+            is_newly_opened=recency.is_newly_opened,
+        )
 
         return BatchNPIItem(
             npi=npi_num,
-            name=name,
+            enrichment_status="partially_enriched" if partial else "verified",
+            error_detail=None,
+            name=rec.display_name,
             specialty=specialty,
             state=state,
             city=city,
-            lead_score=lead_score,
-            tier=_tier_from_score(lead_score),
+            enumeration_date=(
+                recency.organization_npi_enumeration_date or recency.provider_npi_enumeration_date
+            ),
+            entity_type=rec.entity_type,
+            lead_score=composite_score,
+            verification_score=verif_score,
+            rcm_opportunity_score=rcm_score,
+            tier=_tier_from_score(composite_score),
             ehr_detected=ehr_list,
+            service_recommendations=svc_recs,
         )
 
     async with httpx.AsyncClient(timeout=4.0) as client:
-        tasks = [_fetch_one(i, npi_num, client) for i, npi_num in enumerate(clean_npis)]
+        tasks = [_fetch_one(npi_num, client) for npi_num in clean_npis]
         return list(await asyncio.gather(*tasks))
 
 
@@ -345,7 +425,7 @@ def _sort_by_priority(items: list[dict[str, Any]], mode: str) -> None:
         items.sort(
             key=lambda d: (
                 float(d.get("lead_score") or 0.0),
-                1 if d.get("phone_type") == "direct_local" else 0,
+                1 if qualifier_service.is_direct_phone_type(d.get("phone_type")) else 0,
                 1 if d.get("is_newly_opened") else 0,
                 -int(d.get("users_count") or 1),
             ),
@@ -422,6 +502,8 @@ async def discover_all_sources(
     *,
     on_progress: ProgressCallback | None = None,
     preserve_policy: bool = False,
+    db_session: Session | None = None,
+    actor_user_id: uuid.UUID | None = None,
 ) -> AllSourceDiscoveryResponse:
     """Discover leads across Google Maps, CMS NPPES, open search, and onsite websites."""
     if not preserve_policy:
@@ -529,6 +611,7 @@ async def discover_all_sources(
             "doximity": request.sources.doximity,
             "ai_cross_reference": request.sources.ai_cross_reference,
             "ai_mode": ai_cache_mode,
+            "allow_demo": request.allow_demo_fallback,
         }
     )
 
@@ -634,6 +717,7 @@ async def discover_all_sources(
     gmaps_places: list[gmaps_service.GooglePlaceRecord] = []
     raw_npi_results: list[dict] = []
     care_compare_counts: dict[str, int] = {}
+    cms_lookup_errors = 0
 
     async with httpx.AsyncClient(timeout=8.0) as client:
         target_divisor = max(1, len(query_combos))
@@ -725,8 +809,11 @@ async def discover_all_sources(
                                 if len(page_rows) < page_limit:
                                     break
                             except Exception as exc:
+                                nonlocal cms_lookup_errors
+                                cms_lookup_errors += 1
                                 logger.info(
-                                    "CMS NPPES unavailable (%s), falling back.", type(exc).__name__
+                                    "CMS NPPES unavailable (%s), skipping fallback.",
+                                    type(exc).__name__,
                                 )
                                 break
                         if len(collected_rows) >= per_target_limit:
@@ -744,7 +831,7 @@ async def discover_all_sources(
                             )
                             collected_rows.extend(data.get("results", []))
                         except Exception:
-                            pass
+                            cms_lookup_errors += 1
                     return collected_rows
 
                 npi_tasks.append(_fetch_cms_target())
@@ -832,18 +919,21 @@ async def discover_all_sources(
                             seen_npi_nums.add(num)
                             raw_npi_results.append(item)
 
+    is_demo_run = False
     source_mode = "live_cms_and_ai"
     if google_maps_connected and gmaps_places:
         source_mode = "live_google_maps_npi_ai" if nppes_eligible else "live_google_maps_ai"
     elif not raw_npi_results and not gmaps_places:
         source_mode = "offline_fallback"
-        gmaps_places, raw_npi_results = _offline_fallback_records(
-            category=category,
-            country_code=country_code,
-            state_code=state_code,
-            city_clean=city_clean,
-            postal_raw=area_or_zip,
-        )
+        if request.allow_demo_fallback:
+            is_demo_run = True
+            gmaps_places, raw_npi_results = _offline_fallback_records(
+                category=category,
+                country_code=country_code,
+                state_code=state_code,
+                city_clean=city_clean,
+                postal_raw=area_or_zip,
+            )
 
     await _emit(
         on_progress,
@@ -874,123 +964,88 @@ async def discover_all_sources(
     matched_npi_nums: set[str] = set()
     PairTuple = tuple[gmaps_service.GooglePlaceRecord | None, npi_service.NPIRecord | None]
     raw_pairs: list[PairTuple] = []
+    pair_resolution: dict[int, entity_res_service.EntityResolutionResult] = {}
 
     for place in gmaps_places:
-        npi_match = None
+        best_merge_rec: npi_service.NPIRecord | None = None
+        best_merge_decision: entity_res_service.EntityResolutionResult | None = None
+        best_ambiguous_decision: entity_res_service.EntityResolutionResult | None = None
+
         for rec in parsed_npi_records:
-            addr = _pick_location_address(rec.addresses)
-            rec_phone = addr.get("telephone_number") if addr else None
-            if gmaps_service.match_place_to_npi([place], name=rec.display_name, phone=rec_phone):
-                npi_match = rec
-                matched_npi_nums.add(rec.npi)
-                break
-        raw_pairs.append((place, npi_match))
+            decision = entity_res_service.evaluate_place_npi_match(place, rec)
+            if decision.disposition == "merge" and (
+                best_merge_decision is None or decision.confidence > best_merge_decision.confidence
+            ):
+                best_merge_rec = rec
+                best_merge_decision = decision
+            elif decision.disposition == "ambiguous" and (
+                best_ambiguous_decision is None
+                or decision.confidence > best_ambiguous_decision.confidence
+            ):
+                best_ambiguous_decision = decision
+
+        if best_merge_rec is not None and best_merge_decision is not None:
+            matched_npi_nums.add(best_merge_rec.npi)
+            pair_resolution[len(raw_pairs)] = best_merge_decision
+            raw_pairs.append((place, best_merge_rec))
+        else:
+            if best_ambiguous_decision is not None:
+                pair_resolution[len(raw_pairs)] = best_ambiguous_decision
+            raw_pairs.append((place, None))
 
     for rec in parsed_npi_records:
         if rec.npi not in matched_npi_nums:
             raw_pairs.append((None, rec))
 
-    # 3. Resolve missing official websites via open web search (when Maps has no websiteUri)
+    active_weights, gate_threshold, active_scoring_version = (
+        scoring_cal_service.get_active_weights_and_version(db_session)
+    )
+    strategy_cfg = (
+        planner_service.ensure_active_strategy(db_session) if db_session is not None else None
+    )
+    active_strategy_tag = (
+        strategy_cfg.version_tag if strategy_cfg else planner_service.BASELINE_STRATEGY_TAG
+    )
+    strategy_thresholds = (
+        strategy_cfg.decision_thresholds
+        if strategy_cfg and strategy_cfg.decision_thresholds
+        else planner_service.DEFAULT_DECISION_THRESHOLDS
+    )
+    source_stats = planner_service.load_source_stats(db_session)
+
+    # 3. Scrape known official websites FIRST so adaptive planner avoids redundant directory calls
     target_pairs = raw_pairs[: max(effective_limit * 2, 15)]
     discovered_urls: dict[int, str] = {}
-    if (
-        request.sources.search_engines
-        and source_mode != "offline_fallback"
-        and settings.app_environment != "test"
-    ):
-        missing_web: list[tuple[int, str, str | None, str | None]] = []
-        for i, (place, rec) in enumerate(target_pairs):
-            if place and place.website_url:
-                continue
-            fname = place.name if place else (rec.display_name if rec else "")
-            if not fname:
-                continue
-            addr = _pick_location_address(rec.addresses) if rec else None
-            c_val = (place.city if place else None) or (addr.get("city") if addr else city_clean)
-            s_val = (place.state if place else None) or (addr.get("state") if addr else state_code)
-            missing_web.append((i, fname, c_val, s_val))
-            if len(missing_web) >= min(max(effective_limit, 8), 25):
-                break
-
-        if missing_web:
-            search_sem = asyncio.Semaphore(4)
-
-            async def _find_site(
-                idx: int, name_val: str, c_v: str | None, s_v: str | None
-            ) -> tuple[int, str | None]:
-                async with search_sem:
-                    found = await search_service.find_official_website(
-                        facility_name=name_val,
-                        city=c_v,
-                        state=s_v,
-                        country=country_code,
-                        cache_db_path=cache_path,
-                        timeout=3.0,
-                    )
-                    return idx, found
-
-            resolved_sites = await asyncio.gather(
-                *[_find_site(i, n, c, s) for i, n, c, s in missing_web]
-            )
-            for idx, found_url in resolved_sites:
-                if found_url:
-                    discovered_urls[idx] = found_url
-
-    # 3b. Verify public directory & social profiles via Bing + DuckDuckGo index snippets
     profiles_by_idx: dict[int, search_service.PublicProfileMatches] = {}
-    if (
-        (request.sources.search_engines or request.sources.doximity or request.sources.social_media)
-        and source_mode != "offline_fallback"
-        and settings.app_environment != "test"
-    ):
-        prof_candidates: list[tuple[int, str, str | None, str | None]] = []
-        for i, (place, rec) in enumerate(target_pairs):
-            fname = place.name if place else (rec.display_name if rec else "")
-            if not fname:
-                continue
-            addr = _pick_location_address(rec.addresses) if rec else None
-            c_val = (place.city if place else None) or (addr.get("city") if addr else city_clean)
-            s_val = (place.state if place else None) or (addr.get("state") if addr else state_code)
-            prof_candidates.append((i, fname, c_val, s_val))
-            if len(prof_candidates) >= min(max(effective_limit, 8), 25):
-                break
-
-        if prof_candidates:
-            prof_sem = asyncio.Semaphore(4)
-
-            async def _verify_prof(
-                idx: int, name_val: str, c_v: str | None, s_v: str | None
-            ) -> tuple[int, search_service.PublicProfileMatches]:
-                async with prof_sem:
-                    pm = await search_service.verify_public_profiles(
-                        facility_name=name_val,
-                        city=c_v,
-                        state=s_v,
-                        country=country_code,
-                        cache_db_path=cache_path,
-                        timeout=3.0,
-                    )
-                    return idx, pm
-
-            prof_results = await asyncio.gather(
-                *[_verify_prof(i, n, c, s) for i, n, c, s in prof_candidates]
-            )
-            for idx, pm in prof_results:
-                profiles_by_idx[idx] = pm
-
-    # 4. Scrape live websites concurrently with live progress counters & MX DNS validation
     onsite_by_idx: dict[int, onsite_service.OnsiteIntelligence | None] = {}
     want_onsite = request.sources.websites or request.sources.social_media
-    sites_to_crawl: list[tuple[int, str]] = []
-    if want_onsite:
-        for i, (place, _) in enumerate(target_pairs):
-            url_val = (place.website_url if place else None) or discovered_urls.get(i)
-            if url_val:
-                sites_to_crawl.append((i, url_val))
 
     emails_running = 0
     socials_running = 0
-    if sites_to_crawl:
+    planner_stats: dict[str, int | float | str | None] = {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "estimated_cost_usd": 0.0,
+        "ai_calls_routine": 0,
+        "ai_calls_complex": 0,
+        "ai_calls_skipped": 0,
+        "skipped_redundant_checks": 0,
+        "targeted_disambiguation_queries": 0,
+        "source_calls": (1 if google_maps_connected and gmaps_places else 0)
+        + (1 if raw_npi_results else 0),
+        "cache_hits": 0,
+    }
+
+    known_sites: list[tuple[int, str]] = []
+    if want_onsite:
+        for i, (place, _) in enumerate(target_pairs):
+            if place and place.website_url:
+                known_sites.append((i, place.website_url))
+
+    async def _scrape_site_batch(batch: list[tuple[int, str]]) -> None:
+        nonlocal emails_running, socials_running
+        if not batch:
+            return
         site_sem = asyncio.Semaphore(4)
 
         async def _crawl_indexed(
@@ -1016,12 +1071,15 @@ async def discover_all_sources(
                     res.domain_age_days = age_days
                 return idx, res
 
-        tasks = [asyncio.create_task(_crawl_indexed(i, u)) for i, u in sites_to_crawl]
+        tasks = [asyncio.create_task(_crawl_indexed(i, u)) for i, u in batch]
         try:
             checked = 0
             for fut in asyncio.as_completed(tasks):
                 idx, onsite_res = await fut
                 onsite_by_idx[idx] = onsite_res
+                planner_stats["source_calls"] = int(planner_stats["source_calls"]) + 1
+                if onsite_res.from_cache:
+                    planner_stats["cache_hits"] = int(planner_stats["cache_hits"]) + 1
                 checked += 1
                 if onsite_res.email:
                     emails_running += 1
@@ -1032,7 +1090,7 @@ async def discover_all_sources(
                     {
                         "stage": "onsite_progress",
                         "sites_checked": checked,
-                        "sites_total": len(sites_to_crawl),
+                        "sites_total": len(batch),
                         "emails_found": emails_running,
                         "socials_found": socials_running,
                     },
@@ -1041,6 +1099,150 @@ async def discover_all_sources(
             for t in tasks:
                 if not t.done():
                     t.cancel()
+
+    await _scrape_site_batch(known_sites)
+
+    # 3b. Contextual bandit selects missing websites & disambiguation checks (skips confirmed ones)
+    if (
+        (request.sources.search_engines or request.sources.doximity or request.sources.social_media)
+        and source_mode != "offline_fallback"
+        and settings.app_environment != "test"
+    ):
+        missing_web: list[tuple[int, str, str | None, str | None]] = []
+        prof_candidates: list[tuple[int, str, str | None, str | None, str | None]] = []
+
+        for i, (place, rec) in enumerate(target_pairs):
+            fname = place.name if place else (rec.display_name if rec else "")
+            if not fname:
+                continue
+            addr = _pick_location_address(rec.addresses) if rec else None
+            c_val = (place.city if place else None) or (addr.get("city") if addr else city_clean)
+            s_val = (place.state if place else None) or (addr.get("state") if addr else state_code)
+            onsite = onsite_by_idx.get(i)
+
+            known_fields: set[str] = set()
+            missing_fields: set[str] = set()
+            if place and place.website_url:
+                known_fields.add("official_website")
+            else:
+                missing_fields.add("official_website")
+
+            has_phone_val = bool((place and place.phone) or (addr and addr.get("telephone_number")))
+            if has_phone_val or (onsite and onsite.phones):
+                known_fields.add("phone")
+            else:
+                missing_fields.add("phone")
+
+            if (place and place.formatted_address) or addr:
+                known_fields.add("address")
+
+            # Check if website explicitly mentions individual NPPES provider's surname
+            prov_confirmed = False
+            if rec and not rec.is_organization and rec.last_name and onsite and onsite.text_sample:
+                sample_lower = onsite.text_sample.lower()
+                if re.search(rf"\b{re.escape(rec.last_name.lower())}\b", sample_lower):
+                    prov_confirmed = True
+            elif onsite and onsite.provider_names:
+                prov_confirmed = True
+
+            if prov_confirmed or (rec and rec.is_organization and onsite and onsite.reachable):
+                known_fields.add("provider_affiliation")
+            else:
+                missing_fields.add("provider_affiliation")
+
+            if not (onsite and onsite.email):
+                missing_fields.add("email")
+            if not (onsite and (onsite.linkedin_url or onsite.facebook_url)):
+                missing_fields.add("directories")
+                missing_fields.add("activity_signals")
+
+            approx_id_conf = 88.0 if (rec and place and pair_resolution.get(i)) else (
+                76.0 if (rec or place) else 50.0
+            )
+            approx_contact_conf = 82.0 if (has_phone_val and onsite and onsite.email) else 65.0
+            plan = planner_service.select_next_sources(
+                candidate_sources=["Bing Search", "DuckDuckGo Search"],
+                missing_fields=missing_fields,
+                known_fields=known_fields,
+                identity_confidence=approx_id_conf,
+                contact_confidence=approx_contact_conf,
+                source_stats=source_stats,
+                thresholds=strategy_thresholds,
+                provider_name=rec.display_name if (rec and not rec.is_organization) else None,
+                facility_name=fname,
+                city=c_val,
+                state=s_val,
+            )
+            planner_stats["skipped_redundant_checks"] = int(
+                planner_stats["skipped_redundant_checks"]
+            ) + len(plan.skipped_redundant)
+
+            if "official_website" in missing_fields and len(missing_web) < min(
+                max(effective_limit, 8), 25
+            ):
+                missing_web.append((i, fname, c_val, s_val))
+
+            if plan.selected_sources and len(prof_candidates) < min(max(effective_limit, 8), 25):
+                followup_q = plan.targeted_queries[0] if plan.targeted_queries else None
+                if followup_q:
+                    planner_stats["targeted_disambiguation_queries"] = (
+                        int(planner_stats["targeted_disambiguation_queries"]) + 1
+                    )
+                prof_candidates.append((i, fname, c_val, s_val, followup_q))
+
+        if missing_web and request.sources.search_engines:
+            search_sem = asyncio.Semaphore(4)
+
+            async def _find_site(
+                idx: int, name_val: str, c_v: str | None, s_v: str | None
+            ) -> tuple[int, str | None]:
+                async with search_sem:
+                    found = await search_service.find_official_website(
+                        facility_name=name_val,
+                        city=c_v,
+                        state=s_v,
+                        country=country_code,
+                        cache_db_path=cache_path,
+                        timeout=3.0,
+                    )
+                    return idx, found
+
+            resolved_sites = await asyncio.gather(
+                *[_find_site(i, n, c, s) for i, n, c, s in missing_web]
+            )
+            newly_found_sites: list[tuple[int, str]] = []
+            for idx, found_url in resolved_sites:
+                if found_url:
+                    discovered_urls[idx] = found_url
+                    if want_onsite and idx not in onsite_by_idx:
+                        newly_found_sites.append((idx, found_url))
+            if newly_found_sites:
+                await _scrape_site_batch(newly_found_sites)
+
+        if prof_candidates:
+            prof_sem = asyncio.Semaphore(4)
+
+            async def _verify_prof(
+                idx: int, name_val: str, c_v: str | None, s_v: str | None, fq: str | None
+            ) -> tuple[int, search_service.PublicProfileMatches]:
+                async with prof_sem:
+                    query_name = fq or name_val
+                    pm = await search_service.verify_public_profiles(
+                        facility_name=query_name,
+                        city=None if fq else c_v,
+                        state=None if fq else s_v,
+                        country=country_code,
+                        cache_db_path=cache_path,
+                        timeout=3.0,
+                    )
+                    planner_stats["source_calls"] = int(planner_stats["source_calls"]) + 1
+                    return idx, pm
+
+            prof_results = await asyncio.gather(
+                *[_verify_prof(i, n, c, s, fq) for i, n, c, s, fq in prof_candidates]
+            )
+            for idx, pm in prof_results:
+                profiles_by_idx[idx] = pm
 
     # 4. Assemble candidate dicts cleanly
     ai_model_used = active_status.active_ai_model
@@ -1101,7 +1303,6 @@ async def discover_all_sources(
 
         legal_name = rec.organization_name or rec.display_name if rec else facility_name
         specialty = (rec.primary_specialty if rec else None) or category
-        slug = _slugify(facility_name)
         compact = _compact_slug(facility_name)
 
         onsite_providers = onsite.estimated_providers_onsite if onsite else 0
@@ -1125,55 +1326,29 @@ async def discover_all_sources(
         cc_count = care_compare_counts.get(facility_name.lower(), 0)
         best_provider_count = max(onsite_providers, colocated_count, cc_count)
 
-        if rec and not rec.is_organization:
-            users_count = max(1, best_provider_count)
-        elif source_mode == "offline_fallback":
+        if is_demo_run:
             users_count = [12, 5, 1][idx % 3]
+            if request.office_size != "any":
+                size_defaults = {"solo": 1, "small": 4, "medium": 10, "enterprise": 22}
+                users_count = size_defaults.get(request.office_size, users_count)
+        elif rec and not rec.is_organization:
+            users_count = max(1, best_provider_count)
         else:
             users_count = (
-                max(3, best_provider_count)
+                max(2, best_provider_count)
                 if (rec and rec.is_organization)
                 else max(1, best_provider_count)
             )
-        if request.office_size != "any" and source_mode == "offline_fallback":
-            size_defaults = {"solo": 1, "small": 4, "medium": 10, "enterprise": 22}
-            users_count = size_defaults.get(request.office_size, users_count)
 
         if not _matches_office_size(users_count, request.office_size):
             continue
 
-        gmaps_search_q = quote_plus(f"{facility_name} {rec_city} {rec_state}")
-        gmaps_fallback = f"https://maps.google.com/?q={gmaps_search_q}"
-        gmaps_url = (
-            (place.google_maps_url if place else None)
-            or (gmaps_fallback if request.sources.google_maps else None)
-        )
-        dox_url = (
-            (pub_prof.doximity_url if pub_prof else None)
-            or (
-                f"https://www.doximity.com/directory?q={quote_plus(facility_name)}"
-                if request.sources.doximity and country_code in {"US", "ALL"}
-                else None
-            )
-        )
-        hg_state = "us" if rec_state in {"US", "AL"} and state_code == "ALL" else rec_state.lower()
-        hg_url = (
-            (pub_prof.healthgrades_url if pub_prof else None)
-            or (
-                f"https://www.healthgrades.com/group-directory/{hg_state}/{_slugify(rec_city)}"
-                if request.sources.doximity and country_code in {"US", "ALL"}
-                else None
-            )
-        )
+        gmaps_url = place.google_maps_url if place else None
+        dox_url = pub_prof.doximity_url if pub_prof else None
+        hg_url = pub_prof.healthgrades_url if pub_prof else None
         yelp_url = pub_prof.yelp_url if pub_prof else None
-        li_url = (
-            (onsite.linkedin_url if onsite else None)
-            or (pub_prof.linkedin_url if pub_prof else None)
-            or (
-                f"https://www.linkedin.com/company/{slug}"
-                if request.sources.social_media
-                else None
-            )
+        li_url = (onsite.linkedin_url if onsite else None) or (
+            pub_prof.linkedin_url if pub_prof else None
         )
         fb_url = (onsite.facebook_url if onsite else None) or (
             pub_prof.facebook_url if pub_prof else None
@@ -1182,15 +1357,7 @@ async def discover_all_sources(
             pub_prof.instagram_url if pub_prof else None
         )
 
-        website_url = (
-            (place.website_url if place else None)
-            or discovered_urls.get(idx)
-            or (
-                f"https://www.{compact[:24]}.example.org"
-                if source_mode == "offline_fallback" and request.sources.websites
-                else None
-            )
-        )
+        website_url = (place.website_url if place else None) or discovered_urls.get(idx)
 
         ext_verified: list[str] = []
         if onsite and onsite.linkedin_url:
@@ -1215,6 +1382,9 @@ async def discover_all_sources(
             continue
 
         reviews_val = place.reviews_count if place else None
+        review_status = qualifier_service.classify_review_signal(
+            reviews_val, google_maps_matched=bool(place)
+        )
         if (
             request.max_reviews is not None
             and reviews_val is not None
@@ -1222,27 +1392,95 @@ async def discover_all_sources(
         ):
             continue
 
-        enum_date = rec.enumeration_date if rec else None
-        domain_age_days = onsite.domain_age_days if onsite else None
-        domain_reg_date = onsite.domain_registered_date if onsite else None
-        is_newly_opened, enum_year, recency_note = qualifier_service.assess_clinic_recency(
-            enum_date,
+        raw_enum_date = rec.enumeration_date if rec else None
+        prov_enum_in = raw_enum_date if (rec and not rec.is_organization) else None
+        org_enum_in = raw_enum_date if (rec and rec.is_organization) else None
+        dom_reg_in = onsite.domain_registered_date if onsite else None
+
+        recency = qualifier_service.assess_practice_recency(
+            provider_npi_date=prov_enum_in,
+            organization_npi_date=org_enum_in,
+            domain_registered_date=dom_reg_in,
             reviews_count=reviews_val,
+            google_maps_matched=bool(place),
             users_count=users_count,
             website_footprint=website_footprint,
-            domain_age_days=domain_age_days,
         )
-        phone_type, phone_type_note = qualifier_service.classify_phone_type(
+        enum_date = (
+            recency.organization_npi_enumeration_date or recency.provider_npi_enumeration_date
+        )
+        domain_age_days = recency.domain_age_days
+        domain_reg_date = recency.domain_registered_date
+        is_newly_opened = recency.is_newly_opened
+
+        ph_norm_digits = re.sub(r"\D", "", rec_phone or "")[-10:]
+        phone_shared_count = (
+            phone_provider_counts.get(ph_norm_digits, 1) if len(ph_norm_digits) >= 7 else 1
+        )
+        onsite_phone_matched = bool(
+            len(ph_norm_digits) >= 7
+            and onsite
+            and any(ph_norm_digits in re.sub(r"\D", "", p) for p in onsite.phones)
+        )
+        matched_onsite_fax = bool(
+            len(ph_norm_digits) >= 7
+            and onsite
+            and any(ph_norm_digits in re.sub(r"\D", "", fx) for fx in onsite.fax_numbers)
+        )
+        corroborated_cnt = (
+            (1 if place and place.phone else 0)
+            + (1 if addr and addr.get("telephone_number") else 0)
+            + (1 if onsite_phone_matched else 0)
+        )
+        phone_cls = qualifier_service.classify_phone_intelligence(
             rec_phone,
             website_text=onsite.text_sample if onsite else "",
             users_count=users_count,
+            phone_shared_count=phone_shared_count,
+            address_provider_density=addr_density,
+            onsite_phone_matched=onsite_phone_matched,
+            sources_corroborated=corroborated_cnt,
+            is_chain=bool(chain_matched),
+            is_solo_npi=bool(rec and not rec.is_organization),
+            is_fax=matched_onsite_fax,
         )
-        if request.line_filter == "direct_local" and phone_type != "direct_local":
-            continue
-        if request.line_filter == "new_small_direct" and not (
-            phone_type == "direct_local" and (is_newly_opened or users_count <= 5)
+        phone_type = phone_cls.phone_type
+        phone_confidence = phone_cls.confidence
+        phone_type_note = phone_cls.note
+
+        if request.line_filter == "direct_local" and not qualifier_service.is_direct_phone_type(
+            phone_type
         ):
             continue
+        if request.line_filter in {"verified_direct", "likely_direct"} and (
+            phone_type != request.line_filter
+        ):
+            continue
+        if request.line_filter == "new_small_direct" and not (
+            qualifier_service.is_direct_phone_type(phone_type)
+            and (is_newly_opened or users_count <= 5)
+        ):
+            continue
+
+        if is_demo_run:
+            npi_status = "unchecked"
+        elif rec:
+            npi_status = "verified" if addr else "partially_enriched"
+        elif nppes_eligible and cms_lookup_errors > 0:
+            npi_status = "lookup_failed"
+        elif nppes_eligible:
+            npi_status = "not_found"
+        else:
+            npi_status = "unchecked"
+
+        ownership_type, ownership_note = qualifier_service.classify_practice_ownership(
+            facility_name,
+            legal_name=legal_name,
+            website_url=website_url,
+            users_count=users_count,
+            chain_matched=chain_matched,
+            website_text=onsite.text_sample if onsite else "",
+        )
 
         status_note = (
             f" Google Maps status: {place.business_status}."
@@ -1261,9 +1499,10 @@ async def discover_all_sources(
             or f"{facility_name} specialty {specialty} in {rec_city}.{status_note}"
         ) + recency_ctx + phone_ctx + dir_note
 
-        ai_conf = 88.0 if rec else 80.0
-        match_status = "VERIFIED_HIGH_CONFIDENCE" if rec else "PARTIAL_DISCREPANCY"
-        discrepancies_count = 0
+        ai_conf = 88.0 if rec else (76.0 if place else 65.0)
+        match_status = "VERIFIED_HIGH_CONFIDENCE" if (rec and place) else (
+            "PARTIAL_DISCREPANCY" if (rec or place) else "MISMATCH_ALERT"
+        )
         item_sources = list(sources_scraped)
         if ext_verified and "Bing Search" not in item_sources:
             item_sources.append("Bing Search")
@@ -1271,25 +1510,169 @@ async def discover_all_sources(
         detected_ehr = list(onsite.detected_ehr) if onsite else []
         detected_portal = onsite.detected_portal if onsite else None
 
-        lead_score, priority_reasons = qualifier_service.compute_conversion_priority(
+        dq_issues: list[dict[str, Any]] = list(recency.rejected_anomalies)
+        if npi_status == "lookup_failed":
+            dq_issues.append(
+                {
+                    "field_name": "npi",
+                    "issue_type": "npi_lookup_failed",
+                    "details": {"reason": "CMS NPPES API lookup failed during search"},
+                }
+            )
+        if place is None or review_status == "unknown":
+            dq_issues.append(
+                {
+                    "field_name": "reviews_count",
+                    "issue_type": "missing_reviews_unknown",
+                    "details": {"reason": "Google reviews missing or Maps source unavailable"},
+                }
+            )
+        if place and place.business_status == "CLOSED_PERMANENTLY":
+            dq_issues.append(
+                {
+                    "field_name": "business_status",
+                    "issue_type": "closed_permanently",
+                    "details": {"value": "CLOSED_PERMANENTLY"},
+                }
+            )
+        if addr_density >= 10:
+            dq_issues.append(
+                {
+                    "field_name": "address",
+                    "issue_type": "dense_plaza_shared_address",
+                    "details": {"providers_at_address": addr_density},
+                }
+            )
+
+        rcm_signals_payload = {
+            "billing_coding_hiring": bool(onsite and onsite.billing_coding_hiring),
+            "front_desk_hiring": bool(onsite and onsite.front_desk_hiring),
+            "prior_auth_mentions": bool(onsite and onsite.prior_auth_mentions),
+            "accepted_insurances": list(onsite.accepted_insurances) if onsite else [],
+            "hiring_evidence": list(onsite.hiring_evidence) if onsite else [],
+            "new_provider_announcements": (
+                list(onsite.new_provider_announcements) if onsite else []
+            ),
+            "expansion_signals": list(onsite.expansion_signals) if onsite else [],
+        }
+        pub_activity = list(pub_prof.activity_signals) if pub_prof else []
+        res_info = pair_resolution.get(idx)
+        res_conf = res_info.confidence if res_info else None
+
+        src_reliability = qualifier_service.compute_source_reliability_score(
+            item_sources, ext_verified
+        )
+        five_axis = qualifier_service.compute_five_axis_scores(
             priority_mode=request.priority_mode,
             users_count=users_count,
             phone_type=phone_type,
-            is_newly_opened=is_newly_opened,
-            enum_year=enum_year,
-            recency_note=recency_note,
+            phone_confidence=phone_confidence,
+            ownership_type=ownership_type,
+            recency=recency,
             has_npi=bool(rec),
+            npi_is_organization=bool(rec and rec.is_organization),
             has_phone=bool(rec_phone),
             has_email=bool(onsite and onsite.email),
             email_mx_valid=onsite.email_mx_valid if onsite else None,
             has_website=bool(website_url),
-            rating=place.rating if place else None,
-            verified_externals=len(ext_verified),
+            site_reachable=bool(onsite and onsite.reachable),
+            booking_cta_found=bool(onsite and onsite.booking_cta_found),
+            has_portal=bool(detected_portal),
+            has_ehr=bool(detected_ehr),
             reviews_count=reviews_val,
+            google_maps_matched=bool(place),
             website_footprint=website_footprint,
             address_provider_density=addr_density,
-            domain_age_days=domain_age_days,
+            verified_externals=len(ext_verified),
+            sources_reliability=src_reliability,
+            business_status=place.business_status if place else None,
+            discrepancies_count=len(dq_issues),
+            entity_resolution_confidence=res_conf,
+            specialty=specialty,
+            rcm_signals=rcm_signals_payload,
+            activity_signals=pub_activity,
+            scoring_weights=active_weights,
+            identity_gate_threshold=gate_threshold,
+            scoring_version=active_scoring_version,
         )
+        verif_score = five_axis.verification_score
+        rcm_score = five_axis.rcm_opportunity_score
+        lead_score = five_axis.overall_priority
+        priority_reasons = five_axis.reasons
+        service_recs = qualifier_service.recommend_specialty_services(
+            specialty,
+            ownership_type=ownership_type,
+            has_portal=bool(detected_portal),
+            booking_cta_found=bool(onsite and onsite.booking_cta_found),
+            detected_ehr=detected_ehr,
+            is_newly_opened=is_newly_opened,
+            users_count=users_count,
+        )
+
+        field_evidence: dict[str, dict[str, Any]] = {}
+        if facility_name:
+            field_evidence["facility_name"] = {
+                "value": facility_name,
+                "source": "Google Maps Places API" if place else "CMS NPI Registry",
+                "confidence": 0.90 if place else 0.95,
+                "status": "verified",
+            }
+        if rec_phone:
+            field_evidence["phone"] = {
+                "value": rec_phone,
+                "source": (
+                    "Onsite Website Scraper"
+                    if onsite_phone_matched
+                    else ("Google Maps Places API" if place and place.phone else "CMS NPI Registry")
+                ),
+                "confidence": phone_confidence,
+                "status": "verified" if phone_type == "verified_direct" else "unverified",
+            }
+            field_evidence["phone_type"] = {
+                "value": phone_type,
+                "source": "Onsite Website Scraper" if onsite_phone_matched else "Discovery Engine",
+                "confidence": phone_confidence,
+                "status": "verified" if phone_type == "verified_direct" else "unverified",
+            }
+        if recency.provider_npi_enumeration_date:
+            field_evidence["provider_npi_enumeration_date"] = {
+                "value": recency.provider_npi_enumeration_date,
+                "source": "CMS NPI Registry",
+                "confidence": 0.95,
+                "status": "verified",
+            }
+        if recency.organization_npi_enumeration_date:
+            field_evidence["organization_npi_enumeration_date"] = {
+                "value": recency.organization_npi_enumeration_date,
+                "source": "CMS NPI Registry",
+                "confidence": 0.95,
+                "status": "verified",
+            }
+        if domain_reg_date:
+            field_evidence["domain_registered_date"] = {
+                "value": domain_reg_date,
+                "source": "RDAP Domain Registry",
+                "confidence": 0.85,
+                "status": "verified",
+            }
+        if website_url:
+            field_evidence["website_url"] = {
+                "value": website_url,
+                "source": (
+                    "Google Maps Places API" if (place and place.website_url) else "Bing Search"
+                ),
+                "source_url": website_url,
+                "confidence": 0.90 if (onsite and onsite.reachable) else 0.65,
+                "status": "verified" if (onsite and onsite.reachable) else "unverified",
+            }
+        if onsite and onsite.email:
+            field_evidence["email"] = {
+                "value": onsite.email,
+                "source": "Onsite Website Scraper",
+                "source_url": website_url,
+                "confidence": 0.90 if onsite.email_mx_valid else 0.65,
+                "status": "verified" if onsite.email_mx_valid else "unverified",
+            }
 
         assembled.append(
             {
@@ -1305,14 +1688,23 @@ async def discover_all_sources(
                 "city": rec_city,
                 "postal_code": rec_zip,
                 "npi": rec.npi if rec else "Unmatched",
+                "npi_status": npi_status,
                 "enumeration_date": enum_date,
+                "provider_npi_enumeration_date": recency.provider_npi_enumeration_date,
+                "organization_npi_enumeration_date": recency.organization_npi_enumeration_date,
+                "confirmed_opening_date": recency.confirmed_opening_date,
+                "estimated_opening_period": recency.estimated_opening_period,
+                "recency_confidence": recency.recency_confidence,
                 "domain_registered_date": domain_reg_date,
                 "domain_age_days": domain_age_days,
                 "is_newly_opened": is_newly_opened,
                 "phone": rec_phone,
                 "primary_phone": rec_phone,
                 "phone_type": phone_type,
+                "phone_confidence": phone_confidence,
                 "phone_type_note": phone_type_note,
+                "ownership_type": ownership_type,
+                "ownership_note": ownership_note,
                 "priority_reasons": priority_reasons,
                 "email": onsite.email if onsite else None,
                 "emails": list(onsite.emails) if onsite else [],
@@ -1332,9 +1724,25 @@ async def discover_all_sources(
                 "chain_matched": chain_matched,
                 "office_size_label": _office_size_label(users_count),
                 "rating": place.rating if place else None,
-                "reviews_count": place.reviews_count if place else None,
-                "business_status": place.business_status if place else "OPERATIONAL",
+                "reviews_count": reviews_val,
+                "review_status": review_status,
+                "business_status": place.business_status if place else None,
                 "lead_score": lead_score,
+                "verification_score": verif_score,
+                "rcm_opportunity_score": rcm_score,
+                "identity_confidence": five_axis.identity_confidence,
+                "business_existence_confidence": five_axis.business_existence_confidence,
+                "contact_accuracy_confidence": five_axis.contact_accuracy_confidence,
+                "practice_independence_confidence": five_axis.practice_independence_confidence,
+                "scoring_version": five_axis.scoring_version,
+                "score_explanations": five_axis.score_explanations,
+                "source_reliability_score": src_reliability,
+                "service_recommendations": service_recs,
+                "rcm_signals": rcm_signals_payload,
+                "activity_signals": pub_activity,
+                "field_evidence": field_evidence,
+                "data_quality_issues": dq_issues,
+                "is_demo_data": is_demo_run,
                 "tier": _tier_from_score(lead_score),
                 "google_maps_url": gmaps_url,
                 "yelp_url": yelp_url,
@@ -1350,12 +1758,13 @@ async def discover_all_sources(
                 "telehealth_available": onsite.telehealth_available if onsite else False,
                 "verification_confidence": ai_conf,
                 "match_status": match_status,
-                "discrepancies_count": discrepancies_count,
+                "discrepancies_count": len(dq_issues),
                 "ai_reasoning": ai_reason,
                 "b2b_sales_angle": None,
                 "sources_scraped": item_sources,
                 "_has_rec": bool(rec),
                 "_sample_text": sample_text,
+                "_res_conf": res_conf,
             }
         )
 
@@ -1370,18 +1779,38 @@ async def discover_all_sources(
         if d_key and director_counts.get(d_key, 1) > 1:
             d["shared_director_count"] = director_counts[d_key]
 
-    # 5. Double-Validation Deduplication & Priority Sorting BEFORE paid AI checks
-    deduped_dicts, duplicates_removed, _ = dedupe_service.deduplicate_records(
-        assembled, dedupe_shared_directors=request.dedupe_shared_directors
+    # 5. Multi-Signal Entity Resolution Deduplication & Priority Sorting BEFORE paid AI checks
+    deduped_dicts, duplicates_removed, _, duplicate_pairs, ambiguous_pairs = (
+        dedupe_service.deduplicate_records_with_resolution(
+            assembled, dedupe_shared_directors=request.dedupe_shared_directors
+        )
     )
     _sort_by_priority(deduped_dicts, request.priority_mode)
     kept_dicts = deduped_dicts[:effective_limit]
 
-    # 6. Run AI / rule cross-referencing concurrently on deduplicated leads
+    # 6. Run Adaptive Tiered AI / Rule Cross-Referencing (skips deterministic agreements)
     if request.sources.ai_cross_reference and kept_dicts:
         sem = asyncio.Semaphore(4)
 
         async def _verify_item(d: dict[str, Any]) -> None:
+            tier, tier_reason = planner_service.classify_ai_task_complexity(
+                identity_confidence=float(d.get("identity_confidence") or 50.0),
+                contact_confidence=float(d.get("contact_accuracy_confidence") or 50.0),
+                discrepancies_count=int(d.get("discrepancies_count") or 0),
+                entity_resolution_confidence=d.get("_res_conf"),
+                business_status=d.get("business_status"),
+                chain_matched=d.get("chain_matched"),
+                has_website_text=bool(d.get("website_url") and d.get("_sample_text")),
+                has_npi=bool(d.get("_has_rec")),
+                ambiguous_threshold=float(
+                    strategy_thresholds.get("ambiguous_ai_trigger_high", 85.0)
+                ),
+            )
+            if tier == "skip" and not (ai_overrides and ai_overrides.ai_api_key):
+                planner_stats["ai_calls_skipped"] = int(planner_stats["ai_calls_skipped"]) + 1
+                d["ai_reasoning"] = f"{d.get('ai_reasoning', '')} ({tier_reason})".strip()
+                return
+
             async with sem:
                 has_rec = bool(d.get("_has_rec"))
                 ai_req = AICrossReferenceRequest(
@@ -1395,6 +1824,7 @@ async def discover_all_sources(
                     npi_official_name=d.get("legal_name") if has_rec else None,
                     npi_official_address=d.get("address"),
                     npi_taxonomy=d.get("specialty"),
+                    task_complexity="complex" if tier == "complex" else "routine",
                 )
                 ai_res = await asyncio.to_thread(
                     ai_service.execute_ai_cross_reference,
@@ -1404,9 +1834,30 @@ async def discover_all_sources(
                     override_api_key=ai_overrides.ai_api_key if ai_overrides else None,
                     override_model=ai_overrides.ai_model if ai_overrides else None,
                 )
+                if tier == "complex":
+                    planner_stats["ai_calls_complex"] = (
+                        int(planner_stats["ai_calls_complex"]) + 1
+                    )
+                else:
+                    planner_stats["ai_calls_routine"] = (
+                        int(planner_stats["ai_calls_routine"]) + 1
+                    )
+                planner_stats["prompt_tokens"] = (
+                    int(planner_stats["prompt_tokens"]) + ai_res.prompt_tokens
+                )
+                planner_stats["completion_tokens"] = (
+                    int(planner_stats["completion_tokens"]) + ai_res.completion_tokens
+                )
+                planner_stats["estimated_cost_usd"] = round(
+                    float(planner_stats["estimated_cost_usd"] or 0.0) + ai_res.estimated_cost_usd,
+                    6,
+                )
                 d["verification_confidence"] = ai_res.verification_confidence
                 d["match_status"] = ai_res.match_status
-                d["discrepancies_count"] = len(ai_res.discrepancies)
+                d["discrepancies_count"] = max(
+                    int(d.get("discrepancies_count", 0)),
+                    len(ai_res.discrepancies),
+                )
                 d["ai_reasoning"] = ai_res.ai_reasoning
                 existing_ehr = list(d.get("detected_ehr") or [])
                 for tech in ai_res.detected_ehr_tech:
@@ -1422,6 +1873,7 @@ async def discover_all_sources(
     for d in kept_dicts:
         d.pop("_has_rec", None)
         d.pop("_sample_text", None)
+        d.pop("_res_conf", None)
         model_tag = d.pop("_ai_model_used", None)
         if model_tag:
             ai_model_used = model_tag
@@ -1432,14 +1884,63 @@ async def discover_all_sources(
             d["lead_score"] = min(float(d["lead_score"]), 20.0)
             d["tier"] = "TIER_4_UNVERIFIED"
         elif float(d.get("verification_confidence", 0.0)) >= 90.0:
-            d["lead_score"] = round(min(98.0, float(d["lead_score"]) + 3.0), 1)
-            d["tier"] = _tier_from_score(d["lead_score"])
+            d["verification_score"] = round(
+                min(99.0, float(d.get("verification_score") or d["verification_confidence"]) + 2.0),
+                1,
+            )
         discrepancies_total += int(d.get("discrepancies_count", 0))
 
     _sort_by_priority(kept_dicts, request.priority_mode)
+
+    if db_session is not None and not is_demo_run:
+        if nppes_eligible:
+            planner_service.record_source_observation(
+                db_session,
+                source_name="CMS NPI Registry",
+                verified_useful=bool(parsed_npi_records),
+            )
+        if google_maps_connected:
+            planner_service.record_source_observation(
+                db_session,
+                source_name="Google Maps Places API",
+                verified_useful=bool(gmaps_places),
+            )
+        if sites_checked := len(onsite_by_idx):
+            any_reachable = any(o and o.reachable for o in onsite_by_idx.values())
+            planner_service.record_source_observation(
+                db_session,
+                source_name="Onsite Website Scraper",
+                verified_useful=any_reachable and sites_checked > 0,
+            )
+
+    if db_session is not None and not is_demo_run and kept_dicts:
+        try:
+            intelligence_service.persist_discovery_intelligence(
+                db_session,
+                lead_items=kept_dicts,
+                duplicate_pairs=duplicate_pairs,
+                actor_user_id=actor_user_id,
+                query_summary=query_summary,
+            )
+        except Exception as persist_exc:
+            logger.warning(
+                "Discovery intelligence DB persistence skipped (%s).",
+                type(persist_exc).__name__,
+            )
+
     final_items = [DiscoveredLeadItem(**d) for d in kept_dicts]
     emails_found = sum(1 for item in final_items if item.email)
     run_warnings = outbound_guard.collect_open_circuit_warnings()
+    if source_mode == "offline_fallback" and not is_demo_run:
+        if cms_lookup_errors > 0:
+            run_warnings.append(
+                "CMS NPPES lookup failed or timed out and no Google Maps results were returned."
+            )
+        else:
+            run_warnings.append(
+                "No live matches returned (enable CMS NPPES / Google Maps or pass "
+                "allow_demo_fallback=true for sample data)."
+            )
     if places_quota_paused:
         current_used = local_cache.get_daily_quota_usage(cache_path, "google_places")
         run_warnings.insert(
@@ -1482,6 +1983,8 @@ async def discover_all_sources(
         cached_at=None,
         duplicates_removed=duplicates_removed,
         emails_found=emails_found,
+        strategy_version_tag=active_strategy_tag,
+        token_usage=planner_stats,
         total_count=len(final_items),
         warnings=run_warnings,
         items=final_items,
@@ -1551,6 +2054,7 @@ async def enrich_csv_rows(
             addr_full = ", ".join(p for p in [city, state, zip_code] if p and p != "Unknown")
 
             rec: npi_service.NPIRecord | None = None
+            cms_failed = False
             if cms_allowed and country in {"US", "ALL"}:
                 try:
                     params: dict[str, str] = {"limit": "1"}
@@ -1587,7 +2091,7 @@ async def enrich_csv_rows(
                                 if p
                             )
                 except Exception:
-                    pass
+                    cms_failed = True
 
             if payload.scrape_websites and not website_url and settings.app_environment != "test":
                 website_url = await search_service.find_official_website(
@@ -1615,7 +2119,7 @@ async def enrich_csv_rows(
             )
             users_count = max(1, onsite.estimated_providers_onsite if onsite else 1)
             compact = _compact_slug(name)
-            ai_conf = 85.0 if rec else 75.0
+            ai_conf = 85.0 if rec else 65.0
             match_status = "VERIFIED_HIGH_CONFIDENCE" if rec else "PARTIAL_DISCREPANCY"
             ai_reason = "Enriched from uploaded CSV."
             ai_model = "Rule-based check"
@@ -1648,14 +2152,114 @@ async def enrich_csv_rows(
                         detected_ehr.append(tech)
                 detected_portal = detected_portal or ai_res.detected_patient_portal
 
-            has_email_bonus = 10.0 if (onsite and onsite.email) else 0.0
-            lead_score = round(
-                min(
-                    98.0,
-                    50.0 + (15.0 if rec else 0.0) + (10.0 if phone else 0.0) + has_email_bonus,
-                ),
-                1,
+            npi_status = (
+                ("verified" if rec.addresses else "partially_enriched")
+                if rec
+                else (
+                    "lookup_failed"
+                    if cms_failed
+                    else (
+                        "not_found"
+                        if (cms_allowed and country in {"US", "ALL"})
+                        else "unchecked"
+                    )
+                )
             )
+            prov_dt_in = rec.enumeration_date if (rec and not rec.is_organization) else None
+            org_dt_in = rec.enumeration_date if (rec and rec.is_organization) else None
+            web_footprint, _ = qualifier_service.classify_website_footprint(website_url)
+            recency = qualifier_service.assess_practice_recency(
+                provider_npi_date=prov_dt_in,
+                organization_npi_date=org_dt_in,
+                domain_registered_date=onsite.domain_registered_date if onsite else None,
+                users_count=users_count,
+                website_footprint=web_footprint,
+            )
+            ph_digits = re.sub(r"\D", "", phone or "")[-10:]
+            onsite_ph_match = bool(
+                len(ph_digits) >= 7
+                and onsite
+                and any(ph_digits in re.sub(r"\D", "", p) for p in onsite.phones)
+            )
+            matched_onsite_fax = bool(
+                len(ph_digits) >= 7
+                and onsite
+                and any(ph_digits in re.sub(r"\D", "", p) for p in onsite.fax_numbers)
+            )
+            phone_cls = qualifier_service.classify_phone_intelligence(
+                phone,
+                website_text=onsite.text_sample if onsite else "",
+                users_count=users_count,
+                onsite_phone_matched=onsite_ph_match,
+                sources_corroborated=(1 if rec else 0) + (1 if onsite_ph_match else 0),
+                is_solo_npi=bool(rec and not rec.is_organization),
+                is_fax=matched_onsite_fax,
+            )
+            ownership_type, ownership_note = qualifier_service.classify_practice_ownership(
+                name,
+                legal_name=rec.organization_name if rec else name,
+                website_url=website_url,
+                users_count=users_count,
+                website_text=onsite.text_sample if onsite else "",
+            )
+            src_list = ["CSV Upload"]
+            if rec:
+                src_list.append("CMS NPPES NPI Registry")
+            if onsite and onsite.reachable:
+                src_list.append("Onsite Website Scraper")
+            rel_score = qualifier_service.compute_source_reliability_score(src_list)
+            rcm_signals_payload = {
+                "billing_coding_hiring": bool(onsite and onsite.billing_coding_hiring),
+                "front_desk_hiring": bool(onsite and onsite.front_desk_hiring),
+                "prior_auth_mentions": bool(onsite and onsite.prior_auth_mentions),
+                "accepted_insurances": list(onsite.accepted_insurances) if onsite else [],
+                "hiring_evidence": list(onsite.hiring_evidence) if onsite else [],
+                "new_provider_announcements": (
+                    list(onsite.new_provider_announcements) if onsite else []
+                ),
+                "expansion_signals": list(onsite.expansion_signals) if onsite else [],
+            }
+            five_axis = qualifier_service.compute_five_axis_scores(
+                priority_mode="new_direct",
+                users_count=users_count,
+                phone_type=phone_cls.phone_type,
+                phone_confidence=phone_cls.confidence,
+                ownership_type=ownership_type,
+                recency=recency,
+                has_npi=bool(rec),
+                npi_is_organization=bool(rec and rec.is_organization),
+                has_phone=bool(phone),
+                has_email=bool(onsite and onsite.email),
+                email_mx_valid=onsite.email_mx_valid if onsite else None,
+                has_website=bool(website_url),
+                site_reachable=bool(onsite and onsite.reachable),
+                booking_cta_found=bool(onsite and onsite.booking_cta_found),
+                has_portal=bool(detected_portal),
+                has_ehr=bool(detected_ehr),
+                reviews_count=None,
+                google_maps_matched=False,
+                website_footprint=web_footprint,
+                address_provider_density=1,
+                verified_externals=0,
+                sources_reliability=rel_score,
+                discrepancies_count=len(recency.rejected_anomalies),
+                specialty=specialty,
+                rcm_signals=rcm_signals_payload,
+            )
+            verif_score = five_axis.verification_score
+            rcm_score = five_axis.rcm_opportunity_score
+            lead_score = five_axis.overall_priority
+            priority_reasons = five_axis.reasons
+            svc_recs = qualifier_service.recommend_specialty_services(
+                specialty,
+                ownership_type=ownership_type,
+                has_portal=bool(detected_portal),
+                booking_cta_found=bool(onsite and onsite.booking_cta_found),
+                detected_ehr=detected_ehr,
+                is_newly_opened=recency.is_newly_opened,
+                users_count=users_count,
+            )
+
             return {
                 "id": f"csv_{compact[:10]}_{idx}",
                 "provider_name": provider_name,
@@ -1669,19 +2273,49 @@ async def enrich_csv_rows(
                 "city": city,
                 "postal_code": zip_code,
                 "npi": npi_val or "Unmatched",
+                "npi_status": npi_status,
+                "enumeration_date": (
+                    recency.organization_npi_enumeration_date
+                    or recency.provider_npi_enumeration_date
+                ),
+                "provider_npi_enumeration_date": recency.provider_npi_enumeration_date,
+                "organization_npi_enumeration_date": recency.organization_npi_enumeration_date,
+                "confirmed_opening_date": recency.confirmed_opening_date,
+                "estimated_opening_period": recency.estimated_opening_period,
+                "recency_confidence": recency.recency_confidence,
+                "domain_registered_date": recency.domain_registered_date,
+                "domain_age_days": recency.domain_age_days,
+                "is_newly_opened": recency.is_newly_opened,
                 "phone": phone,
                 "primary_phone": phone,
+                "phone_type": phone_cls.phone_type,
+                "phone_confidence": phone_cls.confidence,
+                "phone_type_note": phone_cls.note,
+                "ownership_type": ownership_type,
+                "ownership_note": ownership_note,
+                "priority_reasons": priority_reasons,
                 "email": onsite.email if onsite else None,
                 "emails": list(onsite.emails) if onsite else [],
                 "email_mx_valid": onsite.email_mx_valid if onsite else None,
                 "website_url": website_url,
+                "website_footprint": web_footprint,
                 "users_count": users_count,
                 "office_size_label": _office_size_label(users_count),
                 "lead_score": lead_score,
+                "verification_score": verif_score,
+                "rcm_opportunity_score": rcm_score,
+                "identity_confidence": five_axis.identity_confidence,
+                "business_existence_confidence": five_axis.business_existence_confidence,
+                "contact_accuracy_confidence": five_axis.contact_accuracy_confidence,
+                "practice_independence_confidence": five_axis.practice_independence_confidence,
+                "scoring_version": five_axis.scoring_version,
+                "score_explanations": five_axis.score_explanations,
+                "rcm_signals": rcm_signals_payload,
+                "source_reliability_score": rel_score,
+                "service_recommendations": svc_recs,
+                "data_quality_issues": list(recency.rejected_anomalies),
                 "tier": _tier_from_score(lead_score),
-                "google_maps_url": (
-                    f"https://maps.google.com/?q={quote_plus(f'{name} {city} {state}')}"
-                ),
+                "google_maps_url": None,
                 "linkedin_url": onsite.linkedin_url if onsite else None,
                 "facebook_url": onsite.facebook_url if onsite else None,
                 "instagram_url": onsite.instagram_url if onsite else None,
@@ -1691,9 +2325,9 @@ async def enrich_csv_rows(
                 "telehealth_available": onsite.telehealth_available if onsite else False,
                 "verification_confidence": ai_conf,
                 "match_status": match_status,
-                "discrepancies_count": 0,
+                "discrepancies_count": len(recency.rejected_anomalies),
                 "ai_reasoning": ai_reason,
-                "sources_scraped": ["CSV Upload", "CMS NPPES" if rec else "Web Enrichment"],
+                "sources_scraped": src_list,
                 "_ai_model": ai_model,
             }
 

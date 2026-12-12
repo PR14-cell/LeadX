@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -134,6 +134,17 @@ class PracticeRead(BaseModel):
     employee_count: int | None
     location_count: int | None
     ownership_information: dict[str, object] | None
+    ownership_type: str | None = None
+    confirmed_opening_date: date | None = None
+    estimated_opening_period: str | None = None
+    rcm_opportunity_score: float | None = None
+    verification_reliability_score: float | None = None
+    identity_confidence: float | None = None
+    business_existence_confidence: float | None = None
+    contact_accuracy_confidence: float | None = None
+    practice_independence_confidence: float | None = None
+    scoring_version: str | None = None
+    service_recommendations: list[str] | None = None
     status: str
     verification_status: str
     first_discovered_at: datetime

@@ -1,12 +1,14 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { X, RefreshCw, CheckCircle2, AlertCircle, Lock, HelpCircle, Trash2, ShieldCheck } from "lucide-react";
+import { X, RefreshCw, CheckCircle2, AlertCircle, Lock, HelpCircle, Trash2, ShieldCheck, Key } from "lucide-react";
 import {
   SecretsStatus,
   VerifySecretResponse,
+  exportVaultRecovery,
   fetchSecretsStatus,
   resetOutboundCircuitBreakers,
+  restoreVaultRecovery,
   savePrivateSecrets,
   verifyProviderSecret,
 } from "../lib/api";
@@ -53,6 +55,67 @@ export const ApiConnectionsModal: React.FC<ApiConnectionsModalProps> = ({
   const [verifyResults, setVerifyResults] = useState<Record<string, VerifySecretResponse>>({});
   const [saving, setSaving] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [showRecovery, setShowRecovery] = useState(false);
+  const [recoveryPassphrase, setRecoveryPassphrase] = useState("");
+  const [recoveryBundleInput, setRecoveryBundleInput] = useState("");
+  const [exportedBundle, setExportedBundle] = useState<string | null>(null);
+  const [recoveryStatus, setRecoveryStatus] = useState<string | null>(null);
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
+
+  const handleExportRecovery = async () => {
+    if (recoveryPassphrase.trim().length < 12) {
+      setErrorBanner("Recovery passphrase must be at least 12 characters.");
+      return;
+    }
+    setRecoveryBusy(true);
+    setErrorBanner(null);
+    setRecoveryStatus(null);
+    try {
+      const res = await exportVaultRecovery(recoveryPassphrase.trim());
+      setExportedBundle(JSON.stringify(res.bundle, null, 2));
+      setRecoveryStatus(`Exported recovery bundle for key ${res.key_id}. Store it offline safely.`);
+      setRecoveryPassphrase("");
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to export recovery key.");
+    } finally {
+      setRecoveryBusy(false);
+    }
+  };
+
+  const handleRestoreRecovery = async () => {
+    const trimmedPass = recoveryPassphrase.trim();
+    if (!recoveryBundleInput.trim() || !trimmedPass) {
+      setErrorBanner("Provide both the JSON recovery bundle and passphrase.");
+      return;
+    }
+    let parsedBundle: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(recoveryBundleInput.trim());
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("Recovery bundle must be a JSON object.");
+      }
+      parsedBundle = parsed as Record<string, unknown>;
+    } catch (parseErr) {
+      setErrorBanner(
+        parseErr instanceof Error ? parseErr.message : "Recovery bundle must be valid JSON."
+      );
+      return;
+    }
+    setRecoveryBusy(true);
+    setErrorBanner(null);
+    setRecoveryStatus(null);
+    try {
+      const res = await restoreVaultRecovery(parsedBundle, trimmedPass);
+      setRecoveryStatus(`Restored vault encryption key ${res.key_id}.`);
+      setRecoveryBundleInput("");
+      setRecoveryPassphrase("");
+      await loadStatus();
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to restore recovery key.");
+    } finally {
+      setRecoveryBusy(false);
+    }
+  };
 
   const loadStatus = async () => {
     setLoadingStatus(true);
@@ -689,9 +752,14 @@ export const ApiConnectionsModal: React.FC<ApiConnectionsModalProps> = ({
                 disabled={resettingBreakers}
                 onClick={async () => {
                   setResettingBreakers(true);
+                  setErrorBanner(null);
                   try {
                     const updated = await resetOutboundCircuitBreakers();
                     setStatus(updated);
+                  } catch (err) {
+                    setErrorBanner(
+                      err instanceof Error ? err.message : "Failed to reset host breakers."
+                    );
                   } finally {
                     setResettingBreakers(false);
                   }
@@ -853,6 +921,87 @@ export const ApiConnectionsModal: React.FC<ApiConnectionsModalProps> = ({
                     </span>
                   </div>
                 ))}
+              </div>
+            )}
+          </div>
+
+          {/* Vault Encryption & Key Backup/Recovery */}
+          <div className="rounded-md border border-zinc-200 p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center space-x-2">
+                <Key className="h-3.5 w-3.5 text-zinc-500" />
+                <span className="font-medium text-zinc-900">Vault Encryption &amp; Recovery</span>
+                {status?.vault_encryption && (
+                  <span className="rounded bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
+                    {status.vault_encryption.scheme} v{status.vault_encryption.version}
+                    {status.vault_encryption.key_id ? ` · ${status.vault_encryption.key_id}` : ""}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowRecovery((v) => !v)}
+                className="text-[11px] font-medium text-zinc-600 hover:text-zinc-900 underline decoration-zinc-300"
+              >
+                {showRecovery ? "Hide recovery" : "Key backup / restore"}
+              </button>
+            </div>
+
+            {recoveryStatus && (
+              <div className="rounded border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] text-emerald-800">
+                {recoveryStatus}
+              </div>
+            )}
+
+            {showRecovery && (
+              <div className="space-y-2.5 pt-1 border-t border-zinc-100">
+                <p className="text-[11px] text-zinc-500">
+                  Back up or restore the Linux AES-256-GCM vault master key using a passphrase-protected PBKDF2 bundle.
+                </p>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="password"
+                    value={recoveryPassphrase}
+                    onChange={(e) => setRecoveryPassphrase(e.target.value)}
+                    placeholder="Recovery passphrase (min 12 chars)"
+                    className="flex-1 rounded border border-zinc-300 px-2.5 py-1.5 text-xs text-zinc-900"
+                  />
+                  <button
+                    type="button"
+                    disabled={recoveryBusy}
+                    onClick={handleExportRecovery}
+                    className="rounded border border-zinc-300 bg-white px-2.5 py-1.5 text-[11px] font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-50"
+                  >
+                    Export backup
+                  </button>
+                </div>
+
+                {exportedBundle && (
+                  <textarea
+                    readOnly
+                    rows={3}
+                    value={exportedBundle}
+                    className="w-full rounded border border-emerald-300 bg-emerald-50/40 p-2 font-mono text-[10px] text-zinc-800"
+                  />
+                )}
+
+                <div className="flex items-start gap-2">
+                  <textarea
+                    rows={2}
+                    value={recoveryBundleInput}
+                    onChange={(e) => setRecoveryBundleInput(e.target.value)}
+                    placeholder="Paste encrypted recovery bundle JSON to restore key..."
+                    className="flex-1 rounded border border-zinc-300 p-2 font-mono text-[10px] text-zinc-900"
+                  />
+                  <button
+                    type="button"
+                    disabled={recoveryBusy}
+                    onClick={handleRestoreRecovery}
+                    className="rounded border border-zinc-300 bg-white px-2.5 py-1.5 text-[11px] font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-50"
+                  >
+                    Restore key
+                  </button>
+                </div>
               </div>
             )}
           </div>

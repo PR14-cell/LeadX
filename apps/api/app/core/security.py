@@ -1,19 +1,23 @@
 import hashlib
 import hmac
+import logging
 import os
 import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Annotated, Any
 
 import jwt
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
 from app.db.session import get_db_session
 from app.models.security import User
+
+logger = logging.getLogger(__name__)
 
 # Standard PBKDF2 parameters recommended by OWASP
 _HASH_ALGORITHM = "sha256"
@@ -22,6 +26,7 @@ _SALT_BYTES = 16
 
 _bearer_scheme = HTTPBearer(auto_error=False)
 _EPHEMERAL_PROD_JWT_SECRET = secrets.token_urlsafe(48)
+_PROD_JWT_WARNED = False
 
 
 def hash_password(password: str) -> str:
@@ -48,11 +53,35 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
         return False
 
 
+def _load_or_create_standalone_jwt_secret(settings: Settings) -> str:
+    secret_path = Path(settings.discovery_cache_path).parent / ".jwt.secret"
+    secret_path.parent.mkdir(parents=True, exist_ok=True)
+    if secret_path.exists():
+        existing = secret_path.read_text(encoding="utf-8").strip()
+        if len(existing) >= 32:
+            return existing
+    generated = secrets.token_urlsafe(48)
+    secret_path.write_text(generated, encoding="utf-8")
+    try:
+        os.chmod(secret_path, 0o600)
+    except OSError:
+        pass
+    return generated
+
+
 def get_jwt_secret(settings: Settings) -> str:
-    """Return configured JWT secret, or CSPRNG fallback in production if omitted."""
+    """Return configured JWT secret, durable standalone key, or CSPRNG production fallback."""
+    global _PROD_JWT_WARNED
     if settings.jwt_secret:
         return settings.jwt_secret.get_secret_value()
+    if settings.standalone_mode:
+        return _load_or_create_standalone_jwt_secret(settings)
     if settings.app_environment == "production":
+        if not _PROD_JWT_WARNED:
+            logger.warning(
+                "JWT_SECRET not configured in production; using ephemeral process secret."
+            )
+            _PROD_JWT_WARNED = True
         return _EPHEMERAL_PROD_JWT_SECRET
     return "development-secure-jwt-signing-secret-key-32-chars-minimum"
 
@@ -106,20 +135,26 @@ def decode_access_token(token: str, settings: Settings) -> dict[str, Any]:
         ) from error
 
 
-def get_current_user(
-    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer_scheme)],
-    session: Annotated[Session, Depends(get_db_session)],
-    settings: Annotated[Settings, Depends(get_settings)],
-) -> User:
-    """FastAPI dependency to extract and validate the authenticated user from bearer token."""
-    if not credentials or not credentials.credentials:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication credentials were not provided",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+def extract_bearer_or_cookie_token(
+    request: Request | None,
+    credentials: HTTPAuthorizationCredentials | None,
+    settings: Settings,
+) -> str | None:
+    if credentials and credentials.credentials:
+        return credentials.credentials.strip()
+    if request is not None:
+        cookie_val = (request.cookies.get(settings.auth_cookie_name) or "").strip()
+        if cookie_val:
+            return cookie_val
+    return None
 
-    payload = decode_access_token(credentials.credentials, settings)
+
+def _authenticate_token(
+    token: str,
+    session: Session,
+    settings: Settings,
+) -> User:
+    payload = decode_access_token(token, settings)
     token_id = payload.get("jti")
     user_id_str = payload.get("sub")
 
@@ -141,9 +176,13 @@ def get_current_user(
 
     from app.repositories import auth as auth_repo
 
-    # Check if session is revoked in database
     db_session = auth_repo.get_user_session_by_token_id(session, token_id)
-    if not db_session or db_session.revoked_at is not None:
+    now = datetime.now(UTC)
+    if (
+        not db_session
+        or db_session.revoked_at is not None
+        or (db_session.expires_at is not None and db_session.expires_at <= now)
+    ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Session has been revoked or expired",
@@ -167,18 +206,34 @@ def get_current_user(
     return user
 
 
+def get_current_user(
+    request: Request,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer_scheme)],
+    session: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> User:
+    """Extract and strictly validate authenticated user from Bearer header or HttpOnly cookie."""
+    raw_token = extract_bearer_or_cookie_token(request, credentials, settings)
+    if not raw_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication credentials were not provided",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return _authenticate_token(raw_token, session, settings)
+
+
 def get_current_user_optional(
+    request: Request,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer_scheme)],
     session: Annotated[Session, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> User | None:
-    """Optional authentication dependency that returns User or None without throwing 401."""
-    if not credentials or not credentials.credentials:
+    """Return User when valid auth is sent, None when anonymous, and NEVER ignore bad tokens."""
+    raw_token = extract_bearer_or_cookie_token(request, credentials, settings)
+    if not raw_token:
         return None
-    try:
-        return get_current_user(credentials, session, settings)
-    except HTTPException:
-        return None
+    return _authenticate_token(raw_token, session, settings)
 
 
 def require_permissions(*required_permissions: str):
