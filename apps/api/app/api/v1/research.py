@@ -978,6 +978,88 @@ def get_discovery_run(
     return DiscoveryRunRead.model_validate(run, from_attributes=True)
 
 
+@router.get(
+    "/runs/{run_id}/stream",
+    summary="Stream live NDJSON progress updates for a persistent background DiscoveryRun",
+)
+async def stream_discovery_run(
+    run_id: uuid.UUID,
+    request: Request,
+    session: Annotated[Session, Depends(get_db_session)],
+    current_user: Annotated[User, Depends(require_permissions("history:read"))],
+) -> StreamingResponse:
+    initial_run = session.get(DiscoveryRun, run_id)
+    if not initial_run:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Discovery run not found."
+        )
+    initial_payload = DiscoveryRunRead.model_validate(
+        initial_run, from_attributes=True
+    ).model_dump(mode="json")
+    factory = getattr(request.app.state, "session_factory", None)
+
+    async def _run_event_generator():
+        last_fingerprint = json.dumps(
+            {
+                "status": initial_payload.get("status"),
+                "cursor": initial_payload.get("cursor_state"),
+                "leads": initial_payload.get("leads_found"),
+            },
+            sort_keys=True,
+        )
+        yield (
+            json.dumps({"type": "run", "run": initial_payload}, separators=(",", ":")) + "\n"
+        )
+        if initial_payload.get("status") in {"succeeded", "failed", "cancelled", "paused"}:
+            return
+        if factory is None:
+            return
+
+        ticks_since_emit = 0
+        while True:
+            if await request.is_disconnected():
+                break
+            await asyncio.sleep(0.5)
+            with factory() as poll_db:
+                row = poll_db.get(DiscoveryRun, run_id)
+                if not row:
+                    break
+                snapshot = DiscoveryRunRead.model_validate(
+                    row, from_attributes=True
+                ).model_dump(mode="json")
+            fp = json.dumps(
+                {
+                    "status": snapshot.get("status"),
+                    "cursor": snapshot.get("cursor_state"),
+                    "leads": snapshot.get("leads_found"),
+                },
+                sort_keys=True,
+            )
+            if fp != last_fingerprint:
+                last_fingerprint = fp
+                ticks_since_emit = 0
+                yield (
+                    json.dumps({"type": "run", "run": snapshot}, separators=(",", ":")) + "\n"
+                )
+            else:
+                ticks_since_emit += 1
+                if ticks_since_emit >= 8:
+                    ticks_since_emit = 0
+                    yield json.dumps({"type": "ping"}) + "\n"
+
+            if snapshot.get("status") in {"succeeded", "failed", "cancelled", "paused"}:
+                break
+
+    return StreamingResponse(
+        _run_event_generator(),
+        media_type="application/x-ndjson",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @router.post(
     "/runs/{run_id}/{action}",
     response_model=DiscoveryRunRead,

@@ -1180,3 +1180,121 @@ def test_deep_debug_security_concurrency_and_parsing_regressions(
         place, rec, onsite_providers=["Dr. John Smith"]
     )
     assert "provider_affiliation" not in res.matched_signals
+
+
+def test_background_run_stream_and_secret_sanitization(
+    practice_client: TestClient, practice_engine, settings: Settings, monkeypatch
+) -> None:
+    import json
+
+    from app.schemas.research import AllSourceDiscoveryResponse, DiscoveredLeadItem
+    from app.services import discovery as discovery_service
+
+    admin_hdrs = issue_auth_headers(practice_engine, settings, role="admin")
+    practice_client.app.state.session_factory = sessionmaker(
+        bind=practice_engine, autoflush=False, expire_on_commit=False
+    )
+
+    async def _fake_discover(
+        request, settings=None, on_progress=None, **_kwargs
+    ):  # type: ignore[no-untyped-def]
+        if on_progress is not None:
+            await on_progress({"stage": "sources_fetched", "maps_found": 4, "nppes_found": 3})
+            await on_progress(
+                {
+                    "stage": "onsite_progress",
+                    "sites_checked": 2,
+                    "sites_total": 4,
+                    "emails_found": 1,
+                    "socials_found": 1,
+                }
+            )
+        return AllSourceDiscoveryResponse(
+            query_summary="Cardiology in IL, CA, US",
+            source_mode="live_google_maps_npi_ai",
+            google_maps_connected=True,
+            ai_model_used="Rule-based check",
+            from_cache=False,
+            history_id="hist_bg_1",
+            duplicates_removed=1,
+            emails_found=1,
+            strategy_version_tag="strat-v3.0-baseline",
+            token_usage={"prompt_tokens": 0, "completion_tokens": 0, "estimated_cost_usd": 0.0},
+            total_count=1,
+            warnings=["Minor warning"],
+            items=[
+                DiscoveredLeadItem(
+                    id="lead_bg_1",
+                    facility_name="Midwest Heart Clinic",
+                    name="Midwest Heart Clinic",
+                    specialty="Cardiology",
+                    city="Chicago",
+                    state="IL",
+                    country="US",
+                    npi="1098765432",
+                    lead_score=82.0,
+                    verification_score=86.0,
+                    rcm_opportunity_score=80.0,
+                    tier="TIER_2_HIGH_VALUE",
+                    verification_confidence=86.0,
+                    match_status="VERIFIED_HIGH_CONFIDENCE",
+                    ai_reasoning="Matched cleanly across sources",
+                )
+            ],
+        )
+
+    monkeypatch.setattr(discovery_service, "discover_all_sources", _fake_discover)
+
+    create_resp = practice_client.post(
+        "/api/v1/research/runs",
+        json={
+            "category": "Cardiology",
+            "categories": ["Cardiology"],
+            "country": "US",
+            "state": "IL",
+            "states": ["IL", "CA"],
+            "limit": 250,
+            "api_overrides": {
+                "google_maps_api_key": "AIza-transient-secret-must-not-persist",
+                "ai_api_key": "sk-transient-secret-must-not-persist",
+            },
+        },
+        headers=admin_hdrs,
+    )
+    assert create_resp.status_code == 201
+    run_id = create_resp.json()["id"]
+
+    # Confirm plaintext api_overrides secrets were stripped from persisted DB payload
+    with Session(practice_engine) as session:
+        stored_run = session.get(DiscoveryRun, uuid.UUID(run_id))
+        assert stored_run is not None
+        assert "api_overrides" not in (stored_run.request_payload or {})
+
+    # Unauthenticated stream request must return 401
+    assert practice_client.get(f"/api/v1/research/runs/{run_id}/stream").status_code == 401
+
+    # Nonexistent run UUID returns 404
+    missing_id = "00000000-0000-4000-8000-000000000099"
+    assert (
+        practice_client.get(
+            f"/api/v1/research/runs/{missing_id}/stream", headers=admin_hdrs
+        ).status_code
+        == 404
+    )
+
+    # Stream NDJSON progress until completion and check cumulative cursor + history_id summary
+    with practice_client.stream(
+        "GET", f"/api/v1/research/runs/{run_id}/stream", headers=admin_hdrs
+    ) as stream_resp:
+        assert stream_resp.status_code == 200
+        events = [json.loads(line) for line in stream_resp.iter_lines() if line.strip()]
+
+    run_events = [e["run"] for e in events if e.get("type") == "run"]
+    assert run_events
+    final_run = run_events[-1]
+    assert final_run["status"] == "succeeded"
+    assert final_run["result_summary"]["history_id"] == "hist_bg_1"
+    assert final_run["result_summary"]["warnings"] == ["Minor warning"]
+    assert final_run["cursor_state"]["maps_found"] == 4
+    assert final_run["cursor_state"]["nppes_found"] == 3
+    assert final_run["cursor_state"]["emails_found"] == 1

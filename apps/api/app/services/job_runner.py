@@ -432,9 +432,10 @@ def create_and_launch_discovery_run(
     locs = ", ".join(request.states or [request.state])
     query_summary = f"{cats} in {locs}, {request.country}"
 
+    sanitized_payload = request.model_dump(mode="json", exclude={"api_overrides"})
     run = DiscoveryRun(
         query_summary=query_summary[:255],
-        request_payload=request.model_dump(mode="json"),
+        request_payload=sanitized_payload,
         status="queued",
         strategy_version_tag=strategy.version_tag,
         cursor_state={"stage": "queued"},
@@ -490,7 +491,14 @@ async def _execute_background_run(
                     return
                 if run.status in {"cancelled", "paused"}:
                     raise asyncio.CancelledError("DiscoveryRun stopped by operator")
-                run.cursor_state = dict(event)
+                merged_cursor = dict(run.cursor_state or {})
+                if event.get("stage") == "complete":
+                    merged_cursor["stage"] = "finalizing"
+                else:
+                    for key, value in event.items():
+                        if key != "response":
+                            merged_cursor[key] = value
+                run.cursor_state = merged_cursor
                 db.commit()
         except asyncio.CancelledError:
             raise
@@ -532,12 +540,25 @@ async def _execute_background_run(
                     if (item.rcm_opportunity_score or 0.0) >= 70.0
                     and (item.identity_confidence or 0.0) >= 50.0
                 )
-                run.cursor_state = {"stage": "completed", "history_id": result.history_id}
+                merged_final_cursor = dict(run.cursor_state or {})
+                merged_final_cursor.update(
+                    {
+                        "stage": "completed",
+                        "history_id": result.history_id,
+                        "emails_found": result.emails_found,
+                        "duplicates_removed": result.duplicates_removed,
+                    }
+                )
+                run.cursor_state = merged_final_cursor
                 run.result_summary = {
                     "history_id": result.history_id,
                     "query_summary": result.query_summary,
                     "source_mode": result.source_mode,
                     "emails_found": result.emails_found,
+                    "ai_model_used": result.ai_model_used,
+                    "from_cache": result.from_cache,
+                    "cached_at": result.cached_at,
+                    "warnings": list(result.warnings or []),
                     "token_usage": usage,
                 }
             db.commit()

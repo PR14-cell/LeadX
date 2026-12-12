@@ -7,19 +7,28 @@ import {
   Download,
   RefreshCw,
   Square,
+  Pause,
+  Play,
   X,
   ChevronDown,
   Check,
   ShieldBan,
 } from "lucide-react";
 import {
+  BackgroundDiscoveryRun,
   Practice,
   RuntimeApiOverrides,
   DiscoveryProgressEvent,
   DiscoveryResult,
+  controlDiscoveryRun,
   discoverAllSourceLeadsStream,
   downloadExcelReport,
   exportToCsv,
+  fetchBackgroundDiscoveryRun,
+  fetchDiscoveryRuns,
+  launchBackgroundDiscoveryRun,
+  loadHistoryRun,
+  streamBackgroundDiscoveryRun,
 } from "../lib/api";
 import { COUNTRIES, getCountryMeta, getRegionsForCountry } from "../lib/regions";
 import { getPhoneBadgeMeta, formatOwnershipLabel } from "../lib/leadBadges";
@@ -31,6 +40,7 @@ interface ExtractorFormProps {
   apiOverrides: RuntimeApiOverrides;
   cmsNpiActive: boolean;
   onOpenConnections: () => void;
+  isAuthenticated?: boolean;
 }
 
 const CATEGORY_CATALOG = [
@@ -82,6 +92,64 @@ const QUICK_TRY_SPECIALTIES = [
 
 const DEFAULT_EXCLUDED_BRANDS_TEXT =
   "Concentra, GoHealth, CityMD, FastMed, AFC, Advocate, OSF, Aspen Dental, MinuteClinic";
+const ACTIVE_BG_RUN_STORAGE_KEY = "leadx_active_background_run_id";
+
+function getStoredBgRunId(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage.getItem(ACTIVE_BG_RUN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function setStoredBgRunId(runId: string | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (runId) {
+      window.localStorage.setItem(ACTIVE_BG_RUN_STORAGE_KEY, runId);
+    } else {
+      window.localStorage.removeItem(ACTIVE_BG_RUN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+function mapRunToCounters(run: BackgroundDiscoveryRun): LiveCounters {
+  const c = run.cursor_state || {};
+  const rawStage = String(c.stage || run.status || "running");
+  let stageLabel = "Running background sweep...";
+  if (run.status === "queued" || rawStage === "queued") {
+    stageLabel = "Queued background job...";
+  } else if (run.status === "paused") {
+    stageLabel = "Paused on server (resumable)";
+  } else if (rawStage === "cache_hit") {
+    stageLabel = "Loaded from cache";
+  } else if (rawStage === "sources_fetched") {
+    stageLabel = "Pulling listings in background";
+  } else if (rawStage === "onsite_progress") {
+    stageLabel = "Scraping websites & emails in background";
+  } else if (rawStage === "dedupe") {
+    stageLabel = "Double-checking duplicates";
+  } else if (rawStage === "verify_progress") {
+    stageLabel = "Verifying matches in background";
+  } else if (rawStage === "finalizing") {
+    stageLabel = "Finalizing results...";
+  } else if (run.status === "succeeded" || rawStage === "completed") {
+    stageLabel = "Completed";
+  }
+  return {
+    stage: stageLabel,
+    mapsFound: Number(c.maps_found ?? 0),
+    nppesFound: Number(c.nppes_found ?? 0),
+    sitesChecked: Number(c.sites_checked ?? 0),
+    sitesTotal: Number(c.sites_total ?? 0),
+    emailsFound: Number(c.emails_found ?? run.result_summary?.emails_found ?? 0),
+    socialsFound: Number(c.socials_found ?? 0),
+    dupesRemoved: Number(c.duplicates_removed ?? run.duplicates_removed ?? 0),
+  };
+}
 
 interface LiveCounters {
   stage: string;
@@ -101,6 +169,7 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
   apiOverrides,
   cmsNpiActive,
   onOpenConnections,
+  isAuthenticated = true,
 }) => {
   // Multi-category & custom keyword
   const [selectedCategories, setSelectedCategories] = useState<string[]>(["Cardiology"]);
@@ -174,6 +243,9 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
   const batchTargetCount = Math.min(Math.max(batchZipCount, batchCityCount), 6);
 
   const [isExtracting, setIsExtracting] = useState(false);
+  const [backgroundMode, setBackgroundMode] = useState(false);
+  const [activeBgRun, setActiveBgRun] = useState<BackgroundDiscoveryRun | null>(null);
+  const [bgControlBusy, setBgControlBusy] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [liveCounters, setLiveCounters] = useState<LiveCounters | null>(null);
   const [stopSummary, setStopSummary] = useState<{
@@ -185,6 +257,8 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
   } | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const stoppedByUserRef = useRef(false);
+  const onExtractionCompleteRef = useRef(onExtractionComplete);
+  onExtractionCompleteRef.current = onExtractionComplete;
 
   const [completedJob, setCompletedJob] = useState<{
     count: number;
@@ -199,11 +273,155 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
     leads: Practice[];
   } | null>(null);
 
+  const finalizeCompletedBgRun = async (finalRun: BackgroundDiscoveryRun) => {
+    setStoredBgRunId(null);
+    const historyId =
+      finalRun.result_summary?.history_id || finalRun.cursor_state?.history_id || null;
+    if (historyId) {
+      const apiResponse = await loadHistoryRun(historyId);
+      const durationSec =
+        typeof finalRun.duration_ms === "number" && finalRun.duration_ms > 0
+          ? (finalRun.duration_ms / 1000).toFixed(1)
+          : "—";
+      onExtractionCompleteRef.current(apiResponse);
+      setCompletedJob({
+        count: apiResponse.items.length,
+        title: apiResponse.query_summary,
+        duration: `${durationSec}s`,
+        fromCache: apiResponse.from_cache,
+        cachedAt: apiResponse.cached_at,
+        duplicatesRemoved: apiResponse.duplicates_removed,
+        emailsFound: apiResponse.emails_found,
+        aiModelUsed: apiResponse.ai_model_used,
+        warnings: finalRun.result_summary?.warnings || apiResponse.warnings || [],
+        leads: apiResponse.items,
+      });
+    }
+    setActiveBgRun(null);
+  };
+
+  const attachToBackgroundRun = async (
+    runId: string,
+    initialRun?: BackgroundDiscoveryRun
+  ): Promise<void> => {
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    stoppedByUserRef.current = false;
+
+    setStoredBgRunId(runId);
+    setStopSummary(null);
+    setSearchError(null);
+    if (initialRun) {
+      setActiveBgRun(initialRun);
+      setLiveCounters(mapRunToCounters(initialRun));
+    }
+
+    if (initialRun && initialRun.status === "paused") {
+      setIsExtracting(false);
+      abortControllerRef.current = null;
+      return;
+    }
+
+    setIsExtracting(true);
+    try {
+      const finalRun = await streamBackgroundDiscoveryRun(
+        runId,
+        (updated) => {
+          if (controller.signal.aborted) return;
+          setActiveBgRun(updated);
+          setLiveCounters(mapRunToCounters(updated));
+        },
+        { signal: controller.signal }
+      );
+      if (controller.signal.aborted) return;
+
+      if (finalRun.status === "succeeded") {
+        await finalizeCompletedBgRun(finalRun);
+      } else if (finalRun.status === "paused") {
+        setActiveBgRun(finalRun);
+        setLiveCounters(mapRunToCounters(finalRun));
+      } else if (finalRun.status === "cancelled") {
+        const snap = mapRunToCounters(finalRun);
+        setStoredBgRunId(null);
+        setActiveBgRun(null);
+        setStopSummary({
+          stage: "Cancelled background job",
+          mapsFound: snap.mapsFound,
+          nppesFound: snap.nppesFound,
+          sitesChecked: snap.sitesChecked,
+          sitesTotal: snap.sitesTotal,
+        });
+      } else {
+        setStoredBgRunId(null);
+        setActiveBgRun(null);
+        setSearchError(finalRun.error_message || "Background search failed on server.");
+      }
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+        return;
+      }
+      setSearchError(
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : "Lost connection while tracking background run. Check Intelligence or reload."
+      );
+    } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+        setIsExtracting(false);
+      }
+    }
+  };
+
   useEffect(() => {
+    if (!isAuthenticated) {
+      return () => {
+        abortControllerRef.current?.abort();
+      };
+    }
+    let active = true;
+    const reconnectIfNeeded = async () => {
+      const storedId = getStoredBgRunId();
+      try {
+        if (storedId) {
+          const run = await fetchBackgroundDiscoveryRun(storedId).catch(() => null);
+          if (!active) return;
+          if (run) {
+            if (run.status === "queued" || run.status === "running" || run.status === "paused") {
+              setBackgroundMode(true);
+              await attachToBackgroundRun(run.id, run);
+              return;
+            }
+            if (run.status === "succeeded") {
+              await finalizeCompletedBgRun(run);
+              return;
+            }
+            setStoredBgRunId(null);
+          } else {
+            setStoredBgRunId(null);
+          }
+        }
+        const recentRuns = await fetchDiscoveryRuns().catch(() => []);
+        if (!active) return;
+        const activeOnServer = recentRuns.find(
+          (r) => r.status === "running" || r.status === "queued"
+        );
+        if (activeOnServer) {
+          setBackgroundMode(true);
+          await attachToBackgroundRun(activeOnServer.id, activeOnServer);
+        }
+      } catch {
+        // Ignore transient reconnect error on initial mount
+      }
+    };
+    reconnectIfNeeded();
     return () => {
+      active = false;
       abortControllerRef.current?.abort();
     };
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAuthenticated]);
 
   const countryMeta = getCountryMeta(country);
   const allRegionOptions = getRegionsForCountry(country);
@@ -286,7 +504,51 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
     return `${selectedStates.slice(0, 2).join(", ")} +${selectedStates.length - 2} more`;
   };
 
+  const handleBackgroundControl = async (action: "pause" | "cancel" | "resume") => {
+    if (!activeBgRun) return;
+    setBgControlBusy(true);
+    setSearchError(null);
+    try {
+      if (action === "cancel" || action === "pause") {
+        abortControllerRef.current?.abort();
+        abortControllerRef.current = null;
+        setIsExtracting(false);
+      }
+      const updated = await controlDiscoveryRun(activeBgRun.id, action);
+      if (action === "resume") {
+        await attachToBackgroundRun(updated.id, updated);
+      } else if (action === "pause") {
+        setStoredBgRunId(updated.id);
+        setActiveBgRun(updated);
+        setLiveCounters(mapRunToCounters(updated));
+      } else {
+        setStoredBgRunId(null);
+        const snap = mapRunToCounters(updated);
+        setActiveBgRun(null);
+        setStopSummary({
+          stage: "Cancelled background job",
+          mapsFound: snap.mapsFound,
+          nppesFound: snap.nppesFound,
+          sitesChecked: snap.sitesChecked,
+          sitesTotal: snap.sitesTotal,
+        });
+      }
+    } catch (err) {
+      setSearchError(
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : `Could not ${action} background job.`
+      );
+    } finally {
+      setBgControlBusy(false);
+    }
+  };
+
   const handleStopSearch = () => {
+    if (activeBgRun) {
+      void handleBackgroundControl("cancel");
+      return;
+    }
     stoppedByUserRef.current = true;
     abortControllerRef.current?.abort();
     abortControllerRef.current = null;
@@ -313,11 +575,6 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
   const runSearch = async (forceRefresh: boolean) => {
     if (activeSourcesCount === 0) return;
 
-    abortControllerRef.current?.abort();
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-    stoppedByUserRef.current = false;
-
     const effectiveLimit = resolveEffectiveLimit();
     if (!allAvailable) {
       setLimitInput(String(effectiveLimit));
@@ -333,11 +590,75 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
       .map((b) => b.trim())
       .filter(Boolean);
 
-    const startedAt = performance.now();
+    const requestPayload = {
+      category: categoriesPayload[0],
+      categories: categoriesPayload,
+      country,
+      state: statesPayload[0],
+      states: statesPayload,
+      city: city.trim() || undefined,
+      postal_code: postalCode.trim() || undefined,
+      office_size: officeSize,
+      priority_mode: priorityMode,
+      limit: effectiveLimit,
+      all_available: allAvailable,
+      max_reviews: maxReviewsNum,
+      line_filter: lineFilter,
+      exclude_chains: excludeChains,
+      excluded_brands: excludeChains ? parsedExcludedBrands : [],
+      dedupe_shared_directors: dedupeSharedDirectors,
+      force_refresh: forceRefresh,
+      sources: {
+        npi: scrapeNpi,
+        google_maps: scrapeGoogleMaps,
+        websites: scrapeOnsite,
+        search_engines: scrapeOnsite,
+        social_media: scrapeOnsite,
+        doximity: country === "US" || country === "ALL",
+        ai_cross_reference: crossReferenceAi,
+      },
+      api_overrides: apiOverrides,
+    };
+
     setStopSummary(null);
     setSearchError(null);
     setIsCategoryMenuOpen(false);
     setIsLocationMenuOpen(false);
+
+    if (backgroundMode) {
+      setLiveCounters({
+        stage: "Queueing background sweep...",
+        mapsFound: 0,
+        nppesFound: 0,
+        sitesChecked: 0,
+        sitesTotal: 0,
+        emailsFound: 0,
+        socialsFound: 0,
+        dupesRemoved: 0,
+      });
+      setIsExtracting(true);
+      try {
+        const createdRun = await launchBackgroundDiscoveryRun(requestPayload);
+        await attachToBackgroundRun(createdRun.id, createdRun);
+      } catch (err) {
+        setIsExtracting(false);
+        const msg =
+          err instanceof Error && err.message.trim()
+            ? err.message
+            : "Failed to queue background search.";
+        setSearchError(msg);
+      }
+      return;
+    }
+
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    stoppedByUserRef.current = false;
+
+    const startedAt = performance.now();
+    setActiveBgRun(null);
+    setStoredBgRunId(null);
     setIsExtracting(true);
     setLiveCounters({
       stage: forceRefresh ? "Revalidating sources..." : "Checking cache & sources...",
@@ -406,35 +727,7 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
 
     try {
       const apiResponse = await discoverAllSourceLeadsStream(
-        {
-          category: categoriesPayload[0],
-          categories: categoriesPayload,
-          country,
-          state: statesPayload[0],
-          states: statesPayload,
-          city: city.trim() || undefined,
-          postal_code: postalCode.trim() || undefined,
-          office_size: officeSize,
-          priority_mode: priorityMode,
-          limit: effectiveLimit,
-          all_available: allAvailable,
-          max_reviews: maxReviewsNum,
-          line_filter: lineFilter,
-          exclude_chains: excludeChains,
-          excluded_brands: excludeChains ? parsedExcludedBrands : [],
-          dedupe_shared_directors: dedupeSharedDirectors,
-          force_refresh: forceRefresh,
-          sources: {
-            npi: scrapeNpi,
-            google_maps: scrapeGoogleMaps,
-            websites: scrapeOnsite,
-            search_engines: scrapeOnsite,
-            social_media: scrapeOnsite,
-            doximity: country === "US" || country === "ALL",
-            ai_cross_reference: crossReferenceAi,
-          },
-          api_overrides: apiOverrides,
-        },
+        requestPayload,
         handleProgress,
         { signal: controller.signal }
       );
@@ -1031,6 +1324,19 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
                 Batch: {batchTargetCount} targets
               </span>
             )}
+            <label
+              title="Launch via persistent /research/runs job so multi-state 200-500 lead sweeps keep running if you switch or close this tab, and can be paused or resumed anytime."
+              className="inline-flex items-center space-x-1.5 rounded-md border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs text-zinc-700 cursor-pointer hover:bg-zinc-100"
+            >
+              <input
+                type="checkbox"
+                checked={backgroundMode}
+                disabled={isExtracting}
+                onChange={(e) => setBackgroundMode(e.target.checked)}
+                className="rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900"
+              />
+              <span>Run in background (resumable)</span>
+            </label>
             <select
               value={priorityMode}
               onChange={(e) => setPriorityMode(e.target.value as any)}
@@ -1049,16 +1355,29 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
                   disabled
                   className="rounded-md bg-zinc-200 px-3 py-1.5 text-xs font-medium text-zinc-600 cursor-not-allowed"
                 >
-                  Scraping...
+                  {activeBgRun ? "Running in background..." : "Scraping..."}
                 </button>
+                {activeBgRun && (
+                  <button
+                    type="button"
+                    disabled={bgControlBusy}
+                    onClick={() => void handleBackgroundControl("pause")}
+                    aria-label="Pause background run"
+                    className="inline-flex items-center space-x-1 rounded-md border border-zinc-300 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-50"
+                  >
+                    <Pause className="h-3 w-3" />
+                    <span>Pause</span>
+                  </button>
+                )}
                 <button
                   type="button"
+                  disabled={bgControlBusy}
                   onClick={handleStopSearch}
                   aria-label="Stop scraping"
-                  className="inline-flex items-center space-x-1.5 rounded-md bg-rose-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-rose-700 transition-colors"
+                  className="inline-flex items-center space-x-1.5 rounded-md bg-rose-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-rose-700 transition-colors disabled:opacity-50"
                 >
                   <Square className="h-3 w-3 fill-current" />
-                  <span>Stop</span>
+                  <span>{activeBgRun ? "Cancel" : "Stop"}</span>
                 </button>
               </>
             ) : (
@@ -1067,7 +1386,7 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
                 disabled={activeSourcesCount === 0}
                 className="rounded-md bg-zinc-900 px-4 py-1.5 text-xs font-medium text-white hover:bg-zinc-800 disabled:opacity-50 transition-colors"
               >
-                Search
+                {backgroundMode ? "Run in background" : "Search"}
               </button>
             )}
           </div>
@@ -1076,7 +1395,14 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
         {/* Live Numbers Counter Strip while scraping */}
         {isExtracting && liveCounters && (
           <div className="rounded-md border border-zinc-200 bg-zinc-50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="font-medium text-zinc-800">{liveCounters.stage}</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-medium text-zinc-800">{liveCounters.stage}</span>
+              {activeBgRun && (
+                <span className="rounded bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
+                  Background job &middot; safe to switch or close tab
+                </span>
+              )}
+            </div>
             <div className="flex flex-wrap items-center gap-4 tabular-nums text-zinc-600">
               <span>
                 Maps: <strong className="text-zinc-900">{liveCounters.mapsFound}</strong>
@@ -1099,13 +1425,58 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
               <span>
                 Dupes removed: <strong className="text-zinc-900">{liveCounters.dupesRemoved}</strong>
               </span>
+              {activeBgRun && (
+                <button
+                  type="button"
+                  disabled={bgControlBusy}
+                  onClick={() => void handleBackgroundControl("pause")}
+                  className="inline-flex items-center space-x-1 rounded border border-zinc-300 bg-white px-2 py-0.5 text-[11px] font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-50"
+                >
+                  <Pause className="h-2.5 w-2.5" />
+                  <span>Pause</span>
+                </button>
+              )}
               <button
                 type="button"
+                disabled={bgControlBusy}
                 onClick={handleStopSearch}
-                className="inline-flex items-center space-x-1 rounded border border-rose-200 bg-white px-2 py-0.5 text-[11px] font-medium text-rose-700 hover:bg-rose-50"
+                className="inline-flex items-center space-x-1 rounded border border-rose-200 bg-white px-2 py-0.5 text-[11px] font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
               >
                 <Square className="h-2.5 w-2.5 fill-current" />
-                <span>Stop</span>
+                <span>{activeBgRun ? "Cancel" : "Stop"}</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Paused Background Run Banner (Resumable) */}
+        {!isExtracting && activeBgRun && activeBgRun.status === "paused" && liveCounters && (
+          <div className="rounded-md border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950">
+            <div className="flex flex-wrap items-center gap-2 tabular-nums">
+              <span className="font-medium">Background job paused:</span>
+              <span>{activeBgRun.query_summary}</span>
+              <span className="text-amber-800">
+                (Maps: {liveCounters.mapsFound} &middot; NPPES: {liveCounters.nppesFound} &middot;
+                Sites: {liveCounters.sitesChecked}/{liveCounters.sitesTotal})
+              </span>
+            </div>
+            <div className="flex items-center space-x-2">
+              <button
+                type="button"
+                disabled={bgControlBusy}
+                onClick={() => void handleBackgroundControl("resume")}
+                className="inline-flex items-center space-x-1 rounded border border-zinc-300 bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-900 hover:bg-zinc-50 disabled:opacity-50"
+              >
+                <Play className="h-3 w-3" />
+                <span>Resume</span>
+              </button>
+              <button
+                type="button"
+                disabled={bgControlBusy}
+                onClick={() => void handleBackgroundControl("cancel")}
+                className="rounded border border-rose-200 bg-white px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+              >
+                Cancel
               </button>
             </div>
           </div>

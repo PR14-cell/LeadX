@@ -1820,6 +1820,27 @@ export interface BackgroundDiscoveryRun {
   query_summary: string;
   status: string;
   strategy_version_tag: string;
+  cursor_state?: {
+    stage?: string;
+    maps_found?: number;
+    nppes_found?: number;
+    sites_checked?: number;
+    sites_total?: number;
+    emails_found?: number;
+    socials_found?: number;
+    duplicates_removed?: number;
+    history_id?: string | null;
+  } | null;
+  result_summary?: {
+    history_id?: string | null;
+    query_summary?: string;
+    source_mode?: string;
+    emails_found?: number;
+    ai_model_used?: string;
+    from_cache?: boolean;
+    cached_at?: string | null;
+    warnings?: string[];
+  } | null;
   prompt_tokens: number;
   completion_tokens: number;
   estimated_cost_usd: number;
@@ -1831,6 +1852,8 @@ export interface BackgroundDiscoveryRun {
   duplicates_removed: number;
   duration_ms?: number | null;
   error_message?: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
   created_at?: string | null;
 }
 
@@ -1931,10 +1954,150 @@ export async function resolveVerificationItem(
   return res.json();
 }
 
+const _TERMINAL_RUN_STATUSES = new Set(["succeeded", "failed", "cancelled", "paused"]);
+
+function _sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException("Detached stream", "AbortError"));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException("Detached stream", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export async function launchBackgroundDiscoveryRun(
+  payload: DiscoveryRequestPayload
+): Promise<BackgroundDiscoveryRun> {
+  const cleanPayload: DiscoveryRequestPayload = {
+    ...payload,
+    // Keep Secrets Vault as single source of truth; do not submit raw keys to persistent DB payload
+    api_overrides: payload.api_overrides
+      ? {
+          ai_provider: payload.api_overrides.ai_provider,
+          ai_model: payload.api_overrides.ai_model,
+        }
+      : undefined,
+  };
+  const res = await apiFetch("/research/runs", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(cleanPayload),
+  });
+  if (!res.ok) throw new Error(await extractApiError(res, "Failed to launch background search"));
+  return res.json();
+}
+
 export async function fetchDiscoveryRuns(): Promise<BackgroundDiscoveryRun[]> {
   const res = await apiFetch("/research/runs", { cache: "no-store" });
   if (!res.ok) throw new Error(await extractApiError(res, "Failed to load discovery runs"));
   return res.json();
+}
+
+export async function fetchBackgroundDiscoveryRun(runId: string): Promise<BackgroundDiscoveryRun> {
+  const res = await apiFetch(`/research/runs/${runId}`, { cache: "no-store" });
+  if (!res.ok) throw new Error(await extractApiError(res, "Failed to read background run status"));
+  return res.json();
+}
+
+export async function streamBackgroundDiscoveryRun(
+  runId: string,
+  onUpdate: (run: BackgroundDiscoveryRun) => void,
+  options?: { signal?: AbortSignal }
+): Promise<BackgroundDiscoveryRun> {
+  const signal = options?.signal;
+  let lastRun: BackgroundDiscoveryRun | null = null;
+
+  try {
+    const res = await apiFetch(`/research/runs/${runId}/stream`, {
+      cache: "no-store",
+      headers: { Accept: "application/x-ndjson, application/json" },
+      signal,
+    });
+    if (!res.ok) {
+      if (res.status !== 404 && res.status !== 405 && res.status !== 501) {
+        throw new Error(await extractApiError(res, "Background stream failed"));
+      }
+    } else if (res.body) {
+      const reader = res.body.getReader();
+      const onAbort = () => {
+        reader.cancel().catch(() => {});
+      };
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          throw new DOMException("Detached stream", "AbortError");
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      const decoder = new TextDecoder();
+      let buffer = "";
+      try {
+        const handleLine = (raw: string) => {
+          const line = raw.trim();
+          if (!line) return;
+          try {
+            const evt = JSON.parse(line);
+            if (evt?.type === "ping") return;
+            if (evt?.type === "run" && evt.run) {
+              lastRun = evt.run as BackgroundDiscoveryRun;
+              onUpdate(lastRun);
+            }
+          } catch {
+            // Skip partial/malformed chunk
+          }
+        };
+        while (true) {
+          if (signal?.aborted) {
+            throw new DOMException("Detached stream", "AbortError");
+          }
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() || "";
+          for (const line of lines) handleLine(line);
+        }
+        if (buffer.trim()) handleLine(buffer);
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
+      }
+
+      const snapshot = lastRun as BackgroundDiscoveryRun | null;
+      if (snapshot && _TERMINAL_RUN_STATUSES.has(snapshot.status)) {
+        return snapshot;
+      }
+    }
+  } catch (err) {
+    if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+      throw err;
+    }
+    if (err instanceof Error && /\(HTTP \d{3}\)$/.test(err.message)) {
+      throw err;
+    }
+  }
+
+  // Fallback polling loop when stream terminates early or proxy buffers SSE/NDJSON
+  while (true) {
+    if (signal?.aborted) {
+      throw new DOMException("Detached stream", "AbortError");
+    }
+    const polled = await fetchBackgroundDiscoveryRun(runId);
+    lastRun = polled;
+    onUpdate(polled);
+    if (_TERMINAL_RUN_STATUSES.has(polled.status)) {
+      return polled;
+    }
+    await _sleepWithAbort(1200, signal);
+  }
 }
 
 export async function controlDiscoveryRun(

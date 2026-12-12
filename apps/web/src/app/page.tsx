@@ -392,6 +392,7 @@ export default function App() {
               apiOverrides={apiOverrides}
               cmsNpiActive={cmsNpiActive}
               onOpenConnections={() => setIsConnectionsOpen(true)}
+              isAuthenticated={Boolean(currentUser)}
             />
           )}
 
