@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import Engine
+from sqlalchemy import Engine, inspect
 from sqlalchemy.orm import Session
 
 from app.api.router import api_router
@@ -38,6 +38,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 init_session.commit()
 
         redis_client = RedisClient(application_settings.redis_url.get_secret_value())
+        try:
+            if inspect(engine).has_table("discovery_runs"):
+                with session_factory() as recovery_session:
+                    job_runner.recover_orphaned_discovery_runs(recovery_session)
+                    recovery_session.commit()
+        except Exception:
+            pass
         application.state.settings = application_settings
         application.state.db_engine = engine
         application.state.session_factory = session_factory

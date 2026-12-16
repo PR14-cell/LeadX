@@ -234,8 +234,9 @@ def test_alembic_schema_migration_upgrade_and_downgrade(tmp_path, monkeypatch) -
     database_path = tmp_path / "migration-check.sqlite"
     database_url = f"sqlite:///{database_path.as_posix()}"
     monkeypatch.setenv("MIGRATION_DATABASE_URL", database_url)
-    config = Config("apps/api/alembic.ini")
-    config.set_main_option("script_location", str(Path("apps/api/alembic").resolve()))
+    api_root = Path(__file__).resolve().parents[1]
+    config = Config(str(api_root / "alembic.ini"))
+    config.set_main_option("script_location", str((api_root / "alembic").resolve()))
 
     command.stamp(config, "0001_enable_pgvector")
     command.upgrade(config, "head")

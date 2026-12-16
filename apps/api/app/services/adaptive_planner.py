@@ -413,9 +413,20 @@ def evaluate_and_adapt_strategy(
 ) -> StrategyConfig:
     """Measure source posteriors & outcomes and publish a bounded, reversible StrategyConfig."""
     current = ensure_active_strategy(session)
-    events = session.scalars(select(LeadFeedbackEvent)).all()
-    if len(events) < min_feedback_samples:
+    raw_events = session.scalars(select(LeadFeedbackEvent)).all()
+    if len(raw_events) < min_feedback_samples:
         return current
+
+    # Deduplicate identical (subject_id, feedback_type) submissions so spam cannot skew strategy
+    seen_pairs: set[tuple[Any, str]] = set()
+    events: list[LeadFeedbackEvent] = []
+    for ev in raw_events:
+        pair = (ev.subject_id, ev.feedback_type)
+        if pair not in seen_pairs:
+            seen_pairs.add(pair)
+            events.append(ev)
+
+    unique_subjects = {ev.subject_id for ev in events}
 
     sources = session.scalars(select(ResearchSource)).all()
     runs = session.scalars(
@@ -434,18 +445,30 @@ def evaluate_and_adapt_strategy(
         }
 
     thresholds = dict(current.decision_thresholds or DEFAULT_DECISION_THRESHOLDS)
+    identity_events = [
+        ev
+        for ev in events
+        if ev.feedback_type
+        in {
+            "correct_practice",
+            "wrong_practice",
+            "correct_provider_affiliation",
+            "incorrect_provider_affiliation",
+        }
+    ]
     wrong_outcomes = sum(
         1
-        for ev in events
+        for ev in identity_events
         if ev.feedback_type in {"wrong_practice", "incorrect_provider_affiliation"}
     )
-    fp_rate = wrong_outcomes / max(1, len(events))
+    fp_rate = (wrong_outcomes / len(identity_events)) if identity_events else 0.0
+    enough_for_threshold = len(events) >= 3 or len(unique_subjects) >= 2
     # Bounded safe adaptation of early-stop threshold within [78.0, 94.0]
-    if fp_rate >= 0.20:
+    if enough_for_threshold and identity_events and fp_rate >= 0.20:
         thresholds["early_stop_identity"] = min(
             94.0, round(float(thresholds.get("early_stop_identity", 86.0)) + 2.0, 1)
         )
-    elif fp_rate <= 0.05 and len(events) >= 8:
+    elif enough_for_threshold and identity_events and fp_rate <= 0.05 and len(events) >= 8:
         thresholds["early_stop_identity"] = max(
             78.0, round(float(thresholds.get("early_stop_identity", 86.0)) - 1.0, 1)
         )
@@ -474,7 +497,7 @@ def evaluate_and_adapt_strategy(
     adapted = StrategyConfig(
         version_tag=next_tag,
         description=(
-            f"Adaptive adjustment from {len(events)} feedback events and {len(runs)} runs "
+            f"Adaptive adjustment from {len(events)} unique feedback events and {len(runs)} runs "
             f"(FP identity rate {fp_rate:.1%})."
         ),
         source_priors=updated_priors,
@@ -484,6 +507,7 @@ def evaluate_and_adapt_strategy(
         parent_version_tag=current.version_tag,
         metrics_snapshot={
             "feedback_samples": len(events),
+            "unique_subjects": len(unique_subjects),
             "fp_identity_rate": round(fp_rate, 4),
             "runs_evaluated": len(runs),
             "avg_tokens_per_run": avg_tokens,

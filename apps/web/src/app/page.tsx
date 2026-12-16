@@ -391,6 +391,7 @@ export default function App() {
               onSelectPractice={(practice) => setSelectedPractice(practice)}
               apiOverrides={apiOverrides}
               cmsNpiActive={cmsNpiActive}
+              googleMapsActive={googleMapsActive}
               onOpenConnections={() => setIsConnectionsOpen(true)}
               isAuthenticated={Boolean(currentUser)}
             />

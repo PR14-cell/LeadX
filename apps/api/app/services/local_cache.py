@@ -2,12 +2,15 @@ import hashlib
 import json
 import sqlite3
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 
-def _ensure_db(db_path: str) -> sqlite3.Connection:
+@contextmanager
+def _ensure_db(db_path: str) -> Iterator[sqlite3.Connection]:
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=15.0)
@@ -69,7 +72,11 @@ def _ensure_db(db_path: str) -> sqlite3.Connection:
         );
         """
     )
-    return conn
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 
 def build_query_cache_key(payload: dict[str, Any]) -> str:

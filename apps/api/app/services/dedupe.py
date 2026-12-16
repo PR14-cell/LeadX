@@ -115,6 +115,17 @@ def _merge_lead_dicts(primary: dict[str, Any], incoming: dict[str, Any]) -> dict
     if combined_ehr:
         merged["detected_ehr"] = combined_ehr
 
+    raw_aff = [
+        *(merged.get("_affiliated_providers") or []),
+        *(incoming.get("_affiliated_providers") or []),
+    ]
+    if raw_aff:
+        seen_aff: dict[str, dict[str, Any]] = {}
+        for ap in raw_aff:
+            if isinstance(ap, dict) and ap.get("npi"):
+                seen_aff.setdefault(str(ap["npi"]), ap)
+        merged["_affiliated_providers"] = list(seen_aff.values())
+
     if (incoming.get("users_count") or 0) > (merged.get("users_count") or 0):
         merged["users_count"] = incoming["users_count"]
     return merged

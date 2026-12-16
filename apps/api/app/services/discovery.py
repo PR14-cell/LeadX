@@ -629,6 +629,19 @@ async def discover_all_sources(
             cached_dict, cached_at = cached
             cached_dict["from_cache"] = True
             cached_dict["cached_at"] = cached_at
+            prev_usage = cached_dict.get("token_usage") or {}
+            cached_dict["token_usage"] = {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "estimated_cost_usd": 0.0,
+                "ai_calls_routine": 0,
+                "ai_calls_complex": 0,
+                "ai_calls_skipped": max(1, len(cached_dict.get("items") or [])),
+                "skipped_redundant_checks": int(prev_usage.get("skipped_redundant_checks", 0)),
+                "targeted_disambiguation_queries": 0,
+                "source_calls": 0,
+                "cache_hits": max(1, int(prev_usage.get("cache_hits", 0)) + 1),
+            }
             history_id = local_cache.record_history(
                 cache_path,
                 cache_key=cache_key,
@@ -718,6 +731,9 @@ async def discover_all_sources(
     raw_npi_results: list[dict] = []
     care_compare_counts: dict[str, int] = {}
     cms_lookup_errors = 0
+    gmaps_lookup_errors = 0
+    rdap_observations: list[bool] = []
+    search_observations: list[tuple[str, bool]] = []
 
     async with httpx.AsyncClient(timeout=8.0) as client:
         target_divisor = max(1, len(query_combos))
@@ -756,19 +772,34 @@ async def discover_all_sources(
                         q_parts.append(t_zip)
                     gmaps_q = " ".join(p for p in q_parts if p)
                     gmaps_max = effective_limit if len(query_combos) == 1 else per_target_limit
-                    gmaps_tasks.append(
-                        gmaps_service.search_google_places(
-                            gmaps_q,
-                            api_key=gmaps_key,
-                            region_code=country_code if country_code != "ALL" else None,
-                            max_results=gmaps_max,
-                            client=client,
-                            max_api_pages=pages_allowed,
-                            on_page_request=lambda: local_cache.increment_daily_quota(
-                                cache_path, "google_places", 1
-                            ),
-                        )
-                    )
+
+                    async def _fetch_gmaps_target(
+                        query_text: str = gmaps_q,
+                        max_res: int = gmaps_max,
+                        page_cap: int | None = pages_allowed,
+                    ) -> list[gmaps_service.GooglePlaceRecord]:
+                        nonlocal gmaps_lookup_errors
+                        try:
+                            return await gmaps_service.search_google_places(
+                                query_text,
+                                api_key=gmaps_key,
+                                region_code=country_code if country_code != "ALL" else None,
+                                max_results=max_res,
+                                client=client,
+                                max_api_pages=page_cap,
+                                on_page_request=lambda: local_cache.increment_daily_quota(
+                                    cache_path, "google_places", 1
+                                ),
+                            )
+                        except Exception as exc:
+                            gmaps_lookup_errors += 1
+                            logger.info(
+                                "Google Maps Places lookup failed (%s).",
+                                type(exc).__name__,
+                            )
+                            return []
+
+                    gmaps_tasks.append(_fetch_gmaps_target())
 
             if nppes_eligible:
 
@@ -965,6 +996,8 @@ async def discover_all_sources(
     PairTuple = tuple[gmaps_service.GooglePlaceRecord | None, npi_service.NPIRecord | None]
     raw_pairs: list[PairTuple] = []
     pair_resolution: dict[int, entity_res_service.EntityResolutionResult] = {}
+    affiliated_providers_by_idx: dict[int, list[npi_service.NPIRecord]] = {}
+    secondary_phones_by_idx: dict[int, list[str]] = {}
 
     for place in gmaps_places:
         best_merge_rec: npi_service.NPIRecord | None = None
@@ -986,16 +1019,114 @@ async def discover_all_sources(
 
         if best_merge_rec is not None and best_merge_decision is not None:
             matched_npi_nums.add(best_merge_rec.npi)
-            pair_resolution[len(raw_pairs)] = best_merge_decision
+            pair_idx = len(raw_pairs)
+            pair_resolution[pair_idx] = best_merge_decision
             raw_pairs.append((place, best_merge_rec))
+            if not best_merge_rec.is_organization:
+                affiliated_providers_by_idx.setdefault(pair_idx, []).append(best_merge_rec)
         else:
             if best_ambiguous_decision is not None:
                 pair_resolution[len(raw_pairs)] = best_ambiguous_decision
             raw_pairs.append((place, None))
 
+    # Add unmatched Organization NPI-2 entities before collapsing co-located NPI-1 clinicians
     for rec in parsed_npi_records:
-        if rec.npi not in matched_npi_nums:
+        if rec.npi not in matched_npi_nums and rec.is_organization:
+            matched_npi_nums.add(rec.npi)
             raw_pairs.append((None, rec))
+
+    def _find_affiliated_clinic_idx(ind_rec: npi_service.NPIRecord) -> int | None:
+        ind_addr = _pick_location_address(ind_rec.addresses)
+        if not ind_addr:
+            return None
+        ind_parts = entity_res_service.parse_address_parts(
+            ind_addr.get("address_1"),
+            city=ind_addr.get("city"),
+            state=ind_addr.get("state"),
+            postal_code=ind_addr.get("postal_code"),
+        )
+        ind_phone10 = entity_res_service.normalize_phone10(ind_addr.get("telephone_number"))
+
+        for c_idx, (c_place, c_rec) in enumerate(raw_pairs):
+            if c_place is None and not (c_rec and c_rec.is_organization):
+                continue
+            if c_place is not None and c_place.business_status == "CLOSED_PERMANENTLY":
+                continue
+            c_addr = _pick_location_address(c_rec.addresses) if c_rec else None
+            c_parts = (
+                entity_res_service.parse_address_parts(
+                    c_place.formatted_address,
+                    city=c_place.city,
+                    state=c_place.state,
+                    postal_code=c_place.postal_code,
+                )
+                if c_place
+                else (
+                    entity_res_service.parse_address_parts(
+                        c_addr.get("address_1") if c_addr else None,
+                        city=c_addr.get("city") if c_addr else None,
+                        state=c_addr.get("state") if c_addr else None,
+                        postal_code=c_addr.get("postal_code") if c_addr else None,
+                    )
+                    if c_addr
+                    else None
+                )
+            )
+            if c_parts is None:
+                continue
+            sig, conf = entity_res_service._compare_addresses(c_parts, ind_parts)
+            if conf is not None or sig != "address_exact":
+                continue
+            exact_suite = bool(
+                c_parts.suite and ind_parts.suite and c_parts.suite == ind_parts.suite
+            )
+            c_phone10 = entity_res_service.normalize_phone10(
+                (c_place.phone if c_place else None)
+                or (c_addr.get("telephone_number") if c_addr else None)
+            )
+            phone_match = bool(ind_phone10 and c_phone10 and ind_phone10 == c_phone10)
+            auth_match = bool(
+                c_rec
+                and c_rec.authorized_official_name
+                and ind_rec.last_name
+                and ind_rec.last_name.lower() in c_rec.authorized_official_name.lower()
+            )
+            spec_match = bool(
+                c_rec
+                and c_rec.primary_specialty
+                and ind_rec.primary_specialty
+                and (
+                    c_rec.primary_specialty.lower() in ind_rec.primary_specialty.lower()
+                    or ind_rec.primary_specialty.lower() in c_rec.primary_specialty.lower()
+                )
+            )
+            if (
+                exact_suite
+                or phone_match
+                or auth_match
+                or (not c_parts.suite and not ind_parts.suite and spec_match)
+            ):
+                return c_idx
+        return None
+
+    for rec in parsed_npi_records:
+        if rec.npi in matched_npi_nums:
+            continue
+        if not rec.is_organization:
+            clinic_idx = _find_affiliated_clinic_idx(rec)
+            if clinic_idx is not None:
+                matched_npi_nums.add(rec.npi)
+                affiliated_providers_by_idx.setdefault(clinic_idx, []).append(rec)
+                ind_addr = _pick_location_address(rec.addresses)
+                ind_ph = ind_addr.get("telephone_number") if ind_addr else None
+                if ind_ph:
+                    secondary_phones_by_idx.setdefault(clinic_idx, []).append(ind_ph)
+                continue
+        matched_npi_nums.add(rec.npi)
+        pair_idx = len(raw_pairs)
+        raw_pairs.append((None, rec))
+        if not rec.is_organization:
+            affiliated_providers_by_idx.setdefault(pair_idx, []).append(rec)
 
     active_weights, gate_threshold, active_scoring_version = (
         scoring_cal_service.get_active_weights_and_version(db_session)
@@ -1039,6 +1170,8 @@ async def discover_all_sources(
     known_sites: list[tuple[int, str]] = []
     if want_onsite:
         for i, (place, _) in enumerate(target_pairs):
+            if place and place.business_status == "CLOSED_PERMANENTLY":
+                continue
             if place and place.website_url:
                 known_sites.append((i, place.website_url))
 
@@ -1064,11 +1197,15 @@ async def discover_all_sources(
                     and settings.app_environment != "test"
                     and res.domain_age_days is None
                 ):
-                    reg_date, age_days = await onsite_service.check_domain_age_rdap(
-                        url, cache_db_path=cache_path
-                    )
-                    res.domain_registered_date = reg_date
-                    res.domain_age_days = age_days
+                    try:
+                        reg_date, age_days = await onsite_service.check_domain_age_rdap(
+                            url, cache_db_path=cache_path
+                        )
+                        res.domain_registered_date = reg_date
+                        res.domain_age_days = age_days
+                        rdap_observations.append(reg_date is not None)
+                    except Exception:
+                        rdap_observations.append(False)
                 return idx, res
 
         tasks = [asyncio.create_task(_crawl_indexed(i, u)) for i, u in batch]
@@ -1112,6 +1249,8 @@ async def discover_all_sources(
         prof_candidates: list[tuple[int, str, str | None, str | None, str | None]] = []
 
         for i, (place, rec) in enumerate(target_pairs):
+            if place and place.business_status == "CLOSED_PERMANENTLY":
+                continue
             fname = place.name if place else (rec.display_name if rec else "")
             if not fname:
                 continue
@@ -1142,7 +1281,9 @@ async def discover_all_sources(
                 sample_lower = onsite.text_sample.lower()
                 if re.search(rf"\b{re.escape(rec.last_name.lower())}\b", sample_lower):
                     prov_confirmed = True
-            elif onsite and onsite.provider_names:
+            elif onsite and (
+                onsite.estimated_providers_onsite > 0 or bool(onsite.new_provider_announcements)
+            ):
                 prov_confirmed = True
 
             if prov_confirmed or (rec and rec.is_organization and onsite and onsite.reachable):
@@ -1177,8 +1318,14 @@ async def discover_all_sources(
                 planner_stats["skipped_redundant_checks"]
             ) + len(plan.skipped_redundant)
 
-            if "official_website" in missing_fields and len(missing_web) < min(
-                max(effective_limit, 8), 25
+            search_selected = any(
+                s in plan.selected_sources for s in ("Bing Search", "DuckDuckGo Search")
+            )
+            if (
+                search_selected
+                and "official_website" in missing_fields
+                and not (plan.stop_reason and "early stop" in plan.stop_reason.lower())
+                and len(missing_web) < min(max(effective_limit, 8), 25)
             ):
                 missing_web.append((i, fname, c_val, s_val))
 
@@ -1205,6 +1352,8 @@ async def discover_all_sources(
                         cache_db_path=cache_path,
                         timeout=3.0,
                     )
+                    if found:
+                        search_observations.append(("Bing Search", True))
                     return idx, found
 
             resolved_sites = await asyncio.gather(
@@ -1236,6 +1385,11 @@ async def discover_all_sources(
                         timeout=3.0,
                     )
                     planner_stats["source_calls"] = int(planner_stats["source_calls"]) + 1
+                    for v_src in pm.verified_sources or []:
+                        if "duckduckgo" in v_src.lower():
+                            search_observations.append(("DuckDuckGo Search", True))
+                        elif "bing" in v_src.lower():
+                            search_observations.append(("Bing Search", True))
                     return idx, pm
 
             prof_results = await asyncio.gather(
@@ -1324,7 +1478,10 @@ async def discover_all_sources(
                 addr_density = max(1, addr_provider_counts.get(f"{st_key}|{ct_key}", 1))
                 colocated_count = max(colocated_count, addr_density)
         cc_count = care_compare_counts.get(facility_name.lower(), 0)
-        best_provider_count = max(onsite_providers, colocated_count, cc_count)
+        affiliated_recs = affiliated_providers_by_idx.get(idx, [])
+        best_provider_count = max(
+            onsite_providers, colocated_count, cc_count, len(affiliated_recs)
+        )
 
         if is_demo_run:
             users_count = [12, 5, 1][idx % 3]
@@ -1432,6 +1589,42 @@ async def discover_all_sources(
             + (1 if addr and addr.get("telephone_number") else 0)
             + (1 if onsite_phone_matched else 0)
         )
+        alt_phone_candidates: list[dict[str, str]] = []
+        seen_p10: set[str] = {ph_norm_digits} if len(ph_norm_digits) >= 7 else set()
+        for src_label, cand_ph in [
+            ("CMS NPI Registry", addr.get("telephone_number") if addr else None),
+            *[("CMS NPI Registry", sp) for sp in secondary_phones_by_idx.get(idx, [])],
+            *[("Onsite Website Scraper", op) for op in (onsite.phones if onsite else [])],
+        ]:
+            cand10 = entity_res_service.normalize_phone10(cand_ph)
+            if cand10 and cand10 not in seen_p10:
+                seen_p10.add(cand10)
+                alt_phone_candidates.append({"value": str(cand_ph), "source": src_label})
+
+        maps_vs_org_conflict = bool(
+            place
+            and place.phone
+            and addr
+            and addr.get("telephone_number")
+            and entity_res_service.normalize_phone10(place.phone)
+            != entity_res_service.normalize_phone10(addr.get("telephone_number"))
+        )
+        outdated_site_phone_conflict = bool(
+            onsite
+            and not onsite.reachable
+            and onsite.phones
+            and len(ph_norm_digits) >= 7
+            and any(
+                entity_res_service.normalize_phone10(op) not in ("", ph_norm_digits)
+                for op in onsite.phones
+            )
+        )
+        phone_has_conflict = bool(alt_phone_candidates) and (
+            maps_vs_org_conflict
+            or outdated_site_phone_conflict
+            or bool(secondary_phones_by_idx.get(idx))
+        )
+
         phone_cls = qualifier_service.classify_phone_intelligence(
             rec_phone,
             website_text=onsite.text_sample if onsite else "",
@@ -1447,6 +1640,11 @@ async def discover_all_sources(
         phone_type = phone_cls.phone_type
         phone_confidence = phone_cls.confidence
         phone_type_note = phone_cls.note
+        if maps_vs_org_conflict or outdated_site_phone_conflict:
+            phone_confidence = min(phone_confidence, 0.65)
+            if phone_type == "verified_direct":
+                phone_type = "likely_direct"
+            phone_type_note = f"{phone_type_note} (conflicting phone numbers observed)"
 
         if request.line_filter == "direct_local" and not qualifier_service.is_direct_phone_type(
             phone_type
@@ -1543,6 +1741,17 @@ async def discover_all_sources(
                     "details": {"providers_at_address": addr_density},
                 }
             )
+        if phone_has_conflict:
+            dq_issues.append(
+                {
+                    "field_name": "phone",
+                    "issue_type": "conflicting_phone_numbers",
+                    "details": {
+                        "primary": rec_phone,
+                        "alternatives": alt_phone_candidates,
+                    },
+                }
+            )
 
         rcm_signals_payload = {
             "billing_coding_hiring": bool(onsite and onsite.billing_coding_hiring),
@@ -1611,26 +1820,36 @@ async def discover_all_sources(
 
         field_evidence: dict[str, dict[str, Any]] = {}
         if facility_name:
+            name_corroborated = bool(
+                place and rec and res_info and res_info.disposition == "merge"
+            )
             field_evidence["facility_name"] = {
                 "value": facility_name,
                 "source": "Google Maps Places API" if place else "CMS NPI Registry",
-                "confidence": 0.90 if place else 0.95,
-                "status": "verified",
+                "confidence": 0.94 if name_corroborated else (0.78 if place else 0.85),
+                "status": "verified" if name_corroborated else "likely",
             }
         if rec_phone:
+            primary_phone_source = (
+                "Onsite Website Scraper"
+                if onsite_phone_matched
+                else ("Google Maps Places API" if place and place.phone else "CMS NPI Registry")
+            )
+            phone_status = (
+                "conflicting"
+                if phone_has_conflict
+                else ("verified" if phone_type == "verified_direct" else "unverified")
+            )
             field_evidence["phone"] = {
                 "value": rec_phone,
-                "source": (
-                    "Onsite Website Scraper"
-                    if onsite_phone_matched
-                    else ("Google Maps Places API" if place and place.phone else "CMS NPI Registry")
-                ),
+                "source": primary_phone_source,
                 "confidence": phone_confidence,
-                "status": "verified" if phone_type == "verified_direct" else "unverified",
+                "status": phone_status,
+                "conflicting_values": alt_phone_candidates if alt_phone_candidates else None,
             }
             field_evidence["phone_type"] = {
                 "value": phone_type,
-                "source": "Onsite Website Scraper" if onsite_phone_matched else "Discovery Engine",
+                "source": primary_phone_source,
                 "confidence": phone_confidence,
                 "status": "verified" if phone_type == "verified_direct" else "unverified",
             }
@@ -1765,6 +1984,21 @@ async def discover_all_sources(
                 "_has_rec": bool(rec),
                 "_sample_text": sample_text,
                 "_res_conf": res_conf,
+                "_affiliated_providers": [
+                    {
+                        "npi": ap.npi,
+                        "first_name": ap.first_name,
+                        "middle_name": ap.middle_name,
+                        "last_name": ap.last_name,
+                        "display_name": ap.display_name,
+                        "credential": ap.credential,
+                        "specialty": ap.primary_specialty,
+                        "taxonomy_code": ap.primary_taxonomy_code,
+                        "enumeration_date": ap.enumeration_date,
+                        "gender": ap.gender,
+                    }
+                    for ap in affiliated_recs
+                ],
             }
         )
 
@@ -1806,7 +2040,10 @@ async def discover_all_sources(
                     strategy_thresholds.get("ambiguous_ai_trigger_high", 85.0)
                 ),
             )
-            if tier == "skip" and not (ai_overrides and ai_overrides.ai_api_key):
+            if tier == "skip" and (
+                d.get("business_status") == "CLOSED_PERMANENTLY"
+                or not (ai_overrides and ai_overrides.ai_api_key)
+            ):
                 planner_stats["ai_calls_skipped"] = int(planner_stats["ai_calls_skipped"]) + 1
                 d["ai_reasoning"] = f"{d.get('ai_reasoning', '')} ({tier_reason})".strip()
                 return
@@ -1894,23 +2131,59 @@ async def discover_all_sources(
 
     if db_session is not None and not is_demo_run:
         if nppes_eligible:
-            planner_service.record_source_observation(
-                db_session,
-                source_name="CMS NPI Registry",
-                verified_useful=bool(parsed_npi_records),
-            )
+            if cms_lookup_errors > 0 and not parsed_npi_records:
+                planner_service.record_source_observation(
+                    db_session,
+                    source_name="CMS NPI Registry",
+                    verified_useful=False,
+                )
+            elif parsed_npi_records:
+                planner_service.record_source_observation(
+                    db_session,
+                    source_name="CMS NPI Registry",
+                    verified_useful=True,
+                )
+            else:
+                intelligence_service.ensure_research_source(
+                    db_session,
+                    name="CMS NPI Registry",
+                )
         if google_maps_connected:
-            planner_service.record_source_observation(
-                db_session,
-                source_name="Google Maps Places API",
-                verified_useful=bool(gmaps_places),
-            )
+            if gmaps_lookup_errors > 0 and not gmaps_places:
+                planner_service.record_source_observation(
+                    db_session,
+                    source_name="Google Maps Places API",
+                    verified_useful=False,
+                )
+            elif gmaps_places:
+                planner_service.record_source_observation(
+                    db_session,
+                    source_name="Google Maps Places API",
+                    verified_useful=True,
+                )
+            else:
+                intelligence_service.ensure_research_source(
+                    db_session,
+                    name="Google Maps Places API",
+                )
         if sites_checked := len(onsite_by_idx):
             any_reachable = any(o and o.reachable for o in onsite_by_idx.values())
             planner_service.record_source_observation(
                 db_session,
                 source_name="Onsite Website Scraper",
                 verified_useful=any_reachable and sites_checked > 0,
+            )
+        if rdap_observations:
+            planner_service.record_source_observation(
+                db_session,
+                source_name="RDAP Domain Registry",
+                verified_useful=any(rdap_observations),
+            )
+        for s_name, s_ok in search_observations:
+            planner_service.record_source_observation(
+                db_session,
+                source_name=s_name,
+                verified_useful=s_ok,
             )
 
     if db_session is not None and not is_demo_run and kept_dicts:
@@ -1927,6 +2200,9 @@ async def discover_all_sources(
                 "Discovery intelligence DB persistence skipped (%s).",
                 type(persist_exc).__name__,
             )
+
+    for d in kept_dicts:
+        d.pop("_affiliated_providers", None)
 
     final_items = [DiscoveredLeadItem(**d) for d in kept_dicts]
     emails_found = sum(1 for item in final_items if item.email)

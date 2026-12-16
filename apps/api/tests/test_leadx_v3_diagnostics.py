@@ -1,0 +1,1274 @@
+"""Diagnostic & reproduction test suite for LeadX V2/V3 verification (Sections 2-8)."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import logging
+import time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import httpx
+import openpyxl
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.core.config import Settings, get_settings
+from app.db.session import get_db_session
+from app.main import create_app
+from app.models.core import Practice, Provider, ProviderAffiliation
+from app.models.research import (
+    DiscoveryRun,
+    LeadFeedbackEvent,
+    ResearchEvidence,
+    ResearchSource,
+)
+from app.schemas.npi import NPIRecord
+from app.schemas.research import AICrossReferenceRequest
+from app.services import (
+    adaptive_planner,
+    ai_reasoning,
+    entity_resolution,
+    intelligence,
+    job_runner,
+    onsite_scraper,
+    outbound_guard,
+    scoring_calibration,
+)
+from app.services.google_maps import GooglePlaceRecord
+from app.services.outbound import OutboundPolicyError, SafeOutboundClient
+from app.services.search_engines import PublicProfileMatches
+from tests.conftest import issue_auth_headers
+
+
+def _make_dev_app_and_client(
+    tmp_path: Path,
+    practice_engine,
+    *,
+    gmaps_key: str | None = "AIzaSyDiagGmapsTestKey_0001",
+    gemini_key: str | None = "AIzaSyDiagGeminiTestKey_0002",
+    standalone: bool = True,
+):
+    settings = Settings(
+        app_environment="development",
+        standalone_mode=standalone,
+        database_url=str(practice_engine.url),
+        redis_url="redis://:standalone-disabled@127.0.0.1:6379/0",
+        discovery_cache_path=str(tmp_path / "diag-cache.sqlite"),
+        google_maps_api_key=gmaps_key,
+        gemini_api_key=gemini_key,
+    )
+    app = create_app(settings)
+    factory = sessionmaker(bind=practice_engine, autoflush=False, expire_on_commit=False)
+
+    def override_session():
+        with factory() as session:
+            try:
+                yield session
+                session.commit()
+            except Exception:
+                session.rollback()
+                raise
+
+    app.dependency_overrides[get_db_session] = override_session
+    app.dependency_overrides[get_settings] = lambda: settings
+    client = TestClient(app)
+    hdrs = issue_auth_headers(practice_engine, settings, role="admin")
+    client.headers.update(hdrs)
+    return app, client, settings, factory
+
+
+def test_diag_section2_e2e_gastro_pipeline(tmp_path, practice_engine, monkeypatch) -> None:
+    """Section 2: Deterministic end-to-end discovery for one independent GI practice."""
+    outbound_guard.reset_all_guards()
+    app, client, settings, factory = _make_dev_app_and_client(tmp_path, practice_engine)
+
+    async def _mock_cms(params, **_kwargs):
+        return {
+            "result_count": 3,
+            "results": [
+                {
+                    "number": "1901234567",
+                    "enumeration_type": "NPI-2",
+                    "basic": {
+                        "organization_name": "Midwest Digestive & Liver Clinic LLC",
+                        "authorized_official_first_name": "Aarav",
+                        "authorized_official_last_name": "Mehta",
+                        "authorized_official_title_or_position": "Managing Partner",
+                        "enumeration_date": "2024-04-15",
+                        "status": "A",
+                    },
+                    "taxonomies": [
+                        {"code": "207RG0100X", "desc": "Gastroenterology", "primary": True}
+                    ],
+                    "addresses": [
+                        {
+                            "address_purpose": "LOCATION",
+                            "address_1": "450 N Dearborn St Ste 300",
+                            "city": "Chicago",
+                            "state": "IL",
+                            "postal_code": "60654",
+                            "telephone_number": "312-555-0144",
+                        }
+                    ],
+                },
+                {
+                    "number": "1901234568",
+                    "enumeration_type": "NPI-1",
+                    "basic": {
+                        "first_name": "Aarav",
+                        "last_name": "Mehta",
+                        "credential": "MD",
+                        "enumeration_date": "2018-06-10",
+                        "status": "A",
+                    },
+                    "taxonomies": [
+                        {"code": "207RG0100X", "desc": "Gastroenterology", "primary": True}
+                    ],
+                    "addresses": [
+                        {
+                            "address_purpose": "LOCATION",
+                            "address_1": "450 N Dearborn St Suite 300",
+                            "city": "Chicago",
+                            "state": "IL",
+                            "postal_code": "60654",
+                            "telephone_number": "312-555-0144",
+                        }
+                    ],
+                },
+                {
+                    "number": "1901234569",
+                    "enumeration_type": "NPI-1",
+                    "basic": {
+                        "first_name": "Rachel",
+                        "last_name": "Kim",
+                        "credential": "DO",
+                        "enumeration_date": "2023-09-01",
+                        "status": "A",
+                    },
+                    "taxonomies": [
+                        {"code": "207RG0100X", "desc": "Gastroenterology", "primary": True}
+                    ],
+                    "addresses": [
+                        {
+                            "address_purpose": "LOCATION",
+                            "address_1": "450 N Dearborn St, Suite 300",
+                            "city": "Chicago",
+                            "state": "IL",
+                            "postal_code": "60654",
+                            "telephone_number": "312-555-0999",
+                        }
+                    ],
+                },
+            ],
+        }
+
+    async def _mock_places(query, **_kwargs):
+        return [
+            GooglePlaceRecord(
+                place_id="ChIJ-gi-midwest-001",
+                name="Midwest Digestive & Liver Clinic",
+                formatted_address="450 N Dearborn St Suite 300, Chicago, IL 60654, USA",
+                city="Chicago",
+                state="IL",
+                postal_code="60654",
+                phone="(312) 555-0144",
+                website_url="https://midwestdigestive.org",
+                rating=4.8,
+                reviews_count=12,
+                business_status="OPERATIONAL",
+                google_maps_url="https://maps.google.com/?cid=9901",
+            )
+        ]
+
+    async def _mock_onsite(url, **_kwargs):
+        return onsite_scraper.OnsiteIntelligence(
+            website_url="https://midwestdigestive.org",
+            reachable=True,
+            site_status="ok",
+            page_title="Midwest Digestive & Liver Clinic | GI Specialists Chicago",
+            booking_cta_found=True,
+            email="intake@midwestdigestive.org",
+            emails=["intake@midwestdigestive.org"],
+            phones=["312-555-0144", "312-555-0999"],
+            email_mx_valid=True,
+            linkedin_url="https://linkedin.com/company/midwest-digestive",
+            detected_ehr=["athenahealth"],
+            detected_portal="athenaCommunicator",
+            estimated_providers_onsite=2,
+            billing_coding_hiring=True,
+            prior_auth_mentions=True,
+            new_provider_announcements=["Welcoming Dr. Rachel Kim, DO to Midwest Digestive"],
+            domain_registered_date="2024-03-01",
+            domain_age_days=280,
+            text_sample=(
+                "Midwest Digestive & Liver Clinic Dr. Aarav Mehta, MD and "
+                "Dr. Rachel Kim, DO. Direct line (312) 555-0144. "
+                "Alternate desk (312) 555-0999. Now hiring billing specialist."
+            ),
+        )
+
+    async def _mock_rdap(url, **_kwargs):
+        return "2024-03-01", 280
+
+    async def _mock_profiles(**_kwargs):
+        return PublicProfileMatches(
+            yelp_url="https://www.yelp.com/biz/midwest-digestive-chicago",
+            doximity_url="https://www.doximity.com/pub/aarav-mehta-md",
+            linkedin_url="https://linkedin.com/company/midwest-digestive",
+            verified_sources=["Bing -> LinkedIn", "DuckDuckGo -> Doximity", "Bing -> Yelp"],
+            snippets_summary="Recent clinic opening & GI expansion post.",
+            activity_signals=["New gastroenterologist joined clinic"],
+        )
+
+    async def _mock_find_site(**_kwargs):
+        return None
+
+    def _mock_guarded_sync(_client, _method, url, **_kwargs):
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "verification_confidence": 94.0,
+                                            "match_status": "VERIFIED_EXACT",
+                                            "ai_reasoning": (
+                                                "Maps, NPPES NPI-2, website, and Doximity align."
+                                            ),
+                                            "discrepancies": [],
+                                            "detected_ehr_tech": ["athenahealth"],
+                                            "detected_patient_portal": "athenaCommunicator",
+                                            "b2b_sales_angle": "New GI clinic with billing hiring.",
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ],
+                "usageMetadata": {"promptTokenCount": 140, "candidatesTokenCount": 45},
+            },
+        )
+
+    monkeypatch.setattr("app.services.npi.query_cms_registry", _mock_cms)
+    monkeypatch.setattr("app.services.google_maps.search_google_places", _mock_places)
+    monkeypatch.setattr("app.services.onsite_scraper.scrape_onsite_website", _mock_onsite)
+    monkeypatch.setattr("app.services.onsite_scraper.check_domain_age_rdap", _mock_rdap)
+    monkeypatch.setattr("app.services.search_engines.verify_public_profiles", _mock_profiles)
+    monkeypatch.setattr("app.services.search_engines.find_official_website", _mock_find_site)
+    monkeypatch.setattr("app.services.outbound_guard.guarded_sync_request", _mock_guarded_sync)
+
+    with client:
+        resp = client.post(
+            "/api/v1/research/discover",
+            json={
+                "category": "Gastroenterology",
+                "country": "US",
+                "state": "IL",
+                "city": "Chicago",
+                "limit": 10,
+                "force_refresh": True,
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        items = body["items"]
+        assert len(items) == 1, (
+            f"Expected 1 collapsed clinic lead, got {len(items)}: "
+            f"{[i['facility_name'] for i in items]}"
+        )
+        lead = items[0]
+        assert lead["npi"] == "1901234567"
+        assert lead["npi_status"] == "verified"
+
+        with Session(practice_engine) as session:
+            practices = session.scalars(select(Practice)).all()
+            providers = session.scalars(select(Provider)).all()
+            affiliations = session.scalars(select(ProviderAffiliation)).all()
+            evidences = session.scalars(select(ResearchEvidence)).all()
+            sources = session.scalars(select(ResearchSource)).all()
+
+            assert len(practices) == 1, f"Expected 1 Practice row, got {len(practices)}"
+            assert {p.npi for p in providers} >= {"1901234568", "1901234569"}, (
+                "Individual NPI-1 clinicians missing from Provider table: "
+                f"{[p.npi for p in providers]}"
+            )
+            assert len(affiliations) >= 2
+            assert sources
+            assert evidences and all(ev.first_observed_at is not None for ev in evidences)
+            phone_ev = [ev for ev in evidences if ev.field_name == "phone"]
+            assert phone_ev and any(
+                "312-555-0999" in str(ev.conflicting_values or "") for ev in phone_ev
+            ), (
+                "Conflicting secondary phone 312-555-0999 not preserved in "
+                "phone ResearchEvidence: "
+                f"{[(e.observed_value, e.conflicting_values) for e in phone_ev]}"
+            )
+
+        save_resp = client.put("/api/v1/research/saved-leads", json={"items": [lead]})
+        assert save_resp.status_code == 200
+        rec_xlsx = client.post("/api/v1/exports/leads/records/excel", json={"items": [lead]})
+        assert rec_xlsx.status_code == 200
+        db_xlsx = client.get("/api/v1/exports/leads/excel")
+        assert db_xlsx.status_code == 200
+        wb2 = openpyxl.load_workbook(io.BytesIO(db_xlsx.content))
+        assert wb2["Provider Roster"].max_row >= 3
+
+
+def test_diag_section2b_non_test_npi2_website_no_provider_names_crash(
+    tmp_path, practice_engine, monkeypatch
+) -> None:
+    """Regression: live dev run with NPI-2 + website must not crash on onsite.provider_names."""
+    outbound_guard.reset_all_guards()
+    _, client, _settings, _ = _make_dev_app_and_client(tmp_path, practice_engine)
+
+    async def _mock_cms(*_a, **_kw):
+        return {
+            "result_count": 1,
+            "results": [
+                {
+                    "number": "1901234777",
+                    "enumeration_type": "NPI-2",
+                    "basic": {
+                        "organization_name": "Northside Heart Partners LLC",
+                        "enumeration_date": "2024-05-01",
+                        "status": "A",
+                    },
+                    "taxonomies": [
+                        {
+                            "code": "207RC0000X",
+                            "desc": "Cardiovascular Disease",
+                            "primary": True,
+                        }
+                    ],
+                    "addresses": [
+                        {
+                            "address_purpose": "LOCATION",
+                            "address_1": "210 E Superior St",
+                            "city": "Chicago",
+                            "state": "IL",
+                            "postal_code": "60611",
+                            "telephone_number": "312-555-0321",
+                        }
+                    ],
+                }
+            ],
+        }
+
+    async def _mock_places(*_a, **_kw):
+        return [
+            GooglePlaceRecord(
+                place_id="northside-heart",
+                name="Northside Heart Partners",
+                formatted_address="210 E Superior St, Chicago, IL 60611",
+                city="Chicago",
+                state="IL",
+                postal_code="60611",
+                phone="312-555-0321",
+                website_url="https://northsideheart.example.org",
+                reviews_count=4,
+                business_status="OPERATIONAL",
+            )
+        ]
+
+    async def _mock_onsite(url, **_kw):
+        return onsite_scraper.OnsiteIntelligence(
+            website_url=url,
+            reachable=True,
+            site_status="ok",
+            email="frontdesk@northsideheart.example.org",
+            emails=["frontdesk@northsideheart.example.org"],
+            phones=["312-555-0321"],
+            estimated_providers_onsite=2,
+            text_sample="Dr. Nina Shah MD cardiology independent clinic 312-555-0321",
+        )
+
+    async def _mock_rdap(*_a, **_kw):
+        return "2024-04-01", 200
+
+    async def _mock_profiles(**_kw):
+        return PublicProfileMatches()
+
+    async def _mock_find_site(**_kw):
+        return None
+
+    monkeypatch.setattr("app.services.npi.query_cms_registry", _mock_cms)
+    monkeypatch.setattr("app.services.google_maps.search_google_places", _mock_places)
+    monkeypatch.setattr("app.services.onsite_scraper.scrape_onsite_website", _mock_onsite)
+    monkeypatch.setattr("app.services.onsite_scraper.check_domain_age_rdap", _mock_rdap)
+    monkeypatch.setattr("app.services.search_engines.verify_public_profiles", _mock_profiles)
+    monkeypatch.setattr("app.services.search_engines.find_official_website", _mock_find_site)
+
+    with client:
+        resp = client.post(
+            "/api/v1/research/discover",
+            json={
+                "category": "Cardiology",
+                "country": "US",
+                "state": "IL",
+                "city": "Chicago",
+                "limit": 5,
+                "force_refresh": True,
+                "sources": {"ai_cross_reference": False},
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["total_count"] == 1
+        assert body["items"][0]["npi"] == "1901234777"
+        assert "Northside" in body["items"][0]["facility_name"]
+
+
+def test_diag_section3_negative_and_ambiguous_identities(
+    tmp_path, practice_engine, monkeypatch
+) -> None:
+    """Section 3: 8 negative/ambiguous identity fixtures + precision/recall/FP rate check."""
+    pos_place = GooglePlaceRecord(
+        place_id="pos-1",
+        name="Northshore GI Clinic",
+        formatted_address="500 Oak St, Suite 100, Chicago, IL 60611",
+        city="Chicago",
+        state="IL",
+        postal_code="60611",
+        phone="312-555-0100",
+        website_url="https://northshoregi.org",
+    )
+    pos_npi = NPIRecord(
+        npi="1111111111",
+        entity_type="Organization",
+        is_organization=True,
+        display_name="Northshore GI Clinic LLC",
+        organization_name="Northshore GI Clinic LLC",
+        addresses=[
+            {
+                "address_1": "500 Oak St Suite 100",
+                "city": "Chicago",
+                "state": "IL",
+                "postal_code": "60611",
+                "telephone_number": "312-555-0100",
+            }
+        ],
+    )
+    pos_decisions = [entity_resolution.evaluate_place_npi_match(pos_place, pos_npi)]
+
+    f1 = entity_resolution.evaluate_place_npi_match(
+        GooglePlaceRecord(
+            place_id="neg-bldg",
+            name="Dearborn Digestive Associates",
+            formatted_address="450 N Dearborn St Suite 200, Chicago, IL 60654",
+            city="Chicago",
+            state="IL",
+            postal_code="60654",
+            phone="312-555-0200",
+        ),
+        NPIRecord(
+            npi="1222222221",
+            entity_type="Organization",
+            is_organization=True,
+            display_name="Dearborn Digestive & Pain Care",
+            organization_name="Dearborn Digestive & Pain Care",
+            addresses=[
+                {
+                    "address_1": "450 N Dearborn St Suite 450",
+                    "city": "Chicago",
+                    "state": "IL",
+                    "postal_code": "60654",
+                    "telephone_number": "312-555-0200",
+                }
+            ],
+        ),
+    )
+    f2 = entity_resolution.evaluate_lead_pair(
+        {
+            "facility_name": "Alpha Spine Care",
+            "phone": "312-555-0444",
+            "address": "10 Main St",
+            "city": "Chicago",
+            "state": "IL",
+        },
+        {
+            "facility_name": "Beta Podiatry Group",
+            "phone": "312-555-0444",
+            "address": "800 Lake St",
+            "city": "Chicago",
+            "state": "IL",
+        },
+    )
+    f3 = entity_resolution.evaluate_lead_pair(
+        {
+            "facility_name": "Heartland Spine Clinic",
+            "city": "Chicago",
+            "state": "IL",
+            "phone": "312-555-0123",
+        },
+        {
+            "facility_name": "Heartland Spine Clinic",
+            "city": "Peoria",
+            "state": "IL",
+            "phone": "309-555-0999",
+        },
+    )
+    f4 = entity_resolution.evaluate_place_npi_match(
+        GooglePlaceRecord(
+            place_id="p-ortho",
+            name="Midwest Orthopedic Partners",
+            formatted_address="200 Park Ave Suite 10, Chicago, IL 60601",
+            city="Chicago",
+            state="IL",
+            postal_code="60601",
+            phone="312-555-0700",
+        ),
+        NPIRecord(
+            npi="1333333331",
+            entity_type="Individual",
+            is_organization=False,
+            display_name="John Doe, MD",
+            first_name="John",
+            last_name="Doe",
+            addresses=[
+                {
+                    "address_1": "200 Park Ave Suite 99",
+                    "city": "Chicago",
+                    "state": "IL",
+                    "postal_code": "60601",
+                }
+            ],
+        ),
+    )
+    f5 = entity_resolution.evaluate_lead_pair(
+        {
+            "facility_name": "Oak Street GI Clinic",
+            "provider_name": "Dr. Sam Lee, MD",
+            "address": "100 Oak St",
+            "city": "Chicago",
+            "state": "IL",
+            "website_url": "https://oakstreetgi.com",
+            "phone": "312-555-0101",
+        },
+        {
+            "facility_name": "Naperville GI Partners",
+            "provider_name": "Dr. Sam Lee, MD",
+            "address": "900 Ogden Ave",
+            "city": "Naperville",
+            "state": "IL",
+            "website_url": "https://napervillegi.com",
+            "phone": "630-555-0202",
+        },
+    )
+
+    negatives = [f1, f2, f3, f4, f5]
+    tp = sum(1 for d in pos_decisions if d.disposition == "merge")
+    fp = sum(1 for d in negatives if d.disposition == "merge")
+    assert tp == 1 and fp == 0
+
+    outbound_guard.reset_all_guards()
+    app, client, settings, factory = _make_dev_app_and_client(tmp_path, practice_engine)
+
+    async def _mock_cms(params, **_kwargs):
+        return {
+            "result_count": 2,
+            "results": [
+                {
+                    "number": "1555555551",
+                    "enumeration_type": "NPI-2",
+                    "basic": {
+                        "organization_name": "Ghost NPI Only Clinic",
+                        "enumeration_date": "2024-01-10",
+                        "status": "A",
+                    },
+                    "taxonomies": [
+                        {"code": "207Q00000X", "desc": "Family Medicine", "primary": True}
+                    ],
+                    "addresses": [
+                        {
+                            "address_purpose": "LOCATION",
+                            "address_1": "999 Empty Way",
+                            "city": "Chicago",
+                            "state": "IL",
+                            "postal_code": "60611",
+                            "telephone_number": "312-555-0881",
+                        }
+                    ],
+                },
+                {
+                    "number": "1555555552",
+                    "enumeration_type": "NPI-2",
+                    "basic": {
+                        "organization_name": "Oak Clinic Conflicting",
+                        "enumeration_date": "2023-05-10",
+                        "status": "A",
+                    },
+                    "taxonomies": [
+                        {"code": "207Q00000X", "desc": "Family Medicine", "primary": True}
+                    ],
+                    "addresses": [
+                        {
+                            "address_purpose": "LOCATION",
+                            "address_1": "300 State St",
+                            "city": "Chicago",
+                            "state": "IL",
+                            "postal_code": "60602",
+                            "telephone_number": "312-555-7777",
+                        }
+                    ],
+                },
+            ],
+        }
+
+    async def _mock_places(query, **_kwargs):
+        return [
+            GooglePlaceRecord(
+                place_id="maps-no-npi",
+                name="Lakeview Boutique Wellness",
+                formatted_address="123 Clark St, Chicago, IL 60614",
+                city="Chicago",
+                state="IL",
+                postal_code="60614",
+                phone="312-555-0333",
+                website_url=None,
+                reviews_count=3,
+                business_status="OPERATIONAL",
+            ),
+            GooglePlaceRecord(
+                place_id="oak-conflict",
+                name="Oak Clinic Conflicting",
+                formatted_address="300 State St, Chicago, IL 60602",
+                city="Chicago",
+                state="IL",
+                postal_code="60602",
+                phone="312-555-8888",
+                website_url="https://oakconflicting.org",
+                reviews_count=None,
+                business_status="OPERATIONAL",
+            ),
+        ]
+
+    async def _mock_onsite(url, **_kwargs):
+        if "oakconflicting" in url:
+            return onsite_scraper.OnsiteIntelligence(
+                website_url=url,
+                reachable=False,
+                site_status="unreachable",
+                phones=["312-555-6666"],
+            )
+        return onsite_scraper.OnsiteIntelligence(website_url=url, reachable=False)
+
+    async def _mock_rdap(*_a, **_kw):
+        return None, None
+
+    async def _mock_profiles(**_kw):
+        return PublicProfileMatches()
+
+    async def _mock_find_site(**_kw):
+        return None
+
+    monkeypatch.setattr("app.services.npi.query_cms_registry", _mock_cms)
+    monkeypatch.setattr("app.services.google_maps.search_google_places", _mock_places)
+    monkeypatch.setattr("app.services.onsite_scraper.scrape_onsite_website", _mock_onsite)
+    monkeypatch.setattr("app.services.onsite_scraper.check_domain_age_rdap", _mock_rdap)
+    monkeypatch.setattr("app.services.search_engines.verify_public_profiles", _mock_profiles)
+    monkeypatch.setattr("app.services.search_engines.find_official_website", _mock_find_site)
+
+    with client:
+        resp = client.post(
+            "/api/v1/research/discover",
+            json={
+                "category": "Family Medicine",
+                "country": "US",
+                "state": "IL",
+                "city": "Chicago",
+                "limit": 10,
+                "force_refresh": True,
+                "sources": {"ai_cross_reference": False},
+            },
+        )
+        assert resp.status_code == 200
+        by_name = {i["facility_name"]: i for i in resp.json()["items"]}
+        assert by_name["Lakeview Boutique Wellness"]["npi"] == "Unmatched"
+        assert by_name["Lakeview Boutique Wellness"]["npi_status"] == "not_found"
+        assert by_name["Ghost NPI Only Clinic"]["business_existence_confidence"] < 55.0
+        oak = by_name["Oak Clinic Conflicting"]
+        assert oak["phone_type"] != "verified_direct"
+        assert oak["field_evidence"].get("phone", {}).get("status") == "conflicting", (
+            f"Oak conflicting phone status was {oak['field_evidence'].get('phone')}"
+        )
+
+
+def test_diag_section4a_failure_vs_empty(tmp_path, practice_engine, monkeypatch) -> None:
+    """Section 4 Q2: Distinguish source HTTP failures from 200 OK empty responses."""
+    outbound_guard.reset_all_guards()
+    app, client, settings, _ = _make_dev_app_and_client(tmp_path, practice_engine)
+
+    async def _failing_cms(*_a, **_kw):
+        raise RuntimeError("CMS 503 outage")
+
+    async def _empty_places(*_a, **_kw):
+        return []
+
+    async def _mock_profiles(**_kw):
+        return PublicProfileMatches()
+
+    async def _mock_find_site(**_kw):
+        return None
+
+    monkeypatch.setattr("app.services.npi.query_cms_registry", _failing_cms)
+    monkeypatch.setattr("app.services.google_maps.search_google_places", _empty_places)
+    monkeypatch.setattr("app.services.search_engines.verify_public_profiles", _mock_profiles)
+    monkeypatch.setattr("app.services.search_engines.find_official_website", _mock_find_site)
+
+    with client:
+        with Session(practice_engine) as s:
+            adaptive_planner.ensure_active_strategy(s)
+            s.commit()
+
+        assert (
+            client.post(
+                "/api/v1/research/discover",
+                json={
+                    "category": "Cardiology",
+                    "country": "US",
+                    "state": "IL",
+                    "city": "Chicago",
+                    "limit": 5,
+                    "force_refresh": True,
+                },
+            ).status_code
+            == 200
+        )
+
+        with Session(practice_engine) as s:
+            cms_src = s.scalar(
+                select(ResearchSource).where(ResearchSource.name == "CMS NPI Registry")
+            )
+            maps_src = s.scalar(
+                select(ResearchSource).where(ResearchSource.name == "Google Maps Places API")
+            )
+            assert cms_src is not None and cms_src.beta_failure > 1.0
+            assert maps_src is not None
+            assert maps_src.beta_failure == 1.0, (
+                f"200 OK empty Maps response falsely penalized beta_failure={maps_src.beta_failure}"
+            )
+
+
+def test_diag_section4b_feedback_attribution_and_dedupe(practice_engine) -> None:
+    """Section 4 Q4 & Q6: Field-matched source attribution and duplicate feedback resistance."""
+    with Session(practice_engine) as s:
+        prac = Practice(
+            practice_name="Attr Check GI",
+            normalized_name="attr check gi",
+            main_phone="312-555-0144",
+            first_discovered_at=datetime.now(UTC),
+        )
+        s.add(prac)
+        s.flush()
+        subj = intelligence.get_or_create_practice_subject(s, prac.id)
+        src_cms = intelligence.ensure_research_source(s, "CMS NPI Registry")
+        src_maps = intelligence.ensure_research_source(s, "Google Maps Places API")
+        s.add(
+            ResearchEvidence(
+                subject_id=subj.id,
+                field_name="phone",
+                observed_value="312-555-0144",
+                source_id=src_maps.id,
+                collected_at=datetime.now(UTC) - timedelta(minutes=5),
+                evidence_status="likely",
+            )
+        )
+        s.add(
+            ResearchEvidence(
+                subject_id=subj.id,
+                field_name="npi",
+                observed_value="1999999999",
+                source_id=src_cms.id,
+                collected_at=datetime.now(UTC),
+                evidence_status="verified",
+            )
+        )
+        s.commit()
+        cms_beta_before = src_cms.beta_failure
+        maps_beta_before = src_maps.beta_failure
+
+        # disconnected_phone without source_name must blame Maps, not CMS
+        job_runner.record_lead_feedback(s, feedback_type="disconnected_phone", subject_id=subj.id)
+        s.commit()
+        s.refresh(src_cms)
+        s.refresh(src_maps)
+        assert src_cms.beta_failure == cms_beta_before, (
+            "disconnected_phone misattributed to CMS NPI Registry "
+            f"({cms_beta_before} -> {src_cms.beta_failure})"
+        )
+        assert src_maps.beta_failure > maps_beta_before
+
+        # 5 duplicate wrong_practice events for one subject must not inflate penalty/adapt
+        base_strat = adaptive_planner.ensure_active_strategy(s)
+        base_thresh = base_strat.decision_thresholds["early_stop_identity"]
+        beta_start = src_maps.beta_failure
+        for _ in range(5):
+            job_runner.record_lead_feedback(
+                s,
+                feedback_type="wrong_practice",
+                subject_id=subj.id,
+                source_name="Google Maps Places API",
+            )
+        s.commit()
+        s.refresh(src_maps)
+        assert src_maps.beta_failure <= beta_start + 1.1, (
+            f"Duplicate feedback inflated beta_failure: {beta_start} -> {src_maps.beta_failure}"
+        )
+        strat_after = adaptive_planner.evaluate_and_adapt_strategy(s, min_feedback_samples=2)
+        assert strat_after.decision_thresholds["early_stop_identity"] == base_thresh, (
+            "Single duplicated feedback distorted early_stop_identity "
+            f"({base_thresh} -> {strat_after.decision_thresholds['early_stop_identity']})"
+        )
+
+
+def test_diag_section5_scoring_calibration_denominators(practice_engine) -> None:
+    """Section 5: Domain-specific denominators, interested vs converted, held-out gating."""
+    with Session(practice_engine) as s:
+        scoring_calibration.ensure_active_scoring_version(s)
+        subj_ids = []
+        for idx in range(6):
+            p = Practice(
+                practice_name=f"Calib Domain Clinic {idx}",
+                normalized_name=f"calib domain clinic {idx}",
+                first_discovered_at=datetime.now(UTC),
+            )
+            s.add(p)
+            s.flush()
+            subj_ids.append(intelligence.get_or_create_practice_subject(s, p.id).id)
+
+        for subj_id, ft in [
+            (subj_ids[0], "correct_practice"),
+            (subj_ids[1], "wrong_practice"),
+            (subj_ids[2], "correct_provider_affiliation"),
+            (subj_ids[2], "incorrect_provider_affiliation"),
+            (subj_ids[0], "correct_phone"),
+            (subj_ids[1], "disconnected_phone"),
+            (subj_ids[3], "shared_reception"),
+            (subj_ids[0], "independent_practice"),
+            (subj_ids[4], "corporate_owned_practice"),
+            (subj_ids[0], "interested"),
+            (subj_ids[5], "converted_customer"),
+        ]:
+            s.add(LeadFeedbackEvent(subject_id=subj_id, feedback_type=ft))
+        s.flush()
+
+        ver1 = scoring_calibration.calibrate_scoring_weights(s, min_feedback_samples=5)
+        m1 = ver1.evaluation_metrics
+        rate_id_1 = m1["wrong_identity_rate"]
+        rate_corp_1 = m1["corporate_false_positive_rate"]
+        rate_conv_1 = m1.get("conversion_rate")
+        assert m1["interested_count"] == 1
+        assert m1["converted_count"] == 1
+
+        # Add 10 disconnected_phone events -> must not dilute identity/corp/conv rates
+        for j in range(10):
+            pj = Practice(
+                practice_name=f"Phone Only {j}",
+                normalized_name=f"phone only {j}",
+                first_discovered_at=datetime.now(UTC),
+            )
+            s.add(pj)
+            s.flush()
+            sj = intelligence.get_or_create_practice_subject(s, pj.id)
+            s.add(LeadFeedbackEvent(subject_id=sj.id, feedback_type="disconnected_phone"))
+        s.flush()
+
+        ver2 = scoring_calibration.calibrate_scoring_weights(s, min_feedback_samples=5)
+        m2 = ver2.evaluation_metrics
+        assert m2["wrong_identity_rate"] == rate_id_1, (
+            f"Phone feedback diluted wrong_identity_rate: {rate_id_1} -> "
+            f"{m2['wrong_identity_rate']} (metrics={m2})"
+        )
+        assert m2["corporate_false_positive_rate"] == rate_corp_1, (
+            "Phone feedback diluted corporate_false_positive_rate: "
+            f"{rate_corp_1} -> {m2['corporate_false_positive_rate']}"
+        )
+        assert m2.get("conversion_rate") == rate_conv_1, (
+            f"Phone feedback diluted conversion_rate: {rate_conv_1} -> "
+            f"{m2.get('conversion_rate')}"
+        )
+
+
+def test_diag_section6_ai_and_token_efficiency(tmp_path, practice_engine, monkeypatch) -> None:
+    """Section 6: AI skip, closed-clinic skip, cache reuse, model tiering, retry caps."""
+    outbound_guard.reset_all_guards()
+    outbound_guard.set_runtime_policy(
+        outbound_guard.HostGuardPolicy(
+            min_delay_ms=1,
+            jitter_ms=1,
+            max_retries=2,
+            backoff_base_ms=2,
+            circuit_failures=4,
+            circuit_cooldown_sec=5,
+        )
+    )
+    app, client, settings, _ = _make_dev_app_and_client(tmp_path, practice_engine)
+
+    metrics = {
+        "ai_calls": 0,
+        "cms_calls": 0,
+        "places_calls": 0,
+        "onsite_urls": [],
+        "rdap_urls": [],
+        "closed_clinic_enriched": False,
+        "search_calls": 0,
+    }
+
+    async def _mock_cms(params, **_kwargs):
+        metrics["cms_calls"] += 1
+        return {
+            "result_count": 2,
+            "results": [
+                {
+                    "number": "1888111111",
+                    "enumeration_type": "NPI-2",
+                    "basic": {
+                        "organization_name": "HighConf Independent Ortho",
+                        "enumeration_date": "2024-06-01",
+                        "status": "A",
+                    },
+                    "taxonomies": [
+                        {"code": "207X00000X", "desc": "Orthopaedic Surgery", "primary": True}
+                    ],
+                    "addresses": [
+                        {
+                            "address_purpose": "LOCATION",
+                            "address_1": "100 Main St",
+                            "city": "Chicago",
+                            "state": "IL",
+                            "postal_code": "60601",
+                            "telephone_number": "312-555-0111",
+                        }
+                    ],
+                },
+                {
+                    "number": "1888222222",
+                    "enumeration_type": "NPI-2",
+                    "basic": {
+                        "organization_name": "Shuttered Old Clinic",
+                        "enumeration_date": "2010-01-01",
+                        "status": "A",
+                    },
+                    "taxonomies": [
+                        {"code": "207X00000X", "desc": "Orthopaedic Surgery", "primary": True}
+                    ],
+                    "addresses": [
+                        {
+                            "address_purpose": "LOCATION",
+                            "address_1": "200 Dead St",
+                            "city": "Chicago",
+                            "state": "IL",
+                            "postal_code": "60601",
+                            "telephone_number": "312-555-0222",
+                        }
+                    ],
+                },
+            ],
+        }
+
+    async def _mock_places(query, **_kwargs):
+        metrics["places_calls"] += 1
+        return [
+            GooglePlaceRecord(
+                place_id="highconf-ortho",
+                name="HighConf Independent Ortho",
+                formatted_address="100 Main St, Chicago, IL 60601",
+                city="Chicago",
+                state="IL",
+                postal_code="60601",
+                phone="312-555-0111",
+                website_url="https://highconfortho.org",
+                reviews_count=4,
+                business_status="OPERATIONAL",
+            ),
+            GooglePlaceRecord(
+                place_id="closed-clinic",
+                name="Shuttered Old Clinic",
+                formatted_address="200 Dead St, Chicago, IL 60601",
+                city="Chicago",
+                state="IL",
+                postal_code="60601",
+                phone="312-555-0222",
+                website_url="https://shutteredoldclinic.org",
+                reviews_count=40,
+                business_status="CLOSED_PERMANENTLY",
+            ),
+        ]
+
+    async def _mock_onsite(url, **_kwargs):
+        metrics["onsite_urls"].append(url)
+        if "shuttered" in url:
+            metrics["closed_clinic_enriched"] = True
+        return onsite_scraper.OnsiteIntelligence(
+            website_url=url,
+            reachable=True,
+            site_status="ok",
+            email="office@highconfortho.org",
+            emails=["office@highconfortho.org"],
+            phones=["312-555-0111"],
+            email_mx_valid=True,
+            estimated_providers_onsite=2,
+            domain_registered_date="2024-05-15",
+            text_sample=(
+                "HighConf Independent Ortho Dr. Patel and Dr. Rao direct line 312-555-0111."
+            ),
+        )
+
+    async def _mock_rdap(url, **_kwargs):
+        metrics["rdap_urls"].append(url)
+        return "2024-05-15", 200
+
+    async def _mock_profiles(**_kwargs):
+        metrics["search_calls"] += 1
+        return PublicProfileMatches()
+
+    async def _mock_find_site(**_kwargs):
+        metrics["search_calls"] += 1
+        return None
+
+    def _mock_guarded_sync(_client, _method, url, **_kwargs):
+        metrics["ai_calls"] += 1
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "verification_confidence": 90.0,
+                                            "match_status": "VERIFIED_EXACT",
+                                            "ai_reasoning": "OK",
+                                            "discrepancies": [],
+                                            "detected_ehr_tech": [],
+                                            "detected_patient_portal": None,
+                                            "b2b_sales_angle": "Pitch",
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ],
+                "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 40},
+            },
+        )
+
+    monkeypatch.setattr("app.services.npi.query_cms_registry", _mock_cms)
+    monkeypatch.setattr("app.services.google_maps.search_google_places", _mock_places)
+    monkeypatch.setattr("app.services.onsite_scraper.scrape_onsite_website", _mock_onsite)
+    monkeypatch.setattr("app.services.onsite_scraper.check_domain_age_rdap", _mock_rdap)
+    monkeypatch.setattr("app.services.search_engines.verify_public_profiles", _mock_profiles)
+    monkeypatch.setattr("app.services.search_engines.find_official_website", _mock_find_site)
+    monkeypatch.setattr("app.services.outbound_guard.guarded_sync_request", _mock_guarded_sync)
+
+    try:
+        with client:
+            r1 = client.post(
+                "/api/v1/research/discover",
+                json={
+                    "category": "Orthopaedics",
+                    "country": "US",
+                    "state": "IL",
+                    "city": "Chicago",
+                    "limit": 10,
+                },
+            )
+            assert r1.status_code == 200
+            assert not metrics["closed_clinic_enriched"], (
+                "CLOSED_PERMANENTLY clinic triggered wasteful onsite scrape"
+            )
+            assert not any("shuttered" in u for u in metrics["rdap_urls"]), (
+                "CLOSED_PERMANENTLY triggered RDAP"
+            )
+            assert metrics["ai_calls"] == 0, (
+                f"High-confidence/closed clinics invoked AI {metrics['ai_calls']} times"
+            )
+            usage_r1 = r1.json()["token_usage"]
+            assert usage_r1["ai_calls_skipped"] >= 1
+            assert usage_r1["estimated_cost_usd"] == 0.0
+
+            cms_before = metrics["cms_calls"]
+            places_before = metrics["places_calls"]
+            r2 = client.post(
+                "/api/v1/research/discover",
+                json={
+                    "category": "Orthopaedics",
+                    "country": "US",
+                    "state": "IL",
+                    "city": "Chicago",
+                    "limit": 10,
+                },
+            )
+            assert r2.status_code == 200 and r2.json()["from_cache"] is True
+            assert metrics["cms_calls"] == cms_before and metrics["places_calls"] == places_before
+            assert r2.json()["token_usage"]["cache_hits"] >= 1
+            # Naive all-source baseline calls every configured source & LLM per lead (>=2 AI calls)
+            assert metrics["ai_calls"] < 2
+
+        r_routine = ai_reasoning.execute_ai_cross_reference(
+            AICrossReferenceRequest(
+                npi="1888111111",
+                practice_name="Simple Ortho",
+                city="Chicago",
+                state="IL",
+                task_complexity="routine",
+            ),
+            settings,
+        )
+        assert "flash" in r_routine.llm_model_used
+        r_complex = ai_reasoning.execute_ai_cross_reference(
+            AICrossReferenceRequest(
+                npi="1888111111",
+                practice_name="Conflict Ortho LLC",
+                npi_official_address="999 Other Blvd, Peoria, IL",
+                city="Chicago",
+                state="IL",
+                task_complexity="complex",
+            ),
+            settings,
+        )
+        assert "pro" in r_complex.llm_model_used
+
+        attempts = {"count": 0}
+
+        class _RetryClient:
+            async def request(self, _m, _u, **_kw):
+                attempts["count"] += 1
+                return httpx.Response(503, headers={"Retry-After": "0"})
+
+        asyncio.run(
+            outbound_guard.guarded_async_request(
+                _RetryClient(), "GET", "https://retry.example.org/test"
+            )
+        )
+        assert attempts["count"] == 3
+    finally:
+        outbound_guard.set_runtime_policy(None)
+        outbound_guard.reset_all_guards()
+
+
+def test_diag_section7a_duplicate_active_run_guard(tmp_path, practice_engine, monkeypatch) -> None:
+    """Section 7: Launching duplicate active DiscoveryRun for identical query must be prevented."""
+    app, client, settings, factory = _make_dev_app_and_client(tmp_path, practice_engine)
+
+    async def _slow_discover(req, **_kw):
+        await asyncio.sleep(0.25)
+        from app.schemas.research import AllSourceDiscoveryResponse
+
+        return AllSourceDiscoveryResponse(
+            query_summary="Test", source_mode="live_cms_and_ai", total_count=0, items=[]
+        )
+
+    monkeypatch.setattr("app.services.discovery.discover_all_sources", _slow_discover)
+
+    with client:
+        req_payload = {"category": "Cardiology", "country": "US", "state": "IL", "limit": 5}
+        first = client.post("/api/v1/research/runs", json=req_payload)
+        assert first.status_code == 201
+        second = client.post("/api/v1/research/runs", json=req_payload)
+        assert second.status_code in {200, 409} or second.json()["id"] == first.json()["id"], (
+            f"Duplicate active DiscoveryRun created: {first.json()['id']} vs "
+            f"{second.json()['id']} (status {second.status_code})"
+        )
+        for _ in range(30):
+            st = client.get(f"/api/v1/research/runs/{first.json()['id']}").json()["status"]
+            if st not in {"queued", "running"}:
+                break
+            time.sleep(0.05)
+
+
+def test_diag_section7b_orphaned_run_recovery_on_restart(tmp_path) -> None:
+    """Section 7: Application restart must recover orphaned running/queued runs cleanly."""
+    standalone_settings = Settings(
+        app_environment="development",
+        standalone_mode=True,
+        discovery_cache_path=str(tmp_path / "restart-cache.sqlite"),
+    )
+    app1 = create_app(standalone_settings)
+    with TestClient(app1):
+        with app1.state.session_factory() as s:
+            orphan = DiscoveryRun(
+                query_summary="Crashed Mid-Sweep",
+                request_payload={"category": "Cardiology", "country": "US", "state": "IL"},
+                status="running",
+                cursor_state={"completed_states": ["IL"]},
+                started_at=datetime.now(UTC) - timedelta(minutes=2),
+            )
+            s.add(orphan)
+            s.commit()
+            orphan_id = orphan.id
+
+    app2 = create_app(standalone_settings)
+    with TestClient(app2):
+        with app2.state.session_factory() as s:
+            recovered = s.get(DiscoveryRun, orphan_id)
+            assert recovered is not None
+            assert recovered.status in {"paused", "failed"}, (
+                f"Orphaned 'running' DiscoveryRun stayed '{recovered.status}' across restart"
+            )
+
+
+def test_diag_section8_security_and_prompt_sanitization(tmp_path, practice_engine, caplog) -> None:
+    """Section 8: Verify SSRF redirect block, prompt secret isolation, and no secret logging."""
+    outbound_guard.reset_all_guards()
+    app, client, settings, _ = _make_dev_app_and_client(tmp_path, practice_engine)
+    caplog.set_level(logging.DEBUG)
+
+    req = AICrossReferenceRequest(
+        npi="1234567890", practice_name="Safe GI Clinic", city="Chicago", state="IL"
+    )
+    prompt_txt = ai_reasoning._build_user_prompt(req)
+    assert "AIzaSyDiagGeminiTestKey" not in prompt_txt
+    assert "AIzaSyDiagGmapsTestKey" not in prompt_txt
+
+    class _RedirectConn:
+        def request(self, *_a, **_kw):
+            pass
+
+        def getresponse(self):
+            class _R:
+                status = 302
+
+                def getheader(self, name):
+                    return (
+                        "https://169.254.169.254/latest/meta-data/"
+                        if name.lower() == "location"
+                        else None
+                    )
+
+                def read(self, *_a):
+                    return b""
+
+            return _R()
+
+        def close(self):
+            pass
+
+    c = SafeOutboundClient(
+        resolver=lambda _h, _p: ["93.184.216.34"],
+        connection_factory=lambda *_a: _RedirectConn(),
+    )
+    with pytest.raises(OutboundPolicyError):
+        c.get("https://publicclinic.org/")
+
+    with client:
+        put_r = client.put(
+            "/api/v1/research/secrets",
+            json={"gemini_api_key": "AIzaSySuperSecretDiagnosticLogCheck_999"},
+        )
+        assert put_r.status_code == 200
+        assert "AIzaSySuperSecretDiagnosticLogCheck_999" not in put_r.text
+        assert "AIzaSySuperSecretDiagnosticLogCheck_999" not in caplog.text

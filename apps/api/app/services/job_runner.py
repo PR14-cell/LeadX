@@ -369,21 +369,54 @@ def record_lead_feedback(
             now=now,
         )
 
-    # Update bandit source reliability posterior if feedback validates/invalidates a source
+    # Update bandit source reliability posterior using the matching domain's evidence source
     target_src = source_name
     if not target_src:
-        latest_ev = session.scalar(
-            select(ResearchEvidence)
-            .where(ResearchEvidence.subject_id == resolved_subject_id)
-            .order_by(ResearchEvidence.collected_at.desc())
-            .limit(1)
-        )
-        if latest_ev:
-            src_row = session.get(ResearchSource, latest_ev.source_id)
-            if src_row:
-                target_src = src_row.name
+        preferred_fields: tuple[str, ...]
+        if feedback_type in {
+            "correct_phone",
+            "direct_office_line_confirmed",
+            "disconnected_phone",
+            "shared_reception",
+        }:
+            preferred_fields = ("phone", "phone_type")
+        elif feedback_type in {"independent_practice", "corporate_owned_practice"}:
+            preferred_fields = ("ownership_type", "facility_name", "npi")
+        else:
+            preferred_fields = ("npi", "facility_name", "provider_name")
 
-    if target_src:
+        ev_rows = session.execute(
+            select(ResearchEvidence, ResearchSource.name)
+            .join(ResearchSource, ResearchSource.id == ResearchEvidence.source_id)
+            .where(
+                ResearchEvidence.subject_id == resolved_subject_id,
+                ResearchSource.name.notin_(
+                    ("Outreach Team Verification", "System Verification Queue")
+                ),
+            )
+            .order_by(ResearchEvidence.collected_at.desc())
+        ).all()
+        matched_src_name = next(
+            (s_name for ev_row, s_name in ev_rows if ev_row.field_name in preferred_fields),
+            None,
+        )
+        if not matched_src_name and ev_rows:
+            matched_src_name = ev_rows[0][1]
+        target_src = matched_src_name
+
+    # Prevent repeated duplicate submissions on the same lead from distorting source posteriors
+    session.flush()
+    prior_dup_exists = session.scalar(
+        select(LeadFeedbackEvent.id)
+        .where(
+            LeadFeedbackEvent.subject_id == resolved_subject_id,
+            LeadFeedbackEvent.feedback_type == feedback_type,
+            LeadFeedbackEvent.id != ev.id,
+        )
+        .limit(1)
+    )
+
+    if target_src and not prior_dup_exists:
         positive_src_signals = {
             "correct_practice",
             "correct_provider_affiliation",
@@ -433,6 +466,15 @@ def create_and_launch_discovery_run(
     query_summary = f"{cats} in {locs}, {request.country}"
 
     sanitized_payload = request.model_dump(mode="json", exclude={"api_overrides"})
+    # Return any identical queued/running DiscoveryRun rather than launching duplicate jobs
+    active_runs = session.scalars(
+        select(DiscoveryRun)
+        .where(DiscoveryRun.status.in_(("queued", "running")))
+        .order_by(DiscoveryRun.created_at.desc())
+    ).all()
+    for active in active_runs:
+        if active.request_payload == sanitized_payload:
+            return active
     run = DiscoveryRun(
         query_summary=query_summary[:255],
         request_payload=sanitized_payload,
@@ -917,6 +959,40 @@ def get_subject_evidence_timeline(
             for f in fb_rows
         ],
     }
+
+
+def recover_orphaned_discovery_runs(session: Session) -> int:
+    """Mark interrupted running/queued DiscoveryRuns paused on startup so they stay resumable."""
+    from app.models.research import ResearchJob
+
+    now = datetime.now(UTC)
+    recovered = 0
+    orphaned_runs = session.scalars(
+        select(DiscoveryRun).where(DiscoveryRun.status.in_(("running", "queued")))
+    ).all()
+    for run in orphaned_runs:
+        task = _ACTIVE_RUN_TASKS.get(run.id)
+        if task is None or task.done():
+            run.status = "paused"
+            run.error_message = (
+                run.error_message
+                or "Interrupted by server restart; ready to resume."
+            )
+            recovered += 1
+
+    orphaned_jobs = session.scalars(
+        select(ResearchJob).where(ResearchJob.status.in_(("running", "queued")))
+    ).all()
+    for job in orphaned_jobs:
+        job.status = "failed"
+        job.last_error_code = job.last_error_code or "interrupted_restart"
+        job.active_key = None
+        job.finished_at = job.finished_at or now
+        recovered += 1
+
+    if recovered:
+        session.flush()
+    return recovered
 
 
 def shutdown_background_tasks() -> None:

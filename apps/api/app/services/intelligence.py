@@ -14,10 +14,18 @@ import uuid
 from datetime import UTC, date, datetime
 from typing import Any
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
-from app.models.core import Location, Practice, PracticeSpecialty, Provider, Specialty
+from app.models.core import (
+    Location,
+    Person,
+    Practice,
+    PracticeSpecialty,
+    Provider,
+    ProviderAffiliation,
+    Specialty,
+)
 from app.models.research import (
     DataQualityIssue,
     DuplicateCandidate,
@@ -406,6 +414,123 @@ def record_field_evidence_and_history(
         )
 
 
+def _upsert_practice_providers(
+    session: Session,
+    practice: Practice,
+    item: dict[str, Any],
+    *,
+    source: ResearchSource,
+    now: datetime,
+) -> None:
+    """Persist individual NPI-1 clinicians separately as Person/Provider/Affiliation rows."""
+    raw_providers = item.get("_affiliated_providers") or item.get("affiliated_providers") or []
+    if not raw_providers:
+        return
+
+    loc = session.scalar(select(Location).where(Location.practice_id == practice.id).limit(1))
+    seen_npis: set[str] = set()
+    for p_info in raw_providers:
+        if not isinstance(p_info, dict):
+            continue
+        npi_num = str(p_info.get("npi") or "").strip()
+        if not (npi_num.isdigit() and len(npi_num) == 10) or npi_num in seen_npis:
+            continue
+        seen_npis.add(npi_num)
+
+        provider = session.scalar(select(Provider).where(Provider.npi == npi_num))
+        if provider is None:
+            display = str(p_info.get("display_name") or "").strip()
+            clean_full = re.sub(
+                r",?\s*\b(?:MD|DO|DDS|DMD|NP|PA-C|PA|PHARMD)\b\.?$",
+                "",
+                display,
+                flags=re.I,
+            ).strip()
+            first = str(p_info.get("first_name") or "").strip()
+            middle = (str(p_info.get("middle_name") or "").strip() or None)
+            last = str(p_info.get("last_name") or "").strip()
+            if not (first and last):
+                parts = [tok for tok in clean_full.split() if tok]
+                first = first or (parts[0] if parts else "Clinician")
+                last = last or (parts[-1] if len(parts) > 1 else npi_num)
+            full_name = f"{first} {last}".strip()
+            person = Person(
+                first_name=first[:120],
+                middle_name=middle[:120] if middle else None,
+                last_name=last[:120],
+                full_name=full_name[:300],
+                normalized_name=(normalize_name(full_name) or npi_num)[:300],
+            )
+            session.add(person)
+            session.flush()
+
+            enum_dt: date | None = None
+            raw_enum = p_info.get("enumeration_date")
+            if raw_enum:
+                try:
+                    cand = date.fromisoformat(str(raw_enum)[:10])
+                    if cand <= now.date():
+                        enum_dt = cand
+                except ValueError:
+                    enum_dt = None
+
+            cred = str(p_info.get("credential") or "").strip()[:80] or None
+            spec = str(p_info.get("specialty") or item.get("specialty") or "").strip()[:160] or None
+            tax_code = str(p_info.get("taxonomy_code") or "").strip()[:20] or None
+            gender = str(p_info.get("gender") or "").strip()[:40] or None
+            provider = Provider(
+                person_id=person.id,
+                npi=npi_num,
+                credentials=cred,
+                taxonomy_code=tax_code,
+                primary_specialty=spec,
+                npi_enumeration_date=enum_dt,
+                gender=gender,
+                first_discovered_at=now,
+                last_researched_at=now,
+                status="active",
+            )
+            session.add(provider)
+            session.flush()
+
+        existing_aff = session.scalar(
+            select(ProviderAffiliation).where(
+                ProviderAffiliation.provider_id == provider.id,
+                ProviderAffiliation.practice_id == practice.id,
+            )
+        )
+        if existing_aff is None:
+            session.add(
+                ProviderAffiliation(
+                    provider_id=provider.id,
+                    practice_id=practice.id,
+                    location_id=loc.id if loc else None,
+                    role="Attending Physician",
+                    specialty=(
+                        str(p_info.get("specialty") or item.get("specialty") or "")[:160] or None
+                    ),
+                    is_primary=(len(seen_npis) == 1),
+                    verification_status="verified",
+                    source_id=source.id,
+                    evidence_summary=(
+                        "Associated via CMS NPPES co-located NPI-1 and clinic address/roster."
+                    ),
+                )
+            )
+            session.flush()
+
+    total_affs = int(
+        session.scalar(
+            select(func.count())
+            .select_from(ProviderAffiliation)
+            .where(ProviderAffiliation.practice_id == practice.id)
+        )
+        or 0
+    )
+    if total_affs > int(practice.provider_count or 0):
+        practice.provider_count = total_affs
+
+
 def persist_discovery_intelligence(
     session: Session,
     *,
@@ -429,12 +554,19 @@ def persist_discovery_intelligence(
     for idx, item in enumerate(lead_items):
         if item.get("is_demo_data"):
             continue
-        _, subject = _find_or_upsert_practice(session, item, now=now)
+        practice, subject = _find_or_upsert_practice(session, item, now=now)
         lead_key = str(item.get("id") or idx)
         subject_by_lead_id[lead_key] = subject
 
         primary_src = cms_src if item.get("npi_status") == "verified" else (
             gmaps_src if item.get("google_maps_url") else web_src
+        )
+        _upsert_practice_providers(
+            session,
+            practice,
+            item,
+            source=cms_src if item.get("npi_status") == "verified" else primary_src,
+            now=now,
         )
         if idx == 0:
             session.add(

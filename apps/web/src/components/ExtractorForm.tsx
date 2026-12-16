@@ -39,6 +39,7 @@ interface ExtractorFormProps {
   onSelectPractice: (practice: Practice) => void;
   apiOverrides: RuntimeApiOverrides;
   cmsNpiActive: boolean;
+  googleMapsActive?: boolean;
   onOpenConnections: () => void;
   isAuthenticated?: boolean;
 }
@@ -168,6 +169,7 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
   onSelectPractice,
   apiOverrides,
   cmsNpiActive,
+  googleMapsActive = false,
   onOpenConnections,
   isAuthenticated = true,
 }) => {
@@ -206,8 +208,10 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
   const [showBrandEditor, setShowBrandEditor] = useState(false);
   const [dedupeSharedDirectors, setDedupeSharedDirectors] = useState(false);
 
+  const mapsKeyAvailable = Boolean(googleMapsActive || apiOverrides.google_maps_api_key?.trim());
+
   // Sources
-  const [scrapeGoogleMaps, setScrapeGoogleMaps] = useState(true);
+  const [scrapeGoogleMaps, setScrapeGoogleMaps] = useState(mapsKeyAvailable);
   const [scrapeNpi, setScrapeNpi] = useState(cmsNpiActive);
   const [scrapeOnsite, setScrapeOnsite] = useState(true);
   const [crossReferenceAi, setCrossReferenceAi] = useState(true);
@@ -215,6 +219,10 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
   useEffect(() => {
     setScrapeNpi(cmsNpiActive);
   }, [cmsNpiActive]);
+
+  useEffect(() => {
+    setScrapeGoogleMaps(mapsKeyAvailable);
+  }, [mapsKeyAvailable]);
 
   const categoryBoxRef = useRef<HTMLDivElement | null>(null);
   const locationBoxRef = useRef<HTMLDivElement | null>(null);
@@ -1254,14 +1262,33 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
         {/* Footer Controls */}
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pt-2 border-t border-zinc-100">
           <div className="flex flex-wrap items-center gap-4 text-xs text-zinc-700">
-            <label className="inline-flex items-center space-x-1.5 cursor-pointer">
+            <label
+              className={`inline-flex items-center space-x-1.5 ${
+                !mapsKeyAvailable ? "opacity-60" : "cursor-pointer"
+              }`}
+              title={
+                !mapsKeyAvailable
+                  ? "Add a Google Maps API key in API Keys to enable Places searches"
+                  : ""
+              }
+            >
               <input
                 type="checkbox"
-                checked={scrapeGoogleMaps}
+                checked={scrapeGoogleMaps && mapsKeyAvailable}
+                disabled={!mapsKeyAvailable}
                 onChange={(e) => setScrapeGoogleMaps(e.target.checked)}
                 className="rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900"
               />
               <span>Google Maps</span>
+              {!mapsKeyAvailable && (
+                <button
+                  type="button"
+                  onClick={onOpenConnections}
+                  className="text-[11px] text-zinc-600 hover:text-zinc-900 underline decoration-zinc-300"
+                >
+                  Setup
+                </button>
+              )}
             </label>
 
             <label
@@ -1391,6 +1418,24 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
             )}
           </div>
         </div>
+
+        {!isExtracting &&
+          !(cmsNpiActive && (country === "US" || country === "ALL")) &&
+          !mapsKeyAvailable && (
+            <div className="rounded-md border border-amber-200 bg-amber-50/70 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
+              <span>
+                Connect <strong>CMS NPPES</strong> or <strong>Google Maps Places API</strong> to
+                scrape live healthcare practices.
+              </span>
+              <button
+                type="button"
+                onClick={onOpenConnections}
+                className="rounded border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-100"
+              >
+                Setup API Keys
+              </button>
+            </div>
+          )}
 
         {/* Live Numbers Counter Strip while scraping */}
         {isExtracting && liveCounters && (
@@ -1573,8 +1618,17 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
           </div>
 
           {completedJob.warnings && completedJob.warnings.length > 0 && (
-            <div className="border-b border-amber-200 bg-amber-50/70 px-4 py-2 text-[11px] text-amber-800">
-              {completedJob.warnings.join(" ")}
+            <div className="border-b border-amber-200 bg-amber-50/70 px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-800">
+              <span>{completedJob.warnings.join(" ")}</span>
+              {completedJob.count === 0 && (
+                <button
+                  type="button"
+                  onClick={onOpenConnections}
+                  className="rounded border border-amber-300 bg-white px-2 py-0.5 text-[11px] font-medium text-amber-900 hover:bg-amber-100 shrink-0"
+                >
+                  Open API Keys
+                </button>
+              )}
             </div>
           )}
 
