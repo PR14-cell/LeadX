@@ -289,7 +289,7 @@ def find_subpage_urls(base_url: str, html: str, *, limit: int = 3) -> list[str]:
 
         resolved = urljoin(base_url, href.strip())
         parsed = urlsplit(resolved)
-        if parsed.hostname != base_host:
+        if _root_domain(parsed.hostname) != _root_domain(base_host):
             continue
         if resolved.startswith("http://"):
             resolved = "https://" + resolved[7:]

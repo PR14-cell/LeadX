@@ -85,6 +85,7 @@ export const LeadDetailPanel: React.FC<LeadDetailPanelProps> = ({
   const [feedbackNote, setFeedbackNote] = useState("");
   const [feedbackBusy, setFeedbackBusy] = useState<string | null>(null);
   const [feedbackBanner, setFeedbackBanner] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const activePracticeIdRef = useRef<string | null>(null);
   activePracticeIdRef.current = practice?.id ?? null;
 
@@ -96,12 +97,15 @@ export const LeadDetailPanel: React.FC<LeadDetailPanelProps> = ({
       setCrmSuccessMsg(null);
       setTimeline(null);
       setFeedbackBanner(null);
+      setActionError(null);
       return;
     }
+    setEnrichment(null);
     setCrossRefResult(null);
     setInspectResult(null);
     setCrmSuccessMsg(null);
     setFeedbackBanner(null);
+    setActionError(null);
     let isMounted = true;
 
     fetchPracticeEnrichment(practice.id, practice)
@@ -114,7 +118,19 @@ export const LeadDetailPanel: React.FC<LeadDetailPanelProps> = ({
 
     fetchLeadEvidenceTimeline(practice)
       .then((tl) => {
-        if (isMounted) setTimeline(tl);
+        if (!isMounted) return;
+        setTimeline(tl);
+        if (
+          tl?.practice_id &&
+          tl.practice_id !== practice.id &&
+          /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(tl.practice_id)
+        ) {
+          fetchPracticeEnrichment(tl.practice_id, practice)
+            .then((enriched) => {
+              if (isMounted) setEnrichment(enriched);
+            })
+            .catch(() => {});
+        }
       })
       .catch(() => {
         if (isMounted) setTimeline(null);
@@ -161,9 +177,14 @@ export const LeadDetailPanel: React.FC<LeadDetailPanelProps> = ({
 
   const handleRecalculateScore = async () => {
     const targetPractice = practice;
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const resolvedId = uuidRe.test(targetPractice.id)
+      ? targetPractice.id
+      : timeline?.practice_id || targetPractice.id;
     setIsScoring(true);
+    setActionError(null);
     try {
-      const breakdown = await calculatePracticeScore(targetPractice.id);
+      const breakdown = await calculatePracticeScore(resolvedId);
       if (activePracticeIdRef.current === targetPractice.id && enrichment) {
         setEnrichment({
           ...enrichment,
@@ -187,7 +208,9 @@ export const LeadDetailPanel: React.FC<LeadDetailPanelProps> = ({
         tier: breakdown.tier,
       });
     } catch (err) {
-      alert(err instanceof Error ? err.message : "Failed to update score.");
+      if (activePracticeIdRef.current === targetPractice.id) {
+        setActionError(err instanceof Error ? err.message : "Failed to update score.");
+      }
     } finally {
       setIsScoring(false);
     }
@@ -195,11 +218,16 @@ export const LeadDetailPanel: React.FC<LeadDetailPanelProps> = ({
 
   const handleSyncCrm = async () => {
     const targetPractice = practice;
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const resolvedId = uuidRe.test(targetPractice.id)
+      ? targetPractice.id
+      : timeline?.practice_id || targetPractice.id;
     setIsSyncingCrm(true);
     setCrmSuccessMsg(null);
+    setActionError(null);
     try {
       const res = await syncLeadToCRM({
-        practice_id: targetPractice.id,
+        practice_id: resolvedId,
         destination: crmDestination,
         deal_name: `${targetPractice.name}`,
         deal_notes: enrichment?.sales_brief?.pitch || "Verified clinic lead.",
@@ -208,7 +236,9 @@ export const LeadDetailPanel: React.FC<LeadDetailPanelProps> = ({
         setCrmSuccessMsg(`Synced to ${crmDestination} (${res.crm_record_id})`);
       }
     } catch (err) {
-      alert(err instanceof Error ? err.message : "CRM sync failed.");
+      if (activePracticeIdRef.current === targetPractice.id) {
+        setActionError(err instanceof Error ? err.message : "CRM sync failed.");
+      }
     } finally {
       setIsSyncingCrm(false);
     }
@@ -324,6 +354,18 @@ export const LeadDetailPanel: React.FC<LeadDetailPanelProps> = ({
 
           {/* Body */}
           <div className="flex-1 overflow-y-auto p-6 space-y-5 text-xs">
+            {actionError && (
+              <div className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 flex items-center justify-between gap-2 text-rose-800">
+                <span>{actionError}</span>
+                <button
+                  type="button"
+                  onClick={() => setActionError(null)}
+                  className="text-rose-600 hover:text-rose-900"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
             {/* Contact & Address */}
             <div className="rounded-lg border border-zinc-200 p-4 space-y-2">
               <div className="font-medium text-zinc-900">Contact &amp; location</div>

@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import logging
 import re
 import uuid
@@ -732,6 +733,7 @@ async def discover_all_sources(
     care_compare_counts: dict[str, int] = {}
     cms_lookup_errors = 0
     gmaps_lookup_errors = 0
+    gmaps_error_messages: list[str] = []
     rdap_observations: list[bool] = []
     search_observations: list[tuple[str, bool]] = []
 
@@ -779,20 +781,39 @@ async def discover_all_sources(
                         page_cap: int | None = pages_allowed,
                     ) -> list[gmaps_service.GooglePlaceRecord]:
                         nonlocal gmaps_lookup_errors
+                        local_errors: list[str] = []
                         try:
-                            return await gmaps_service.search_google_places(
-                                query_text,
-                                api_key=gmaps_key,
-                                region_code=country_code if country_code != "ALL" else None,
-                                max_results=max_res,
-                                client=client,
-                                max_api_pages=page_cap,
-                                on_page_request=lambda: local_cache.increment_daily_quota(
+                            gmaps_kwargs: dict[str, Any] = {
+                                "api_key": gmaps_key,
+                                "region_code": country_code if country_code != "ALL" else None,
+                                "max_results": max_res,
+                                "client": client,
+                                "max_api_pages": page_cap,
+                                "on_page_request": lambda: local_cache.increment_daily_quota(
                                     cache_path, "google_places", 1
                                 ),
+                            }
+                            try:
+                                sig = inspect.signature(gmaps_service.search_google_places)
+                                if "error_out" in sig.parameters:
+                                    gmaps_kwargs["error_out"] = local_errors
+                            except (TypeError, ValueError):
+                                pass
+                            results = await gmaps_service.search_google_places(
+                                query_text,
+                                **gmaps_kwargs,
                             )
+                            if local_errors:
+                                gmaps_lookup_errors += len(local_errors)
+                                for err_msg in local_errors:
+                                    if err_msg not in gmaps_error_messages:
+                                        gmaps_error_messages.append(err_msg)
+                            return results
                         except Exception as exc:
                             gmaps_lookup_errors += 1
+                            err_msg = f"Google Places error ({type(exc).__name__})."
+                            if err_msg not in gmaps_error_messages:
+                                gmaps_error_messages.append(err_msg)
                             logger.info(
                                 "Google Maps Places lookup failed (%s).",
                                 type(exc).__name__,
@@ -1420,8 +1441,8 @@ async def discover_all_sources(
             or "US"
         )
         rec_state = raw_state[:8].upper()
-        if rec_state == "AL" and state_code == "ALL":
-            rec_state = "US"
+        if rec_state == "ALL":
+            rec_state = country_code
         rec_zip = (
             (place.postal_code if place else None)
             or (str(addr.get("postal_code", ""))[:10] if addr and addr.get("postal_code") else None)
@@ -2207,12 +2228,15 @@ async def discover_all_sources(
     final_items = [DiscoveredLeadItem(**d) for d in kept_dicts]
     emails_found = sum(1 for item in final_items if item.email)
     run_warnings = outbound_guard.collect_open_circuit_warnings()
+    for err_msg in gmaps_error_messages[:3]:
+        if err_msg not in run_warnings:
+            run_warnings.append(err_msg)
     if source_mode == "offline_fallback" and not is_demo_run:
         if cms_lookup_errors > 0:
             run_warnings.append(
                 "CMS NPPES lookup failed or timed out and no Google Maps results were returned."
             )
-        else:
+        elif not gmaps_error_messages:
             run_warnings.append(
                 "No live matches returned (enable CMS NPPES / Google Maps or pass "
                 "allow_demo_fallback=true for sample data)."

@@ -267,6 +267,7 @@ export const SpreadsheetDataGrid: React.FC<SpreadsheetDataGridProps> = ({
             selectedSpecialty !== "ALL" ||
             connectivityFilter !== "ALL" ||
             maxReviewsFilter !== "ANY" ||
+            sortBy !== "score" ||
             selectedOutreach !== "ALL" ||
             hideChains) && (
             <button

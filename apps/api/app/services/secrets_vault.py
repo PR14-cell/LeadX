@@ -551,7 +551,13 @@ def resolve_effective_secrets(settings: Settings) -> EffectiveSecrets:
     """Resolve effective keys giving priority to private saved vault, then .env."""
     vault = load_vault(settings)
 
-    env_cms_explicit = bool((os.environ.get("NPI_REGISTRY_URL") or "").strip())
+    env_cms_explicit = bool(
+        (os.environ.get("NPI_REGISTRY_URL") or "").strip()
+        or (
+            "npi_registry_url" in settings.model_fields_set
+            and bool((settings.npi_registry_url or "").strip())
+        )
+    )
     if vault.cms_npi_enabled is False:
         cms_configured = False
         cms_src: SecretSource = "none"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import html as html_lib
 import logging
 import re
@@ -114,6 +115,20 @@ def _unwrap_search_href(raw_href: str) -> str:
         qs = parse_qs(urlsplit(href).query)
         if qs.get("uddg"):
             href = unquote(qs["uddg"][0])
+    elif "bing.com/ck/a" in href:
+        qs = parse_qs(urlsplit(href).query)
+        u_param = (qs.get("u") or [""])[0]
+        if u_param.startswith("a1") and len(u_param) > 4:
+            b64 = u_param[2:]
+            b64 += "=" * (-len(b64) % 4)
+            try:
+                decoded = base64.urlsafe_b64decode(b64.encode("ascii")).decode(
+                    "utf-8", errors="ignore"
+                )
+                if decoded.startswith(("http://", "https://")):
+                    href = decoded
+            except Exception:
+                pass
     elif href.startswith("//"):
         href = "https:" + href
     return href
@@ -274,6 +289,7 @@ async def find_official_website(
     bing_url = f"https://www.bing.com/search?q={quote_plus(query)}"
 
     resolved: str | None = None
+    any_http_ok = False
     try:
         client_timeout = httpx.Timeout(timeout, connect=min(timeout, 2.0))
         async with httpx.AsyncClient(timeout=client_timeout, follow_redirects=True) as client:
@@ -287,6 +303,7 @@ async def find_official_website(
                         check_challenge_body=True,
                     )
                     if resp.status_code == 200:
+                        any_http_ok = True
                         resolved = extract_candidate_website_from_html(resp.text, clean_name)
                         if resolved:
                             break
@@ -297,7 +314,7 @@ async def find_official_website(
     except Exception as exc:
         logger.debug("Open web search skipped for %s: %s", clean_name, type(exc).__name__)
 
-    if cache_db_path:
+    if cache_db_path and (resolved or any_http_ok):
         local_cache.set_cached_onsite(
             cache_db_path, cache_key, {"website_url": resolved}, ttl_hours=168
         )
@@ -322,7 +339,8 @@ async def verify_public_profiles(
     if cache_db_path:
         cached = local_cache.get_cached_onsite(cache_db_path, cache_key)
         if cached:
-            return PublicProfileMatches(**cached)
+            allowed = set(PublicProfileMatches.__dataclass_fields__)
+            return PublicProfileMatches(**{k: v for k, v in cached.items() if k in allowed})
 
     dir_query = " ".join(
         p
@@ -338,6 +356,7 @@ async def verify_public_profiles(
     ddg_url = f"https://html.duckduckgo.com/html/?q={quote_plus(dir_query)}"
 
     combined = PublicProfileMatches()
+    any_http_ok = False
     try:
         client_timeout = httpx.Timeout(timeout, connect=min(timeout, 2.0))
         async with httpx.AsyncClient(timeout=client_timeout, follow_redirects=True) as client:
@@ -351,6 +370,7 @@ async def verify_public_profiles(
                         check_challenge_body=True,
                     )
                     if resp.status_code == 200:
+                        any_http_ok = True
                         found = extract_directory_profiles_from_html(
                             resp.text, clean_name, engine_label=engine_label
                         )
@@ -366,7 +386,7 @@ async def verify_public_profiles(
             "Public profile verification skipped for %s: %s", clean_name, type(exc).__name__
         )
 
-    if cache_db_path:
+    if cache_db_path and (combined.verified_sources or any_http_ok):
         local_cache.set_cached_onsite(
             cache_db_path, cache_key, asdict(combined), ttl_hours=168
         )

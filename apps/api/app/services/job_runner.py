@@ -731,13 +731,23 @@ def build_intelligence_telemetry(session: Session) -> dict[str, Any]:
 
     events = session.scalars(select(LeadFeedbackEvent)).all()
     feedback_counts: dict[str, int] = {}
+    deduped_events: list[LeadFeedbackEvent] = []
+    seen_fb_pairs: set[tuple[uuid.UUID, str]] = set()
     for ev in events:
         feedback_counts[ev.feedback_type] = feedback_counts.get(ev.feedback_type, 0) + 1
-    fp_events = sum(
-        feedback_counts.get(k, 0)
-        for k in ("wrong_practice", "incorrect_provider_affiliation", "corporate_owned_practice")
-    )
-    false_positive_rate = round(fp_events / len(events), 4) if events else 0.0
+        key = (ev.subject_id, ev.feedback_type)
+        if key not in seen_fb_pairs:
+            seen_fb_pairs.add(key)
+            deduped_events.append(ev)
+    fp_types = {"wrong_practice", "incorrect_provider_affiliation", "corporate_owned_practice"}
+    identity_corp_types = fp_types | {
+        "correct_practice",
+        "correct_provider_affiliation",
+        "independent_practice",
+    }
+    fp_events = sum(1 for ev in deduped_events if ev.feedback_type in fp_types)
+    fp_denom = sum(1 for ev in deduped_events if ev.feedback_type in identity_corp_types)
+    false_positive_rate = round(fp_events / fp_denom, 4) if fp_denom > 0 else 0.0
 
     sources = session.scalars(select(ResearchSource)).all()
     source_rows: list[dict[str, Any]] = []

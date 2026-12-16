@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 import json
 import logging
@@ -33,11 +34,15 @@ from app.services import (
     adaptive_planner,
     ai_reasoning,
     entity_resolution,
+    google_maps,
     intelligence,
     job_runner,
+    local_cache,
     onsite_scraper,
     outbound_guard,
     scoring_calibration,
+    search_engines,
+    secrets_vault,
 )
 from app.services.google_maps import GooglePlaceRecord
 from app.services.outbound import OutboundPolicyError, SafeOutboundClient
@@ -1272,3 +1277,283 @@ def test_diag_section8_security_and_prompt_sanitization(tmp_path, practice_engin
         assert put_r.status_code == 200
         assert "AIzaSySuperSecretDiagnosticLogCheck_999" not in put_r.text
         assert "AIzaSySuperSecretDiagnosticLogCheck_999" not in caplog.text
+
+
+def test_diag_deep_debug_alabama_preserved_on_state_all(
+    tmp_path, practice_engine, monkeypatch
+) -> None:
+    """Alabama ('AL') clinics must keep state='AL' when searching state='ALL'."""
+    outbound_guard.reset_all_guards()
+    _app, client, _settings, _factory = _make_dev_app_and_client(tmp_path, practice_engine)
+
+    async def _mock_places(query: str, **_kwargs):
+        return [
+            GooglePlaceRecord(
+                place_id="al-bham-gi-1",
+                name="Gulf Coast GI Associates",
+                formatted_address="2100 Magnolia Ave S, Birmingham, AL 35205",
+                city="Birmingham",
+                state="AL",
+                postal_code="35205",
+                phone="205-555-0188",
+                website_url="https://gulfcoastgi.com/",
+                rating=4.8,
+                reviews_count=6,
+                business_status="OPERATIONAL",
+            )
+        ]
+
+    async def _empty_cms(_params, **_kwargs):
+        return {"result_count": 0, "results": []}
+
+    async def _noop_onsite(*_a, **_kw):
+        return onsite_scraper.OnsiteIntelligence(
+            website_url="https://gulfcoastgi.com/",
+            reachable=False,
+            site_status="offline",
+        )
+
+    monkeypatch.setattr("app.services.google_maps.search_google_places", _mock_places)
+    monkeypatch.setattr("app.services.npi.query_cms_registry", _empty_cms)
+    monkeypatch.setattr("app.services.onsite_scraper.scrape_onsite_website", _noop_onsite)
+    monkeypatch.setattr(
+        "app.services.search_engines.verify_public_profiles",
+        lambda **_kw: asyncio.sleep(0, result=PublicProfileMatches()),
+    )
+
+    with client:
+        resp = client.post(
+            "/api/v1/research/discover",
+            json={
+                "category": "Gastroenterology",
+                "country": "US",
+                "state": "ALL",
+                "limit": 5,
+                "force_refresh": True,
+                "verify_with_search_engines": False,
+                "enable_onsite_scrape": False,
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        items = resp.json()["items"]
+        assert len(items) == 1
+        assert items[0]["state"] == "AL", f"Alabama state wrongly rewritten to {items[0]['state']}"
+
+
+def test_diag_deep_debug_gmaps_http_error_surfaced_not_silent(
+    tmp_path, practice_engine, monkeypatch
+) -> None:
+    """Google Places HTTP errors must populate error_out and surface in discovery warnings."""
+    outbound_guard.reset_all_guards()
+    _app, client, _settings, _factory = _make_dev_app_and_client(
+        tmp_path, practice_engine, gemini_key=None
+    )
+
+    async def _mock_gmaps_403(_client, method, url, **_kwargs):
+        return httpx.Response(
+            403,
+            json={"error": {"message": "API key expired for Places API."}},
+            request=httpx.Request(method, url),
+        )
+
+    monkeypatch.setattr("app.services.outbound_guard.guarded_async_request", _mock_gmaps_403)
+    errs: list[str] = []
+    places = asyncio.run(
+        google_maps.search_google_places(
+            "Gastroenterology in Chicago, IL",
+            api_key="AIzaSyDiagSecretKeyDoNotLeak_1234",
+            error_out=errs,
+        )
+    )
+    assert places == []
+    assert errs and any("403" in e for e in errs), f"Expected sanitized 403 error, got {errs}"
+    assert all("AIzaSyDiagSecretKeyDoNotLeak" not in e for e in errs)
+
+    async def _empty_cms(_params, **_kwargs):
+        return {"result_count": 0, "results": []}
+
+    monkeypatch.setattr("app.services.npi.query_cms_registry", _empty_cms)
+
+    with client:
+        resp = client.post(
+            "/api/v1/research/discover",
+            json={
+                "category": "Gastroenterology",
+                "country": "US",
+                "state": "IL",
+                "city": "Chicago",
+                "limit": 5,
+                "force_refresh": True,
+                "verify_with_search_engines": False,
+                "enable_onsite_scrape": False,
+                "sources": {"npi": True, "google_maps": True},
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["items"] == []
+        assert any("403" in w or "Places" in w for w in body["warnings"]), (
+            f"Expected Google Places error in warnings, got {body['warnings']}"
+        )
+
+
+def test_diag_deep_debug_bing_cka_unwrap_and_no_negative_cache_on_failure(
+    tmp_path, monkeypatch
+) -> None:
+    """Bing ck/a u=a1 decode, skip 7d negative cache on failure, ignore extra cache keys."""
+    outbound_guard.reset_all_guards()
+    encoded = base64.urlsafe_b64encode(b"https://gulfcoastgi.com/team").decode("ascii").rstrip("=")
+    raw_bing = f"https://www.bing.com/ck/a?!&&p=123&u=a1{encoded}&ntb=1"
+    assert search_engines._unwrap_search_href(raw_bing) == "https://gulfcoastgi.com/team"
+
+    cache_db = str(tmp_path / "search-cache.sqlite")
+    phase = {"ok": False}
+
+    async def _mock_search_get(_client, method, url, **_kwargs):
+        if not phase["ok"]:
+            return httpx.Response(
+                503, text="Service Unavailable", request=httpx.Request(method, url)
+            )
+        if "bing.com" in url:
+            html = (
+                f'<a href="{raw_bing}">Gulf Coast GI Clinic</a>'
+                '<a href="https://www.doximity.com/pub/gulf-coast-gi-clinic">'
+                "Gulf Coast GI Clinic Doximity</a>"
+            )
+            return httpx.Response(200, text=html, request=httpx.Request(method, url))
+        return httpx.Response(503, text="Retry", request=httpx.Request(method, url))
+
+    monkeypatch.setattr("app.services.outbound_guard.guarded_async_request", _mock_search_get)
+
+    first = asyncio.run(
+        search_engines.find_official_website(
+            facility_name="Gulf Coast GI Clinic",
+            city="Birmingham",
+            state="AL",
+            cache_db_path=cache_db,
+        )
+    )
+    assert first is None
+
+    first_prof = asyncio.run(
+        search_engines.verify_public_profiles(
+            facility_name="Gulf Coast GI Clinic",
+            city="Birmingham",
+            state="AL",
+            cache_db_path=cache_db,
+        )
+    )
+    assert first_prof.doximity_url is None
+
+    phase["ok"] = True
+    second = asyncio.run(
+        search_engines.find_official_website(
+            facility_name="Gulf Coast GI Clinic",
+            city="Birmingham",
+            state="AL",
+            cache_db_path=cache_db,
+        )
+    )
+    assert second == "https://gulfcoastgi.com", f"7-day negative cache blocked retry: {second}"
+
+    second_prof = asyncio.run(
+        search_engines.verify_public_profiles(
+            facility_name="Gulf Coast GI Clinic",
+            city="Birmingham",
+            state="AL",
+            cache_db_path=cache_db,
+        )
+    )
+    assert second_prof.doximity_url == "https://www.doximity.com/pub/gulf-coast-gi-clinic"
+
+    # Cached dict with unexpected legacy keys must deserialize safely
+    local_cache.set_cached_onsite(
+        cache_db,
+        "profiles:US:IL:Chicago:legacy cached clinic",
+        {
+            "doximity_url": "https://www.doximity.com/pub/legacy-cached-clinic",
+            "yelp_url": None,
+            "unexpected_legacy_field": "ignore-me",
+        },
+    )
+    loaded = asyncio.run(
+        search_engines.verify_public_profiles(
+            facility_name="Legacy Cached Clinic",
+            city="Chicago",
+            state="IL",
+            cache_db_path=cache_db,
+        )
+    )
+    assert loaded.doximity_url == "https://www.doximity.com/pub/legacy-cached-clinic"
+
+
+def test_diag_deep_debug_onsite_subpage_www_apex_match() -> None:
+    """find_subpage_urls must treat www.<domain> and apex <domain> as the same site."""
+    html = """
+    <html><body>
+      <a href="https://www.gulfcoastgi.com/our-doctors">Our Doctors</a>
+      <a href="https://www.gulfcoastgi.com/contact-us">Contact Us</a>
+      <a href="https://externalclinic.org/contact">External Link</a>
+    </body></html>
+    """
+    subs = onsite_scraper.find_subpage_urls("https://gulfcoastgi.com/", html)
+    assert "https://www.gulfcoastgi.com/our-doctors" in subs
+    assert "https://www.gulfcoastgi.com/contact-us" in subs
+    assert all("externalclinic.org" not in u for u in subs)
+
+
+def test_diag_deep_debug_secrets_vault_explicit_npi_registry_url(tmp_path) -> None:
+    """Explicit Settings.npi_registry_url enables CMS while unconfigured default stays manual."""
+    base_settings = Settings(
+        app_environment="development",
+        standalone_mode=True,
+        discovery_cache_path=str(tmp_path / "vault-default.sqlite"),
+    )
+    eff_default = secrets_vault.resolve_effective_secrets(base_settings)
+    assert eff_default.cms_npi_configured is False
+    assert eff_default.cms_npi_source == "none"
+
+    explicit_settings = Settings(
+        app_environment="development",
+        standalone_mode=True,
+        discovery_cache_path=str(tmp_path / "vault-explicit.sqlite"),
+        npi_registry_url="https://npiregistry.cms.hhs.gov/api/?version=2.1",
+    )
+    eff_explicit = secrets_vault.resolve_effective_secrets(explicit_settings)
+    assert eff_explicit.cms_npi_configured is True
+    assert eff_explicit.cms_npi_source == "env"
+
+
+def test_diag_deep_debug_telemetry_false_positive_denominator_and_dedupe(practice_engine) -> None:
+    """Telemetry false_positive_rate must deduplicate subjects and ignore unrelated feedback."""
+    with Session(practice_engine) as s:
+        p1 = Practice(
+            practice_name="Verified Independent GI",
+            normalized_name="verified independent gi",
+            main_phone="312-555-0111",
+            first_discovered_at=datetime.now(UTC),
+        )
+        p2 = Practice(
+            practice_name="Corporate Chain GI",
+            normalized_name="corporate chain gi",
+            main_phone="312-555-0112",
+            first_discovered_at=datetime.now(UTC),
+        )
+        s.add_all([p1, p2])
+        s.flush()
+        subj1 = intelligence.get_or_create_practice_subject(s, p1.id)
+        subj2 = intelligence.get_or_create_practice_subject(s, p2.id)
+
+        s.add(LeadFeedbackEvent(subject_id=subj1.id, feedback_type="correct_practice"))
+        for _ in range(3):
+            s.add(LeadFeedbackEvent(subject_id=subj2.id, feedback_type="corporate_owned_practice"))
+        for _ in range(5):
+            s.add(LeadFeedbackEvent(subject_id=subj1.id, feedback_type="disconnected_phone"))
+            s.add(LeadFeedbackEvent(subject_id=subj2.id, feedback_type="interested"))
+        s.commit()
+
+        telemetry = job_runner.build_intelligence_telemetry(s)
+        assert telemetry["false_positive_rate"] == pytest.approx(0.5, abs=0.01), (
+            "Expected false_positive_rate=0.5 (1/2 subjects), "
+            f"got {telemetry['false_positive_rate']}"
+        )

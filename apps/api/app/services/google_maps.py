@@ -104,14 +104,16 @@ async def search_google_places(
     timeout: float = 6.0,
     on_page_request: Callable[[], None] | None = None,
     max_api_pages: int | None = None,
+    error_out: list[str] | None = None,
 ) -> list[GooglePlaceRecord]:
     """Search Google Maps Places API (New). Returns [] cleanly if no key or offline."""
     if not api_key or not api_key.strip():
         return []
+    clean_key = api_key.strip()
 
     headers = {
         "Content-Type": "application/json",
-        "X-Goog-Api-Key": api_key.strip(),
+        "X-Goog-Api-Key": clean_key,
         "X-Goog-FieldMask": _FIELD_MASK,
     }
     body: dict[str, Any] = {
@@ -150,7 +152,19 @@ async def search_google_places(
                 json=req_body,
             )
             if resp.status_code != 200:
+                detail = ""
+                try:
+                    err = resp.json().get("error", {})
+                    detail = str(err.get("message") or "").strip()
+                except Exception:
+                    detail = ""
+                safe_detail = sanitize_error_message(detail, clean_key)
                 logger.warning("Google Places API returned status %s", resp.status_code)
+                if error_out is not None:
+                    msg = f"HTTP {resp.status_code}"
+                    if safe_detail:
+                        msg = f"{msg}: {safe_detail}"
+                    error_out.append(msg)
                 break
             data = resp.json()
             raw_places = data.get("places", [])
@@ -163,6 +177,8 @@ async def search_google_places(
         return collected[:target_cap]
     except Exception as exc:
         logger.warning("Google Places lookup failed: %s", type(exc).__name__)
+        if error_out is not None:
+            error_out.append(type(exc).__name__)
         return collected
     finally:
         if should_close:
