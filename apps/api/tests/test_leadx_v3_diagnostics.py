@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import importlib
 import io
 import json
 import logging
@@ -33,13 +34,16 @@ from app.schemas.research import AICrossReferenceRequest
 from app.services import (
     adaptive_planner,
     ai_reasoning,
+    browser_inspector,
     entity_resolution,
     google_maps,
     intelligence,
     job_runner,
+    lead_qualifier,
     local_cache,
     onsite_scraper,
     outbound_guard,
+    regions,
     scoring_calibration,
     search_engines,
     secrets_vault,
@@ -1557,3 +1561,217 @@ def test_diag_deep_debug_telemetry_false_positive_denominator_and_dedupe(practic
             "Expected false_positive_rate=0.5 (1/2 subjects), "
             f"got {telemetry['false_positive_rate']}"
         )
+
+
+def test_diag_gmaps_geo_restriction_and_india_out_of_state_filter(
+    tmp_path, practice_engine, monkeypatch
+) -> None:
+    """Google Places searchText must send NY bounds and reject India/MI/AL results."""
+    outbound_guard.reset_all_guards()
+    _app, client, _settings, _factory = _make_dev_app_and_client(tmp_path, practice_engine)
+
+    # Verify parse_place_item extracts country='IN' & 'US'
+    in_parsed = google_maps.parse_place_item(
+        {
+            "id": "in-chd-1",
+            "displayName": {"text": "Sector 19 Maternity Clinic"},
+            "formattedAddress": "House No.5, Sector 19-A, Chandigarh, 160019, India",
+            "addressComponents": [
+                {"types": ["locality"], "longText": "Chandigarh"},
+                {"types": ["administrative_area_level_1"], "shortText": "CH"},
+                {"types": ["country"], "shortText": "IN"},
+            ],
+            "nationalPhoneNumber": "098761 30286",
+        }
+    )
+    assert in_parsed.country == "IN"
+
+    captured_payloads: list[dict] = []
+
+    async def _mock_gmaps_post(_client, method, url, **kwargs):
+        if "json" in kwargs:
+            captured_payloads.append(kwargs["json"])
+        return httpx.Response(
+            200,
+            json={
+                "places": [
+                    {
+                        "id": "in-chd-1",
+                        "displayName": {"text": "Chandigarh OB/GYN Care"},
+                        "formattedAddress": "House No.5, Sector 19-A, Chandigarh, 160019, India",
+                        "addressComponents": [
+                            {"types": ["locality"], "longText": "Chandigarh"},
+                            {"types": ["administrative_area_level_1"], "shortText": "CH"},
+                            {"types": ["country"], "shortText": "IN"},
+                        ],
+                        "nationalPhoneNumber": "098761 30286",
+                    },
+                    {
+                        "id": "us-mi-1",
+                        "displayName": {"text": "Clinton Township Women Clinic"},
+                        "formattedAddress": "44200 Garfield Rd, Clinton Township, MI 48038, USA",
+                        "addressComponents": [
+                            {"types": ["locality"], "longText": "Clinton Township"},
+                            {"types": ["administrative_area_level_1"], "shortText": "MI"},
+                            {"types": ["country"], "shortText": "US"},
+                        ],
+                        "nationalPhoneNumber": "(586) 412-5117",
+                    },
+                    {
+                        "id": "us-ny-1",
+                        "displayName": {"text": "Hudson Heights Women Clinic"},
+                        "formattedAddress": "622 W 168th St Apt 5C, New York, NY 10032, USA",
+                        "addressComponents": [
+                            {"types": ["locality"], "longText": "New York"},
+                            {"types": ["administrative_area_level_1"], "shortText": "NY"},
+                            {"types": ["country"], "shortText": "US"},
+                        ],
+                        "nationalPhoneNumber": "212-305-2500",
+                    },
+                ]
+            },
+            request=httpx.Request(method, url),
+        )
+
+    async def _empty_cms(_params, **_kwargs):
+        return {"result_count": 0, "results": []}
+
+    monkeypatch.setattr("app.services.outbound_guard.guarded_async_request", _mock_gmaps_post)
+    monkeypatch.setattr("app.services.npi.query_cms_registry", _empty_cms)
+    monkeypatch.setattr(
+        "app.services.search_engines.verify_public_profiles",
+        lambda **_kw: asyncio.sleep(0, result=PublicProfileMatches()),
+    )
+
+    with client:
+        resp = client.post(
+            "/api/v1/research/discover",
+            json={
+                "category": "OB/GYN",
+                "country": "US",
+                "state": "NY",
+                "states": ["NY"],
+                "limit": 10,
+                "force_refresh": True,
+                "enable_onsite_scrape": False,
+                "verify_with_search_engines": False,
+                "sources": {"npi": True, "google_maps": True, "websites": False},
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert captured_payloads, "Expected Google Places JSON request payload"
+        rect = (captured_payloads[0].get("locationRestriction") or {}).get("rectangle") or {}
+        assert rect.get("low", {}).get("latitude") == regions.US_STATE_BOUNDS["NY"][0]
+        assert rect.get("high", {}).get("longitude") == regions.US_STATE_BOUNDS["NY"][3]
+
+        items = body["items"]
+        assert len(items) == 1, (
+            f"Expected only NY clinic, got {[(i['facility_name'], i['state']) for i in items]}"
+        )
+        assert items[0]["state"] == "NY"
+        assert "Hudson Heights" in items[0]["facility_name"]
+        assert any("out-of-region" in w for w in body["warnings"])
+
+
+def test_diag_phone_no_false_verified_direct_for_maps_website_only() -> None:
+    """Google Maps + Website match alone without solo NPI or direct cue is not verified_direct."""
+    cls = lead_qualifier.classify_phone_intelligence(
+        "098761 30286",
+        website_text="Sector 19 Maternity Clinic Chandigarh. Call us for appointments.",
+        users_count=1,
+        onsite_phone_matched=True,
+        sources_corroborated=2,
+        is_solo_npi=False,
+    )
+    assert cls.phone_type == "likely_direct"
+    assert cls.phone_type != "verified_direct"
+
+    solo_verified = lead_qualifier.classify_phone_intelligence(
+        "212-305-2500",
+        users_count=1,
+        onsite_phone_matched=True,
+        sources_corroborated=2,
+        is_solo_npi=True,
+    )
+    assert solo_verified.phone_type == "verified_direct"
+
+
+def test_diag_mx_doh_google_fallback_when_cloudflare_timeouts(tmp_path, monkeypatch) -> None:
+    """MX check falls back to dns.google when cloudflare-dns.com hits ConnectTimeout."""
+    outbound_guard.reset_all_guards()
+    cache_db = str(tmp_path / "mx-cache.sqlite")
+    seen_hosts: list[str] = []
+
+    async def _mock_doh(_client, method, url, **_kwargs):
+        seen_hosts.append(url)
+        if "cloudflare-dns.com" in url:
+            raise httpx.ConnectTimeout("timeout reaching cloudflare-dns.com")
+        return httpx.Response(
+            200,
+            json={"Status": 0, "Answer": [{"data": "10 mail.nyclinic.org."}]},
+            request=httpx.Request(method, url),
+        )
+
+    monkeypatch.setattr("app.services.outbound_guard.guarded_async_request", _mock_doh)
+    valid = asyncio.run(
+        onsite_scraper.check_email_mx_valid("intake@nyclinic.org", cache_db_path=cache_db)
+    )
+    assert valid is True
+    assert any("cloudflare-dns.com" in u for u in seen_hosts)
+    assert any("dns.google" in u for u in seen_hosts)
+
+
+def test_diag_cdp_sidecar_endpoint_and_raw_ws_fallback(tmp_path, monkeypatch) -> None:
+    """browser_inspector connects to CDP sidecar even when Playwright is not installed."""
+    outbound_guard.reset_all_guards()
+    connect_host, port, http_base, host_hdr = browser_inspector._resolve_cdp_target(
+        "http://127.0.0.1:9222"
+    )
+    assert connect_host == "127.0.0.1"
+    assert port == 9222
+    assert http_base == "http://127.0.0.1:9222"
+    assert host_hdr == "127.0.0.1:9222"
+
+    monkeypatch.setattr(
+        browser_inspector,
+        "validate_https_destination",
+        lambda _u: ("ex.org", 443, "93.184.216.34"),
+    )
+
+    orig_import = importlib.import_module
+
+    def _no_playwright(name: str, *args, **kwargs):
+        if name == "playwright.async_api":
+            raise ModuleNotFoundError("No module named 'playwright'")
+        return orig_import(name, *args, **kwargs)
+
+    async def _fake_cdp(target_url: str, *, ws_url: str, timeout_sec: int):
+        assert ws_url == "http://browser:9222"
+        return (
+            200,
+            "Hudson Gynecology",
+            "<html><body><h1>Hudson Gynecology</h1>"
+            "<a href='mailto:care@hudsongyn.com'>Email</a></body></html>",
+        )
+
+    async def _fake_mx(*_a, **_kw):
+        return True
+
+    monkeypatch.setattr(importlib, "import_module", _no_playwright)
+    monkeypatch.setattr(browser_inspector, "_fetch_rendered_via_cdp", _fake_cdp)
+    monkeypatch.setattr(onsite_scraper, "check_email_mx_valid", _fake_mx)
+
+    settings = Settings(
+        _env_file=None,
+        standalone_mode=True,
+        discovery_cache_path=str(tmp_path / "cdp-cache.sqlite"),
+        enable_browser_enrichment=True,
+        browser_ws_endpoint="http://browser:9222",
+    )
+    result = asyncio.run(
+        browser_inspector.inspect_site_with_browser("https://hudsongyn.com", settings=settings)
+    )
+    assert result["mode"] == "browser"
+    assert result["reachable"] is True
+    assert result["email"] == "care@hudsongyn.com"

@@ -266,7 +266,6 @@ services:
     profiles: ["browser"]
     restart: unless-stopped
     shm_size: 2gb
-    command: ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"]
     networks:
       - api-egress
       - app-internal

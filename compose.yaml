@@ -38,8 +38,8 @@ services:
       OUTBOUND_MAX_RETRIES: ${OUTBOUND_MAX_RETRIES:-2}
       OUTBOUND_CIRCUIT_FAILURES: ${OUTBOUND_CIRCUIT_FAILURES:-3}
       OUTBOUND_CIRCUIT_COOLDOWN_SEC: ${OUTBOUND_CIRCUIT_COOLDOWN_SEC:-120}
-      ENABLE_BROWSER_ENRICHMENT: ${ENABLE_BROWSER_ENRICHMENT:-false}
-      BROWSER_WS_ENDPOINT: ${BROWSER_WS_ENDPOINT:-}
+      ENABLE_BROWSER_ENRICHMENT: ${ENABLE_BROWSER_ENRICHMENT:-true}
+      BROWSER_WS_ENDPOINT: ${BROWSER_WS_ENDPOINT:-http://browser:9222}
       BROWSER_INSPECT_TIMEOUT_SEC: ${BROWSER_INSPECT_TIMEOUT_SEC:-10}
       GOOGLE_PLACES_DAILY_QUOTA: ${GOOGLE_PLACES_DAILY_QUOTA:-500}
       RDAP_LOOKUP_ENABLED: ${RDAP_LOOKUP_ENABLED:-true}
@@ -92,19 +92,20 @@ services:
         max-file: "2"
 
   browser:
-    # Opt-in headless Chromium CDP sidecar for deep JS site checks on low-RAM hosts:
-    # Run `docker compose --profile browser up -d` and set ENABLE_BROWSER_ENRICHMENT=true,
-    # BROWSER_WS_ENDPOINT=http://browser:9222
+    # Headless Chromium CDP sidecar for deep JS site inspection (started automatically with the stack):
     image: chromedp/headless-shell:latest
-    profiles: ["browser"]
     restart: unless-stopped
     shm_size: 2gb
-    command: ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"]
     networks:
       - leadx-net
     mem_limit: ${BROWSER_MEMORY_LIMIT:-1536m}
     security_opt:
       - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 networks:
   leadx-net:

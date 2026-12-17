@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 
 from app.services import outbound_guard
+from app.services import regions as region_service
 from app.services.secrets_vault import sanitize_error_message
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,7 @@ class GooglePlaceRecord:
     formatted_address: str | None = None
     city: str | None = None
     state: str | None = None
+    country: str | None = None
     postal_code: str | None = None
     phone: str | None = None
     website_url: str | None = None
@@ -72,18 +74,26 @@ def parse_place_item(item: dict[str, Any]) -> GooglePlaceRecord:
         _extract_address_component(components, "sublocality", short=False)
     )
     state = _extract_address_component(components, "administrative_area_level_1", short=True)
+    raw_country = _extract_address_component(components, "country", short=True)
+    formatted_addr = item.get("formattedAddress")
+    phone = item.get("nationalPhoneNumber") or item.get("internationalPhoneNumber")
+    country = region_service.normalize_country_code(raw_country) or (
+        region_service.infer_country_from_address(formatted_addr, phone=phone)
+    )
+    if not state and formatted_addr and country:
+        state = region_service.extract_state_code_from_address(country, formatted_addr)
     postal_code = _extract_address_component(components, "postal_code", short=True)
 
-    phone = item.get("nationalPhoneNumber") or item.get("internationalPhoneNumber")
     rating_val = item.get("rating")
     reviews_val = item.get("userRatingCount")
 
     return GooglePlaceRecord(
         place_id=str(item.get("id", "")),
         name=str(name or "Healthcare Facility").strip(),
-        formatted_address=item.get("formattedAddress"),
+        formatted_address=formatted_addr,
         city=city,
         state=state,
+        country=country or None,
         postal_code=postal_code,
         phone=phone,
         website_url=item.get("websiteUri"),
@@ -99,6 +109,7 @@ async def search_google_places(
     *,
     api_key: str | None,
     region_code: str | None = None,
+    location_rectangle: tuple[float, float, float, float] | None = None,
     max_results: int = 10,
     client: httpx.AsyncClient | None = None,
     timeout: float = 6.0,
@@ -124,6 +135,14 @@ async def search_google_places(
         body["regionCode"] = "GB" if region_code.upper() == "UK" else region_code.upper()
     elif region_code and region_code.upper() == "US":
         body["regionCode"] = "US"
+    if location_rectangle is not None:
+        low_lat, low_lng, high_lat, high_lng = location_rectangle
+        body["locationRestriction"] = {
+            "rectangle": {
+                "low": {"latitude": low_lat, "longitude": low_lng},
+                "high": {"latitude": high_lat, "longitude": high_lng},
+            }
+        }
 
     should_close = False
     http_client = client

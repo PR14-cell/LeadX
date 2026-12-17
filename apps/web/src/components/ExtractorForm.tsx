@@ -1061,7 +1061,11 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
                     className="font-medium text-zinc-800 hover:underline inline-flex items-center gap-1"
                   >
                     {isAllStatesSelected && <Check className="h-3 w-3 text-zinc-900" />}
-                    <span>{isAllStatesSelected ? "Unselect all" : "Select All"}</span>
+                    <span>
+                      {isAllStatesSelected
+                        ? `All ${countryMeta.regionLabel.toLowerCase()}s active (click one below)`
+                        : "Select All"}
+                    </span>
                   </button>
                   <button
                     type="button"
@@ -1077,29 +1081,40 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
 
                 <div className="max-h-52 overflow-y-auto space-y-0.5">
                   {filteredRegions.map((st) => {
-                    const checked = isAllStatesSelected || selectedStates.includes(st.code);
+                    const checked = !selectedStates.includes("ALL") && selectedStates.includes(st.code);
                     return (
                       <label
                         key={st.code}
-                        className="flex items-center space-x-2 px-1.5 py-1 rounded text-xs text-zinc-800 hover:bg-zinc-50 cursor-pointer"
+                        className="flex items-center justify-between space-x-2 px-1.5 py-1 rounded text-xs text-zinc-800 hover:bg-zinc-50 cursor-pointer group"
                       >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => {
-                            if (isAllStatesSelected) {
-                              setSelectedStates(
-                                selectableRegions
-                                  .map((r) => r.code)
-                                  .filter((code) => code !== st.code)
-                              );
-                            } else {
-                              toggleStateCode(st.code);
-                            }
-                          }}
-                          className="rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900"
-                        />
-                        <span>{st.name}</span>
+                        <span className="flex items-center space-x-2 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => {
+                              if (selectedStates.includes("ALL")) {
+                                setSelectedStates([st.code]);
+                              } else {
+                                toggleStateCode(st.code);
+                              }
+                            }}
+                            className="rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900"
+                          />
+                          <span className="truncate">{st.name}</span>
+                        </span>
+                        {!selectedStates.includes("ALL") && selectedStates.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setSelectedStates([st.code]);
+                            }}
+                            className="opacity-0 group-hover:opacity-100 text-[10px] font-medium text-zinc-500 hover:text-zinc-900 px-1"
+                          >
+                            Only
+                          </button>
+                        )}
                       </label>
                     );
                   })}

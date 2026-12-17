@@ -497,6 +497,42 @@ def _apply_outbound_policy(settings: Settings) -> outbound_guard.HostGuardPolicy
     return policy
 
 
+def _place_matches_geography(
+    place: gmaps_service.GooglePlaceRecord,
+    country_code: str,
+    effective_states: list[str],
+) -> bool:
+    """Reject Google Places results from other countries or unrequested states."""
+    cc = region_service.normalize_country_code(country_code or "US")
+    if not cc or cc == "ALL":
+        return True
+
+    place_cc = region_service.normalize_country_code(getattr(place, "country", None))
+    inferred_cc = region_service.infer_country_from_address(
+        place.formatted_address, phone=place.phone
+    )
+    resolved_cc = place_cc or inferred_cc
+    if resolved_cc and resolved_cc != cc:
+        return False
+
+    valid_regions = region_service.REGIONS_BY_COUNTRY.get(cc)
+    if valid_regions and place.state and not place_cc:
+        st_up = place.state.strip().upper()
+        valid_names = {v.upper() for v in valid_regions.values()}
+        if st_up not in valid_regions and st_up not in valid_names:
+            return False
+
+    if "ALL" not in effective_states:
+        if not region_service.state_matches_requested(
+            cc,
+            place.state,
+            effective_states,
+            formatted_address=place.formatted_address,
+        ):
+            return False
+    return True
+
+
 async def discover_all_sources(
     request: AllSourceDiscoveryRequest,
     settings: Settings,
@@ -521,7 +557,7 @@ async def discover_all_sources(
         else f"{effective_categories[0]} (+{len(effective_categories) - 1})"
     )
 
-    country_code = (request.country or "US").strip().upper()
+    country_code = region_service.normalize_country_code(request.country or "US") or "US"
     effective_states = list(
         dict.fromkeys(
             s.strip().upper() for s in (request.states or [request.state]) if s and s.strip()
@@ -733,6 +769,7 @@ async def discover_all_sources(
     care_compare_counts: dict[str, int] = {}
     cms_lookup_errors = 0
     gmaps_lookup_errors = 0
+    gmaps_filtered_out = 0
     gmaps_error_messages: list[str] = []
     rdap_observations: list[bool] = []
     search_observations: list[tuple[str, bool]] = []
@@ -775,10 +812,13 @@ async def discover_all_sources(
                     gmaps_q = " ".join(p for p in q_parts if p)
                     gmaps_max = effective_limit if len(query_combos) == 1 else per_target_limit
 
+                    loc_rect = region_service.resolve_location_bounds(country_code, q_state)
+
                     async def _fetch_gmaps_target(
                         query_text: str = gmaps_q,
                         max_res: int = gmaps_max,
                         page_cap: int | None = pages_allowed,
+                        rect: tuple[float, float, float, float] | None = loc_rect,
                     ) -> list[gmaps_service.GooglePlaceRecord]:
                         nonlocal gmaps_lookup_errors
                         local_errors: list[str] = []
@@ -797,6 +837,8 @@ async def discover_all_sources(
                                 sig = inspect.signature(gmaps_service.search_google_places)
                                 if "error_out" in sig.parameters:
                                     gmaps_kwargs["error_out"] = local_errors
+                                if rect is not None and "location_rectangle" in sig.parameters:
+                                    gmaps_kwargs["location_rectangle"] = rect
                             except (TypeError, ValueError):
                                 pass
                             results = await gmaps_service.search_google_places(
@@ -919,7 +961,11 @@ async def discover_all_sources(
         care_compare_counts = await cc_task if cc_task else {}
 
         for sub in gmaps_nested:
-            gmaps_places.extend(sub)
+            for gp in sub:
+                if _place_matches_geography(gp, country_code, effective_states):
+                    gmaps_places.append(gp)
+                else:
+                    gmaps_filtered_out += 1
         for uk_place in uk_cqc_rows:
             gmaps_places.append(uk_place)
 
@@ -1371,7 +1417,7 @@ async def discover_all_sources(
                         state=s_v,
                         country=country_code,
                         cache_db_path=cache_path,
-                        timeout=3.0,
+                        timeout=5.0,
                     )
                     if found:
                         search_observations.append(("Bing Search", True))
@@ -1403,7 +1449,7 @@ async def discover_all_sources(
                         state=None if fq else s_v,
                         country=country_code,
                         cache_db_path=cache_path,
-                        timeout=3.0,
+                        timeout=5.0,
                     )
                     planner_stats["source_calls"] = int(planner_stats["source_calls"]) + 1
                     for v_src in pm.verified_sources or []:
@@ -1454,6 +1500,22 @@ async def discover_all_sources(
         rec_phone = (place.phone if place else None) or (
             addr.get("telephone_number") if addr else None
         )
+
+        if source_mode != "offline_fallback" and country_code != "ALL":
+            cand_cc = (
+                region_service.normalize_country_code(getattr(place, "country", None))
+                if place
+                else ""
+            ) or region_service.infer_country_from_address(full_address, phone=rec_phone)
+            if cand_cc and cand_cc != country_code:
+                continue
+            if "ALL" not in effective_states and not region_service.state_matches_requested(
+                country_code,
+                rec_state,
+                effective_states,
+                formatted_address=full_address,
+            ):
+                continue
 
         if is_area_code:
             phone_digits = re.sub(r"\D", "", rec_phone or "")
@@ -2228,6 +2290,11 @@ async def discover_all_sources(
     final_items = [DiscoveredLeadItem(**d) for d in kept_dicts]
     emails_found = sum(1 for item in final_items if item.email)
     run_warnings = outbound_guard.collect_open_circuit_warnings()
+    if gmaps_filtered_out > 0:
+        run_warnings.append(
+            f"Filtered {gmaps_filtered_out} out-of-region Google Maps result(s) "
+            f"outside {loc_label}."
+        )
     for err_msg in gmaps_error_messages[:3]:
         if err_msg not in run_warnings:
             run_warnings.append(err_msg)

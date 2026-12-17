@@ -307,12 +307,16 @@ def classify_phone_intelligence(
     has_direct_text_cue = any(hint in corpus for hint in _VERIFIED_DIRECT_TEXT_HINTS)
     if not is_chain and (
         has_direct_text_cue
-        or (onsite_phone_matched and sources_corroborated >= 2 and users_count <= 5)
+        or (
+            onsite_phone_matched
+            and users_count <= 5
+            and (is_solo_npi or sources_corroborated >= 3)
+        )
     ):
         return PhoneClassification(
             "verified_direct",
             0.90,
-            "Direct clinic line verified via onsite text or multi-source phone match",
+            "Direct clinic line verified via onsite text or 3-source solo practice match",
         )
 
     if (

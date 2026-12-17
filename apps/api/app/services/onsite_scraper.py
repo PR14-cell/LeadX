@@ -592,7 +592,7 @@ async def check_email_mx_valid(
     email: str | None,
     *,
     cache_db_path: str | None = None,
-    timeout: float = 2.0,
+    timeout: float = 4.5,
 ) -> bool | None:
     """Verify domain has live MX records via DNS-over-HTTPS. Fails open as None offline."""
     if not email or "@" not in email:
@@ -607,27 +607,37 @@ async def check_email_mx_valid(
         if cached is not None and "mx_valid" in cached:
             return cached["mx_valid"]
 
+    doh_endpoints = (
+        ("https://cloudflare-dns.com/dns-query", {"Accept": "application/dns-json"}),
+        ("https://dns.google/resolve", {"Accept": "application/json"}),
+    )
     try:
-        client_timeout = httpx.Timeout(timeout, connect=min(timeout, 2.0))
+        eff_timeout = max(timeout, 4.5)
+        client_timeout = httpx.Timeout(eff_timeout, connect=min(eff_timeout, 4.5))
         async with httpx.AsyncClient(timeout=client_timeout) as client:
-            resp = await outbound_guard.guarded_async_request(
-                client,
-                "GET",
-                "https://cloudflare-dns.com/dns-query",
-                params={"name": domain, "type": "MX"},
-                headers={"Accept": "application/dns-json"},
-            )
-        if resp.status_code != 200:
-            return None
-        data = resp.json()
-        status_code = data.get("Status")
-        answers = data.get("Answer") or []
-        valid = bool(status_code == 0 and len(answers) > 0)
-        if cache_db_path:
-            local_cache.set_cached_onsite(
-                cache_db_path, cache_key, {"mx_valid": valid}, ttl_hours=168
-            )
-        return valid
+            for endpoint_url, endpoint_headers in doh_endpoints:
+                try:
+                    resp = await outbound_guard.guarded_async_request(
+                        client,
+                        "GET",
+                        endpoint_url,
+                        params={"name": domain, "type": "MX"},
+                        headers=endpoint_headers,
+                    )
+                except Exception:
+                    continue
+                if resp.status_code != 200:
+                    continue
+                data = resp.json()
+                status_code = data.get("Status")
+                answers = data.get("Answer") or []
+                valid = bool(status_code == 0 and len(answers) > 0)
+                if cache_db_path:
+                    local_cache.set_cached_onsite(
+                        cache_db_path, cache_key, {"mx_valid": valid}, ttl_hours=168
+                    )
+                return valid
+        return None
     except Exception:
         return None
 
@@ -672,7 +682,7 @@ async def check_domain_age_rdap(
     website_url: str | None,
     *,
     cache_db_path: str | None = None,
-    timeout: float = 2.5,
+    timeout: float = 5.0,
 ) -> tuple[str | None, int | None]:
     """Look up domain registration date via cached RDAP JSON (https://rdap.org/domain/...)."""
     if not website_url:
@@ -702,7 +712,8 @@ async def check_domain_age_rdap(
             return reg_str, age_val if isinstance(age_val, int) and age_val >= 0 else None
 
     try:
-        client_timeout = httpx.Timeout(timeout, connect=min(timeout, 2.0))
+        eff_timeout = max(timeout, 5.0)
+        client_timeout = httpx.Timeout(eff_timeout, connect=min(eff_timeout, 4.5))
         async with httpx.AsyncClient(timeout=client_timeout, follow_redirects=True) as client:
             resp = await outbound_guard.guarded_async_request(
                 client,

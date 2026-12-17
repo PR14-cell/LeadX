@@ -270,7 +270,7 @@ async def find_official_website(
     state: str | None,
     country: str = "US",
     cache_db_path: str | None = None,
-    timeout: float = 4.0,
+    timeout: float = 5.0,
 ) -> str | None:
     """Resolve an official clinic website domain via Bing + DuckDuckGo search."""
     clean_name = (facility_name or "").strip()
@@ -291,7 +291,8 @@ async def find_official_website(
     resolved: str | None = None
     any_http_ok = False
     try:
-        client_timeout = httpx.Timeout(timeout, connect=min(timeout, 2.0))
+        eff_timeout = max(timeout, 5.0)
+        client_timeout = httpx.Timeout(eff_timeout, connect=min(eff_timeout, 4.5))
         async with httpx.AsyncClient(timeout=client_timeout, follow_redirects=True) as client:
             for search_url in (bing_url, ddg_url):
                 try:
@@ -328,7 +329,7 @@ async def verify_public_profiles(
     state: str | None,
     country: str = "US",
     cache_db_path: str | None = None,
-    timeout: float = 3.5,
+    timeout: float = 5.0,
 ) -> PublicProfileMatches:
     """Check Bing & DuckDuckGo indexes for Doximity, Yelp, Healthgrades & social URLs."""
     clean_name = (facility_name or "").strip()
@@ -358,7 +359,8 @@ async def verify_public_profiles(
     combined = PublicProfileMatches()
     any_http_ok = False
     try:
-        client_timeout = httpx.Timeout(timeout, connect=min(timeout, 2.0))
+        eff_timeout = max(timeout, 5.0)
+        client_timeout = httpx.Timeout(eff_timeout, connect=min(eff_timeout, 4.5))
         async with httpx.AsyncClient(timeout=client_timeout, follow_redirects=True) as client:
             for engine_label, search_url in (("Bing", bing_url), ("DuckDuckGo", ddg_url)):
                 try:
