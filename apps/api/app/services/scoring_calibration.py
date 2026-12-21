@@ -232,11 +232,13 @@ def calibrate_scoring_weights(
 ) -> ScoringWeightVersion:
     """Calibrate new reversible ScoringWeightVersion from domain-specific feedback outcomes."""
     current = ensure_active_scoring_version(session)
-    raw_events = session.scalars(select(LeadFeedbackEvent)).all()
-    if len(raw_events) < min_feedback_samples:
-        return current
+    raw_events = session.scalars(
+        select(LeadFeedbackEvent).order_by(
+            LeadFeedbackEvent.created_at.desc(), LeadFeedbackEvent.id.desc()
+        )
+    ).all()
 
-    # Deduplicate identical (subject_id, feedback_type) submissions so spam cannot skew calibration
+    # Keep the latest observation for each subject/type pair deterministically.
     seen_pairs: set[tuple[Any, str]] = set()
     events: list[LeadFeedbackEvent] = []
     for ev in raw_events:
@@ -244,6 +246,8 @@ def calibrate_scoring_weights(
         if pair not in seen_pairs:
             seen_pairs.add(pair)
             events.append(ev)
+    if len(events) < min_feedback_samples:
+        return current
 
     base_weights = _normalize_weights(dict(current.weights or DEFAULT_SCORING_WEIGHTS))
     weights = dict(base_weights)
