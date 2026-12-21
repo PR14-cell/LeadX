@@ -2,7 +2,6 @@ import hashlib
 import hmac
 import logging
 import os
-import secrets
 import threading
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -26,8 +25,6 @@ _ITERATIONS = 600_000
 _SALT_BYTES = 16
 
 _bearer_scheme = HTTPBearer(auto_error=False)
-_EPHEMERAL_PROD_JWT_SECRET = secrets.token_urlsafe(48)
-_PROD_JWT_WARNED = False
 
 
 def hash_password(password: str) -> str:
@@ -111,19 +108,13 @@ def _load_or_create_standalone_jwt_secret(settings: Settings) -> str:
 
 
 def get_jwt_secret(settings: Settings) -> str:
-    """Return configured JWT secret, durable standalone key, or CSPRNG production fallback."""
-    global _PROD_JWT_WARNED
+    """Return configured JWT secret or the durable standalone key."""
     if settings.jwt_secret:
         return settings.jwt_secret.get_secret_value()
     if settings.standalone_mode:
         return _load_or_create_standalone_jwt_secret(settings)
     if settings.app_environment == "production":
-        if not _PROD_JWT_WARNED:
-            logger.warning(
-                "JWT_SECRET not configured in production; using ephemeral process secret."
-            )
-            _PROD_JWT_WARNED = True
-        return _EPHEMERAL_PROD_JWT_SECRET
+        raise RuntimeError("JWT_SECRET must be configured in production unless standalone mode is enabled.")
     return "development-secure-jwt-signing-secret-key-32-chars-minimum"
 
 
