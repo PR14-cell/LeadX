@@ -108,3 +108,26 @@ def test_cors_origins_accepts_json_wildcard_and_empty_env(
 
     monkeypatch.setenv("CORS_ORIGINS", "")
     assert Settings(_env_file=None).cors_origins == ["http://localhost:3000"]
+
+
+def test_fullstack_production_requires_explicit_jwt_secret() -> None:
+    with pytest.raises(ValidationError, match="JWT_SECRET is required"):
+        Settings(
+            app_environment="production",
+            standalone_mode=False,
+            database_url="postgresql+psycopg://healthcare_runtime:test@localhost:5432/leads",
+            redis_url="redis://:test@localhost:6379/0",
+            cors_origins=["https://leadx.example.com"],
+        )
+
+
+def test_fullstack_production_accepts_explicit_jwt_secret() -> None:
+    settings = Settings(
+        app_environment="production",
+        standalone_mode=False,
+        jwt_secret="x" * 48,
+        database_url="postgresql+psycopg://healthcare_runtime:test@localhost:5432/leads",
+        redis_url="redis://:test@localhost:6379/0",
+        cors_origins=["https://leadx.example.com"],
+    )
+    assert settings.jwt_secret is not None
