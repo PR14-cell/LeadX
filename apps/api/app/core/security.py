@@ -1,6 +1,5 @@
 import hashlib
 import hmac
-import logging
 import os
 import threading
 import uuid
@@ -16,8 +15,6 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings, get_settings
 from app.db.session import get_db_session
 from app.models.security import User
-
-logger = logging.getLogger(__name__)
 
 # Standard PBKDF2 parameters recommended by OWASP
 _HASH_ALGORITHM = "sha256"
