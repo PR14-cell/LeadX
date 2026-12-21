@@ -2003,3 +2003,28 @@ def test_diag_batch3_exports_local_cache_job_runner_and_config(
     monkeypatch.setenv("STANDALONE_MODE", "true")
     cfg = Settings(_env_file=None, standalone_mode=False)
     assert cfg.standalone_mode is False
+
+
+def test_scoring_calibration_minimum_uses_deduplicated_feedback(practice_engine) -> None:
+    """Repeated same-subject feedback must not satisfy the calibration sample floor."""
+    with Session(practice_engine) as session:
+        practice = Practice(
+            practice_name="Duplicate Feedback Clinic",
+            normalized_name="duplicate feedback clinic",
+            first_discovered_at=datetime.now(UTC),
+        )
+        session.add(practice)
+        session.flush()
+        subject = intelligence.get_or_create_practice_subject(session, practice.id)
+        current = scoring_calibration.ensure_active_scoring_version(session)
+        for _ in range(5):
+            session.add(
+                LeadFeedbackEvent(subject_id=subject.id, feedback_type="wrong_practice")
+            )
+        session.flush()
+
+        calibrated = scoring_calibration.calibrate_scoring_weights(
+            session, min_feedback_samples=5
+        )
+        assert calibrated.id == current.id
+        assert calibrated.evaluation_metrics == {}
