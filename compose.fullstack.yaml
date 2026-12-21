@@ -114,6 +114,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-healthcare_app}
       POSTGRES_APP_USER: ${POSTGRES_APP_USER:-healthcare_runtime}
       APP_ENV: ${APP_ENV:-production}
+      JWT_SECRET: ${JWT_SECRET:-}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
       DISCOVERY_CACHE_PATH: ${DISCOVERY_CACHE_PATH:-/data/discovery_cache.sqlite}
