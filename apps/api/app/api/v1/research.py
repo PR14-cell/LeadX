@@ -595,7 +595,13 @@ def update_private_secrets(
     settings: Annotated[Settings, Depends(get_settings)],
     current_user: Annotated[User, Depends(require_permissions("secrets:write"))],
 ) -> SecretsStatusResponse:
-    current = secrets_vault.load_vault(settings)
+    try:
+        current = secrets_vault.load_vault(settings, raise_on_error=True)
+    except secrets_vault.VaultError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
 
     if payload.clear_cms_npi:
         current.cms_npi_enabled = False

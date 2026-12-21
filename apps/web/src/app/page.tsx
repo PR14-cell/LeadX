@@ -23,6 +23,7 @@ import {
   fetchAuthStatus,
   fetchCurrentUser,
   logoutUser,
+  setUnauthorizedHandler,
   fetchSavedLeads,
   upsertSavedLeads,
   updateSavedLeadStatus,
@@ -43,6 +44,9 @@ export default function App() {
   const [practices, setPractices] = useState<Practice[]>([]);
   const practicesRef = useRef<Practice[]>([]);
   practicesRef.current = practices;
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const initialSavedLoadRef = useRef<Promise<void> | null>(null);
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const [historyItems, setHistoryItems] = useState<SearchHistoryItem[]>([]);
   const [selectedPractice, setSelectedPractice] = useState<Practice | null>(null);
   const [warmingCache, setWarmingCache] = useState(false);
@@ -57,9 +61,13 @@ export default function App() {
   const [authBannerError, setAuthBannerError] = useState<string | null>(null);
 
   const showToast = (msg: string) => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
     setToastMessage(msg);
-    setTimeout(() => {
+    toastTimerRef.current = setTimeout(() => {
       setToastMessage(null);
+      toastTimerRef.current = null;
     }, 3500);
   };
 
@@ -75,9 +83,15 @@ export default function App() {
   };
 
   const loadWorkspaceData = () => {
-    fetchSavedLeads()
-      .then((saved) => setPractices(saved))
-      .catch(() => {});
+    const savedPromise = fetchSavedLeads()
+      .then((saved) => {
+        practicesRef.current = saved;
+        setPractices(saved);
+      })
+      .catch(() => {
+        // Keep ref intact on transient fetch errors
+      });
+    initialSavedLoadRef.current = savedPromise;
     fetchIntegrationsStatus()
       .then(setIntegrationsStatus)
       .catch(() => {});
@@ -104,7 +118,19 @@ export default function App() {
   };
 
   useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setCurrentUser(null);
+      setSelectedPractice(null);
+      setToastMessage("Session expired — please sign in again.");
+      fetchAuthStatus().then(setAuthStatus).catch(() => {});
+    });
     bootstrapSession();
+    return () => {
+      setUnauthorizedHandler(null);
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+      }
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -128,35 +154,67 @@ export default function App() {
     fetchAuthStatus().then(setAuthStatus).catch(() => {});
   };
 
-  const mergeIntoSavedLeads = async (incoming: Practice[]) => {
-    const combined = [...incoming, ...practicesRef.current];
-    const seen = new Set<string>();
-    const nextOut: Practice[] = [];
-    for (const p of combined) {
-      const key = `${(p.facility_name || p.name).toLowerCase()}|${(p.primary_phone || "").replace(/\D/g, "").slice(-10)}|${p.npi || ""}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        nextOut.push(p);
+  const mergeIntoSavedLeads = (incoming: Practice[]) => {
+    const run = async () => {
+      if (initialSavedLoadRef.current) {
+        await initialSavedLoadRef.current;
       }
-    }
-    practicesRef.current = nextOut;
-    setPractices(nextOut);
-    await upsertSavedLeads(nextOut, true).catch((err) => {
-      showToast(err instanceof Error ? err.message : "Could not save leads to server");
-    });
+      const existingByKey = new Map<string, Practice>();
+      const makeKey = (p: Practice) =>
+        `${(p.facility_name || p.name).toLowerCase()}|${(p.primary_phone || "").replace(/\D/g, "").slice(-10)}|${p.npi || ""}`;
+      for (const prev of practicesRef.current) {
+        existingByKey.set(makeKey(prev), prev);
+      }
+      const mergedIncoming: Practice[] = [];
+      const seen = new Set<string>();
+      const nextOut: Practice[] = [];
+      for (const item of incoming) {
+        const key = makeKey(item);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const existing = existingByKey.get(key);
+        const preservedStatus =
+          existing?.outreach_status && existing.outreach_status !== "new"
+            ? existing.outreach_status
+            : item.outreach_status || existing?.outreach_status || "new";
+        const merged = existing
+          ? { ...existing, ...item, id: existing.id, outreach_status: preservedStatus }
+          : { ...item, outreach_status: preservedStatus };
+        mergedIncoming.push(merged);
+        nextOut.push(merged);
+      }
+      for (const prev of practicesRef.current) {
+        const key = makeKey(prev);
+        if (!seen.has(key)) {
+          seen.add(key);
+          nextOut.push(prev);
+        }
+      }
+      practicesRef.current = nextOut;
+      setPractices(nextOut);
+      if (mergedIncoming.length > 0) {
+        await upsertSavedLeads(mergedIncoming, false).catch((err) => {
+          showToast(err instanceof Error ? err.message : "Could not save leads to server");
+        });
+      }
+    };
+    saveQueueRef.current = saveQueueRef.current.then(run, run);
+    return saveQueueRef.current;
   };
 
   const handleExtractionComplete = (result: DiscoveryResult) => {
-    mergeIntoSavedLeads(result.items);
+    void mergeIntoSavedLeads(result.items);
     refreshHistory();
     const cacheNote = result.from_cache ? " (from cache)" : "";
     showToast(`Loaded ${result.items.length} leads${cacheNote}`);
   };
 
   const handleScoreUpdated = (updatedPractice: Practice) => {
-    setPractices((prev) =>
-      prev.map((p) => (p.id === updatedPractice.id ? { ...p, ...updatedPractice } : p))
+    const next = practicesRef.current.map((p) =>
+      p.id === updatedPractice.id ? { ...p, ...updatedPractice } : p
     );
+    practicesRef.current = next;
+    setPractices(next);
     if (selectedPractice && selectedPractice.id === updatedPractice.id) {
       setSelectedPractice(updatedPractice);
     }
@@ -165,9 +223,11 @@ export default function App() {
   };
 
   const handleUpdateOutreachStatus = (id: string, status: Practice["outreach_status"]) => {
-    setPractices((prev) =>
-      prev.map((p) => (p.id === id ? { ...p, outreach_status: status } : p))
+    const next = practicesRef.current.map((p) =>
+      p.id === id ? { ...p, outreach_status: status } : p
     );
+    practicesRef.current = next;
+    setPractices(next);
     updateSavedLeadStatus(id, status).catch((err) => {
       showToast(err instanceof Error ? err.message : "Could not update lead status");
     });
@@ -175,7 +235,8 @@ export default function App() {
 
   const handleDeduplicate = async () => {
     try {
-      const res = await deduplicateLeadsDoubleCheck(practices);
+      const res = await deduplicateLeadsDoubleCheck(practicesRef.current);
+      practicesRef.current = res.items;
       setPractices(res.items);
       await upsertSavedLeads(res.items, true);
       if (res.duplicates_removed > 0) {
@@ -204,11 +265,11 @@ export default function App() {
   const handleLoadHistoryRun = async (runId: string) => {
     try {
       const result = await loadHistoryRun(runId);
-      mergeIntoSavedLeads(result.items);
+      await mergeIntoSavedLeads(result.items);
       setCurrentTab("leads");
       showToast(`Loaded ${result.items.length} saved leads from history`);
-    } catch {
-      alert("Could not load saved history entry.");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not load saved history entry.");
     }
   };
 
@@ -238,8 +299,8 @@ export default function App() {
         limit: Math.max(item.total_count, 10),
         force_refresh: true,
         sources: {
-          npi: item.country === "US" || item.country === "ALL",
-          google_maps: true,
+          npi: (item.country === "US" || item.country === "ALL") && cmsNpiActive,
+          google_maps: googleMapsActive,
           websites: true,
           search_engines: true,
           social_media: true,
@@ -248,11 +309,11 @@ export default function App() {
         },
         api_overrides: apiOverrides,
       });
-      mergeIntoSavedLeads(fresh.items);
+      await mergeIntoSavedLeads(fresh.items);
       refreshHistory();
       showToast(`Revalidated ${fresh.items.length} fresh leads`);
-    } catch {
-      alert("Revalidation failed.");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Revalidation failed.");
     }
   };
 
@@ -384,7 +445,7 @@ export default function App() {
               </button>
             </div>
           )}
-          {currentTab === "extractor" && (
+          <div className={currentTab === "extractor" ? "" : "hidden"}>
             <ExtractorForm
               onExtractionComplete={handleExtractionComplete}
               onViewGrid={() => setCurrentTab("leads")}
@@ -395,7 +456,7 @@ export default function App() {
               onOpenConnections={() => setIsConnectionsOpen(true)}
               isAuthenticated={Boolean(currentUser)}
             />
-          )}
+          </div>
 
           {currentTab === "leads" && (
             <SpreadsheetDataGrid

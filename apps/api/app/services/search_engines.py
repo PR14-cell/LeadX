@@ -45,6 +45,13 @@ _AGGREGATOR_HOSTS = {
     "bing.com",
     "duckduckgo.com",
     "microsoft.com",
+    "gstatic.com",
+    "googleapis.com",
+    "googleusercontent.com",
+    "cloudfront.net",
+    "w3.org",
+    "schema.org",
+    "cloudflare.com",
 }
 
 _LINK_TAG_RE = re.compile(
@@ -110,8 +117,8 @@ def _facility_core_tokens(facility_name: str) -> list[str]:
 
 
 def _unwrap_search_href(raw_href: str) -> str:
-    href = raw_href.strip()
-    if "uddg=" in href:
+    href = html_lib.unescape(raw_href).strip()
+    if "duckduckgo.com" in href and "uddg=" in href:
         qs = parse_qs(urlsplit(href).query)
         if qs.get("uddg"):
             href = unquote(qs["uddg"][0])
@@ -148,13 +155,16 @@ def _is_relevant_first_party_url(candidate_url: str, facility_name: str) -> bool
     if not name_tokens:
         return True
     compact_host = re.sub(r"[^a-z0-9]", "", host)
-    return any(tok in compact_host or tok[:4] in compact_host for tok in name_tokens[:4])
+    return any(
+        tok in compact_host or (len(tok) >= 5 and tok[:4] in compact_host)
+        for tok in name_tokens[:4]
+    )
 
 
 def extract_candidate_website_from_html(html: str, facility_name: str) -> str | None:
     """Extract highest-relevance first-party clinic URL from Bing or DuckDuckGo HTML."""
     candidates: list[str] = []
-    for raw_href in _DDG_LINK_RE.findall(html):
+    for raw_href, _anchor in _LINK_TAG_RE.findall(html):
         href = _unwrap_search_href(raw_href)
         if not href.startswith(("http://", "https://")):
             continue
@@ -218,27 +228,37 @@ def extract_directory_profiles_from_html(
             ):
                 matches.linkedin_url = clean_url
                 matches.verified_sources.append(f"{engine_label} -> LinkedIn")
+                if anchor_text:
+                    snippet_bits.append(f"LinkedIn: {anchor_text[:120]}")
         elif host == "facebook.com" or host.endswith(".facebook.com"):
             if not matches.facebook_url and "/sharer" not in href.lower():
                 matches.facebook_url = clean_url
                 matches.verified_sources.append(f"{engine_label} -> Facebook")
+                if anchor_text:
+                    snippet_bits.append(f"Facebook: {anchor_text[:120]}")
         elif host == "instagram.com" or host.endswith(".instagram.com"):
             if not matches.instagram_url:
                 matches.instagram_url = clean_url
                 matches.verified_sources.append(f"{engine_label} -> Instagram")
+                if anchor_text:
+                    snippet_bits.append(f"Instagram: {anchor_text[:120]}")
 
     matches.verified_sources = list(dict.fromkeys(matches.verified_sources))
     matches.snippets_summary = "; ".join(snippet_bits[:3])
 
     activity: list[str] = []
-    lower_html = html.lower()
+    lower_snippets = " ".join(snippet_bits).lower()
     if any(
-        k in lower_html for k in ("now hiring", "hiring biller", "hiring coder", "join our team")
+        k in lower_snippets
+        for k in ("now hiring", "hiring biller", "hiring coder", "join our team")
     ):
         activity.append("Public hiring activity mentioned")
-    if any(k in lower_html for k in ("now open", "grand opening", "new location", "new office")):
+    if any(
+        k in lower_snippets
+        for k in ("now open", "grand opening", "new location", "new office")
+    ):
         activity.append("New opening or location expansion snippet")
-    if any(k in lower_html for k in ("welcomes dr", "joined the practice", "new physician")):
+    if any(k in lower_snippets for k in ("welcomes dr", "joined the practice", "new physician")):
         activity.append("New physician onboarding announcement")
     matches.activity_signals = activity
     return matches
@@ -291,7 +311,7 @@ async def find_official_website(
     resolved: str | None = None
     any_http_ok = False
     try:
-        eff_timeout = max(timeout, 5.0)
+        eff_timeout = max(timeout, 0.5)
         client_timeout = httpx.Timeout(eff_timeout, connect=min(eff_timeout, 4.5))
         async with httpx.AsyncClient(timeout=client_timeout, follow_redirects=True) as client:
             for search_url in (bing_url, ddg_url):
@@ -359,7 +379,7 @@ async def verify_public_profiles(
     combined = PublicProfileMatches()
     any_http_ok = False
     try:
-        eff_timeout = max(timeout, 5.0)
+        eff_timeout = max(timeout, 0.5)
         client_timeout = httpx.Timeout(eff_timeout, connect=min(eff_timeout, 4.5))
         async with httpx.AsyncClient(timeout=client_timeout, follow_redirects=True) as client:
             for engine_label, search_url in (("Bing", bing_url), ("DuckDuckGo", ddg_url)):

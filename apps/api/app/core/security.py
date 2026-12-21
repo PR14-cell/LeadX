@@ -3,6 +3,7 @@ import hmac
 import logging
 import os
 import secrets
+import threading
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -53,20 +54,60 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
         return False
 
 
+_JWT_LOCK = threading.Lock()
+_JWT_SECRET_CACHE: dict[str, tuple[int, int, str]] = {}
+
+
 def _load_or_create_standalone_jwt_secret(settings: Settings) -> str:
     secret_path = Path(settings.discovery_cache_path).parent / ".jwt.secret"
-    secret_path.parent.mkdir(parents=True, exist_ok=True)
-    if secret_path.exists():
-        existing = secret_path.read_text(encoding="utf-8").strip()
-        if len(existing) >= 32:
-            return existing
-    generated = secrets.token_urlsafe(48)
-    secret_path.write_text(generated, encoding="utf-8")
+    cache_key = str(secret_path)
     try:
-        os.chmod(secret_path, 0o600)
+        if secret_path.exists():
+            st = secret_path.stat()
+            with _JWT_LOCK:
+                cached = _JWT_SECRET_CACHE.get(cache_key)
+                if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                    return cached[2]
+            existing = secret_path.read_text(encoding="utf-8").strip()
+            if len(existing) >= 32:
+                with _JWT_LOCK:
+                    _JWT_SECRET_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, existing)
+                return existing
     except OSError:
         pass
-    return generated
+    secret_path.parent.mkdir(parents=True, exist_ok=True)
+    with _JWT_LOCK:
+        if secret_path.exists():
+            existing = secret_path.read_text(encoding="utf-8").strip()
+            if len(existing) >= 32:
+                st = secret_path.stat()
+                _JWT_SECRET_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, existing)
+                return existing
+        generated = secrets.token_urlsafe(48)
+        tmp_path = secret_path.with_name(f".jwt.{secrets.token_hex(6)}.tmp")
+        fd = os.open(str(tmp_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(generated)
+                handle.flush()
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(str(tmp_path), str(secret_path))
+            try:
+                os.chmod(secret_path, 0o600)
+            except OSError:
+                pass
+        except BaseException:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        st_new = secret_path.stat()
+        _JWT_SECRET_CACHE[cache_key] = (st_new.st_mtime_ns, st_new.st_size, generated)
+        return generated
 
 
 def get_jwt_secret(settings: Settings) -> str:

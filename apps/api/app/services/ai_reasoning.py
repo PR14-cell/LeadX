@@ -193,7 +193,11 @@ def heuristic_cross_reference(
 
     if payload.state:
         state_code = payload.state.strip().upper()
-        if payload.npi_official_address and state_code not in payload.npi_official_address.upper():
+        addr_up = (payload.npi_official_address or "").upper()
+        state_present = bool(
+            addr_up and re.search(rf"(?:^|[\s,]){re.escape(state_code)}(?:$|[\s,\d])", addr_up)
+        )
+        if payload.npi_official_address and not state_present:
             confidence -= 20.0
             discrepancies.append(
                 DiscrepancyItem(
@@ -227,7 +231,10 @@ def heuristic_cross_reference(
     }
 
     for ehr_name, patterns in ehr_signatures.items():
-        if any(pat in text_corpus for pat in patterns):
+        if any(
+            re.search(rf"(?<![a-z0-9]){re.escape(pat)}(?![a-z0-9])", text_corpus)
+            for pat in patterns
+        ):
             if ehr_name not in detected_ehr:
                 detected_ehr.append(ehr_name)
 
@@ -310,6 +317,8 @@ def verify_gemini_key(api_key: str, model_name: str = "gemini-2.5-flash") -> tup
         return False, "No Gemini API key provided."
 
     model = (model_name or "gemini-2.5-flash").strip()
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", model):
+        return False, "Invalid Gemini model name."
     url = f"{GEMINI_API_BASE}/{model}:generateContent"
     headers = {"Content-Type": "application/json", "x-goog-api-key": clean_key}
     body: dict[str, Any] = {
@@ -375,7 +384,10 @@ def cross_reference_with_gemini(
     model_name: str = "gemini-2.5-flash",
 ) -> AICrossReferenceResponse:
     """Perform cross-referencing and clinical reasoning using Google Gemini API."""
-    url = f"{GEMINI_API_BASE}/{model_name}:generateContent"
+    clean_model = (model_name or "gemini-2.5-flash").strip()
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", clean_model):
+        return heuristic_cross_reference(payload, model_tag="Gemini-InvalidModel")
+    url = f"{GEMINI_API_BASE}/{clean_model}:generateContent"
     headers = {"Content-Type": "application/json", "x-goog-api-key": api_key.strip()}
     request_body: dict[str, Any] = {
         "system_instruction": {"parts": [{"text": _SYSTEM_INSTRUCTION}]},
@@ -410,11 +422,13 @@ def cross_reference_with_gemini(
             usage = data.get("usageMetadata", {}) if isinstance(data, dict) else {}
             if isinstance(usage, dict):
                 p_tok = int(usage.get("promptTokenCount") or 0)
-                c_tok = int(usage.get("candidatesTokenCount") or 0)
+                c_tok = int(usage.get("candidatesTokenCount") or 0) + int(
+                    usage.get("thoughtsTokenCount") or 0
+                )
                 res.prompt_tokens = p_tok
                 res.completion_tokens = c_tok
                 res.estimated_cost_usd = adaptive_planner.estimate_token_cost_usd(
-                    model_name, p_tok, c_tok
+                    clean_model, p_tok, c_tok
                 )
             res.latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
             return res
@@ -455,12 +469,17 @@ def cross_reference_with_openai(
             resp = outbound_guard.guarded_sync_request(
                 client, "POST", endpoint, headers=headers, json=body
             )
-            # Retry without json_object/temperature if unsupported by model
+            # Retry without json_object/temperature only when model rejects those parameters
             if resp.status_code == 400:
-                fallback_body = {"model": model_name, "messages": messages}
-                resp = outbound_guard.guarded_sync_request(
-                    client, "POST", endpoint, headers=headers, json=fallback_body
-                )
+                err_low = _extract_provider_error(resp, api_key.strip()).lower()
+                if any(
+                    tok in err_low
+                    for tok in ("response_format", "json_object", "temperature", "unsupported")
+                ):
+                    fallback_body = {"model": model_name, "messages": messages}
+                    resp = outbound_guard.guarded_sync_request(
+                        client, "POST", endpoint, headers=headers, json=fallback_body
+                    )
 
             if resp.status_code != 200:
                 logger.warning("OpenAI API returned status %s. Falling back.", resp.status_code)

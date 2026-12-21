@@ -183,12 +183,13 @@ class Settings(BaseSettings):
         if not isinstance(data, dict):
             return data
         updated = dict(data)
-        raw_flag = (
-            updated.get("standalone_mode")
-            or updated.get("STANDALONE_MODE")
-            or os.environ.get("STANDALONE_MODE")
-            or ""
-        )
+        if "standalone_mode" in updated and updated["standalone_mode"] is not None:
+            raw_flag = updated["standalone_mode"]
+            updated["STANDALONE_MODE"] = raw_flag
+        elif "STANDALONE_MODE" in updated and updated["STANDALONE_MODE"] is not None:
+            raw_flag = updated["STANDALONE_MODE"]
+        else:
+            raw_flag = os.environ.get("STANDALONE_MODE") or ""
         is_standalone = str(raw_flag).strip().lower() in {"1", "true", "yes", "on"}
         if is_standalone:
             if not (updated.get("database_url") or updated.get("DATABASE_URL")):

@@ -70,8 +70,10 @@ def parse_place_item(item: dict[str, Any]) -> GooglePlaceRecord:
     if not isinstance(components, list):
         components = []
 
-    city = _extract_address_component(components, "locality", short=False) or (
-        _extract_address_component(components, "sublocality", short=False)
+    city = (
+        _extract_address_component(components, "locality", short=False)
+        or _extract_address_component(components, "postal_town", short=False)
+        or _extract_address_component(components, "sublocality", short=False)
     )
     state = _extract_address_component(components, "administrative_area_level_1", short=True)
     raw_country = _extract_address_component(components, "country", short=True)
@@ -161,15 +163,16 @@ async def search_google_places(
             req_body = dict(body)
             if page_token:
                 req_body["pageToken"] = page_token
-            if on_page_request is not None:
-                on_page_request()
             resp = await outbound_guard.guarded_async_request(
                 http_client,
                 "POST",
                 PLACES_TEXT_SEARCH_URL,
                 headers=headers,
                 json=req_body,
+                timeout=timeout,
             )
+            if on_page_request is not None:
+                on_page_request()
             if resp.status_code != 200:
                 detail = ""
                 try:

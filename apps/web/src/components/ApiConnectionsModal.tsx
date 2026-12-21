@@ -139,21 +139,37 @@ export const ApiConnectionsModal: React.FC<ApiConnectionsModalProps> = ({
         setPlacesDailyQuota(s.outbound_safety.google_places_daily_quota ?? 500);
         setRdapLookupEnabled(s.outbound_safety.rdap_lookup_enabled ?? true);
       }
-    } catch {
-      setErrorBanner("Could not reach backend API to load key status.");
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : "Could not reach backend API to load key status."
+      );
     } finally {
       setLoadingStatus(false);
     }
   };
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      setExportedBundle(null);
+      setRecoveryPassphrase("");
+      setRecoveryBundleInput("");
+      setRecoveryStatus(null);
+      setShowRecovery(false);
+      return;
+    }
     setCmsKeyInput("");
     setGmapsInput("");
     setGeminiInput("");
     setOpenaiInput("");
     setVerifyResults({});
     setErrorBanner(null);
+    setExportedBundle(null);
+    setRecoveryPassphrase("");
+    setRecoveryBundleInput("");
+    setRecoveryStatus(null);
+    setShowRecovery(false);
     loadStatus();
   }, [isOpen]);
 

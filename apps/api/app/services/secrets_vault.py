@@ -18,10 +18,12 @@ import logging
 import os
 import re
 import secrets
+import threading
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import quote
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
@@ -38,6 +40,9 @@ SecretSource = Literal["vault", "env", "none"]
 _VAULT_AAD_V2 = b"leadx-private-vault-v2"
 _RECOVERY_AAD_V2 = b"leadx-vault-recovery-v2"
 _PBKDF2_ITERATIONS = 600_000
+_MAX_RECOVERY_ITERATIONS = 1_500_000
+_VAULT_LOCK = threading.Lock()
+_VAULT_CACHE: dict[str, tuple[int, int, VaultPayload]] = {}
 
 
 class VaultError(RuntimeError):
@@ -103,6 +108,35 @@ def _restrict_permissions(path: Path) -> None:
         os.chmod(path, 0o600)
     except OSError:
         pass
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    """Write sensitive file atomically with restrictive 0o600 permissions before replace."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f".{target.name}.{secrets.token_hex(6)}.tmp")
+    fd = os.open(str(tmp_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+        _restrict_permissions(tmp_path)
+        os.replace(str(tmp_path), str(target))
+        _restrict_permissions(target)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _invalidate_vault_cache(vpath: Path) -> None:
+    with _VAULT_LOCK:
+        _VAULT_CACHE.pop(str(vpath), None)
 
 
 class _DataBlob(ctypes.Structure):
@@ -200,14 +234,14 @@ def _load_or_create_master_key(settings: Settings) -> bytes:
 
     key_path = vault_key_path(settings)
     key_path.parent.mkdir(parents=True, exist_ok=True)
-    if key_path.exists():
-        raw = key_path.read_bytes()
-        if len(raw) >= 32:
-            return raw[:32]
-    key = secrets.token_bytes(32)
-    key_path.write_bytes(key)
-    _restrict_permissions(key_path)
-    return key
+    with _VAULT_LOCK:
+        if key_path.exists():
+            raw = key_path.read_bytes()
+            if len(raw) >= 32:
+                return raw[:32]
+        key = secrets.token_bytes(32)
+        _atomic_write_bytes(key_path, key)
+        return key
 
 
 def _get_existing_master_key(settings: Settings) -> bytes | None:
@@ -348,11 +382,23 @@ def _deserialize_vault(raw_bytes: bytes) -> VaultPayload:
     )
 
 
-def load_vault(settings: Settings) -> VaultPayload:
+def load_vault(settings: Settings, *, raise_on_error: bool = False) -> VaultPayload:
     """Read privately stored API secrets and auto-migrate legacy v1 envelopes to v2."""
     vpath = vault_file_path(settings)
     if not vpath.exists():
+        _invalidate_vault_cache(vpath)
         return VaultPayload()
+    try:
+        st = vpath.stat()
+        cache_key = str(vpath)
+        if not raise_on_error:
+            with _VAULT_LOCK:
+                cached = _VAULT_CACHE.get(cache_key)
+                if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                    return VaultPayload(**cached[2].__dict__)
+    except OSError:
+        pass
+
     try:
         envelope = json.loads(vpath.read_text(encoding="utf-8"))
         version = int(envelope.get("version") or 1)
@@ -381,6 +427,10 @@ def load_vault(settings: Settings) -> VaultPayload:
                 "Failed to decrypt private vault envelope (scheme=%s).",
                 scheme or "unknown",
             )
+            if raise_on_error:
+                raise VaultError(
+                    "Existing private vault could not be decrypted; refusing to overwrite."
+                )
             return VaultPayload()
 
         payload = _deserialize_vault(plaintext)
@@ -390,9 +440,25 @@ def load_vault(settings: Settings) -> VaultPayload:
                 logger.info("Migrated legacy private vault envelope to v2.")
             except Exception as mig_exc:
                 logger.warning("Legacy vault migration skipped (%s).", type(mig_exc).__name__)
+        try:
+            st_after = vpath.stat()
+            with _VAULT_LOCK:
+                _VAULT_CACHE[str(vpath)] = (
+                    st_after.st_mtime_ns,
+                    st_after.st_size,
+                    VaultPayload(**payload.__dict__),
+                )
+        except OSError:
+            pass
         return payload
+    except VaultError:
+        raise
     except Exception as exc:
         logger.warning("Private vault read failed safely (%s).", type(exc).__name__)
+        if raise_on_error:
+            raise VaultError(
+                "Existing private vault is corrupted or unreadable; refusing to overwrite."
+            ) from exc
         return VaultPayload()
 
 
@@ -427,8 +493,8 @@ def save_vault(
             "data": base64.b64encode(encrypted).decode("ascii"),
         }
 
-    vpath.write_text(json.dumps(envelope, indent=2), encoding="utf-8")
-    _restrict_permissions(vpath)
+    _atomic_write_bytes(vpath, json.dumps(envelope, indent=2).encode("utf-8"))
+    _invalidate_vault_cache(vpath)
     return payload
 
 
@@ -480,12 +546,19 @@ def restore_vault_recovery_bundle(
     except Exception as exc:
         raise VaultError("Recovery bundle format is invalid.") from exc
 
-    iterations = int(bundle.get("iterations") or _PBKDF2_ITERATIONS)
+    try:
+        raw_iters = int(bundle.get("iterations") or _PBKDF2_ITERATIONS)
+    except (TypeError, ValueError) as exc:
+        raise VaultError("Recovery bundle iteration count is invalid.") from exc
+    if raw_iters < 100_000 or raw_iters > _MAX_RECOVERY_ITERATIONS:
+        raise VaultError(
+            f"Recovery bundle iterations must be between 100000 and {_MAX_RECOVERY_ITERATIONS}."
+        )
     kdf = PBKDF2HMAC(
         algorithm=hashes.SHA256(),
         length=32,
         salt=salt,
-        iterations=max(100_000, iterations),
+        iterations=raw_iters,
     )
     wrapping_key = kdf.derive(clean_pass.encode("utf-8"))
     master_key = _decrypt_aes_gcm(wrapping_key, nonce, wrapped, aad=_RECOVERY_AAD_V2)
@@ -498,9 +571,8 @@ def restore_vault_recovery_bundle(
         raise VaultError("Restored key fingerprint does not match bundle metadata.")
 
     key_path = vault_key_path(settings)
-    key_path.parent.mkdir(parents=True, exist_ok=True)
-    key_path.write_bytes(master_key)
-    _restrict_permissions(key_path)
+    _atomic_write_bytes(key_path, master_key)
+    _invalidate_vault_cache(vault_file_path(settings))
     return actual_fp
 
 
@@ -539,11 +611,16 @@ def mask_secret(value: str | None) -> str | None:
 
 
 def sanitize_error_message(message: str, *secrets_to_scrub: str | None) -> str:
-    """Strip any API key substrings or query parameters from diagnostic text."""
-    cleaned = re.sub(r"([?&]key=)[^&\s]+", r"\1[REDACTED]", message)
+    """Strip any API key substrings, bearer tokens, or query parameters from diagnostic text."""
+    cleaned = re.sub(r"([?&](?:key|api_key|token)=)[^&\s]+", r"\1[REDACTED]", message, flags=re.I)
+    cleaned = re.sub(r"(Bearer\s+)[A-Za-z0-9\-._~+/=]+", r"\1[REDACTED]", cleaned, flags=re.I)
     for secret in secrets_to_scrub:
         if secret and len(secret.strip()) >= 6:
-            cleaned = cleaned.replace(secret.strip(), "[REDACTED]")
+            s = secret.strip()
+            cleaned = cleaned.replace(s, "[REDACTED]")
+            enc = quote(s, safe="")
+            if enc != s:
+                cleaned = cleaned.replace(enc, "[REDACTED]")
     return cleaned[:400]
 
 

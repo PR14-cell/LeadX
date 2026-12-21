@@ -1,6 +1,7 @@
 import hashlib
 import json
 import sqlite3
+import threading
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -8,70 +9,96 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+_INIT_LOCK = threading.Lock()
+_INITIALIZED_PATHS: set[str] = set()
+_MAX_HISTORY_ROWS = 250
+
 
 @contextmanager
 def _ensure_db(db_path: str) -> Iterator[sqlite3.Connection]:
     path = Path(db_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    resolved_key = str(path.resolve())
+    exists_before = path.exists()
+    if not exists_before:
+        path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=15.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=15000;")
-    try:
-        conn.execute("PRAGMA journal_mode=WAL;")
-    except sqlite3.OperationalError:
-        pass
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS discovery_query_cache (
-            cache_key TEXT PRIMARY KEY,
-            query_summary TEXT NOT NULL,
-            response_json TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            expires_at TEXT NOT NULL
-        );
 
-        CREATE TABLE IF NOT EXISTS onsite_domain_cache (
-            domain TEXT PRIMARY KEY,
-            payload_json TEXT NOT NULL,
-            scraped_at TEXT NOT NULL,
-            expires_at TEXT NOT NULL
-        );
+    needs_init = not exists_before
+    if not needs_init:
+        with _INIT_LOCK:
+            needs_init = resolved_key not in _INITIALIZED_PATHS
 
-        CREATE TABLE IF NOT EXISTS search_history (
-            id TEXT PRIMARY KEY,
-            cache_key TEXT NOT NULL,
-            query_summary TEXT NOT NULL,
-            country TEXT NOT NULL,
-            state TEXT NOT NULL,
-            city TEXT,
-            postal_code TEXT,
-            category TEXT NOT NULL,
-            office_size TEXT NOT NULL,
-            total_count INTEGER NOT NULL,
-            duplicates_removed INTEGER NOT NULL,
-            emails_found INTEGER NOT NULL,
-            source_mode TEXT NOT NULL,
-            from_cache INTEGER NOT NULL,
-            revalidated INTEGER NOT NULL,
-            created_at TEXT NOT NULL,
-            response_json TEXT NOT NULL
-        );
+    if needs_init:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+        except sqlite3.OperationalError:
+            pass
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS discovery_query_cache (
+                cache_key TEXT PRIMARY KEY,
+                query_summary TEXT NOT NULL,
+                response_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_dqc_expires_at
+                ON discovery_query_cache(expires_at);
 
-        CREATE TABLE IF NOT EXISTS saved_leads (
-            id TEXT PRIMARY KEY,
-            lead_json TEXT NOT NULL,
-            outreach_status TEXT NOT NULL DEFAULT 'new',
-            updated_at TEXT NOT NULL
-        );
+            CREATE TABLE IF NOT EXISTS onsite_domain_cache (
+                domain TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                scraped_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_odc_expires_at
+                ON onsite_domain_cache(expires_at);
 
-        CREATE TABLE IF NOT EXISTS daily_quota_usage (
-            usage_date TEXT NOT NULL,
-            provider TEXT NOT NULL,
-            request_count INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (usage_date, provider)
-        );
-        """
-    )
+            CREATE TABLE IF NOT EXISTS search_history (
+                id TEXT PRIMARY KEY,
+                cache_key TEXT NOT NULL,
+                query_summary TEXT NOT NULL,
+                country TEXT NOT NULL,
+                state TEXT NOT NULL,
+                city TEXT,
+                postal_code TEXT,
+                category TEXT NOT NULL,
+                office_size TEXT NOT NULL,
+                total_count INTEGER NOT NULL,
+                duplicates_removed INTEGER NOT NULL,
+                emails_found INTEGER NOT NULL,
+                source_mode TEXT NOT NULL,
+                from_cache INTEGER NOT NULL,
+                revalidated INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                response_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_sh_created_at
+                ON search_history(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_sh_cache_key
+                ON search_history(cache_key);
+
+            CREATE TABLE IF NOT EXISTS saved_leads (
+                id TEXT PRIMARY KEY,
+                lead_json TEXT NOT NULL,
+                outreach_status TEXT NOT NULL DEFAULT 'new',
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_sl_updated_at
+                ON saved_leads(updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS daily_quota_usage (
+                usage_date TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                request_count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (usage_date, provider)
+            );
+            """
+        )
+        with _INIT_LOCK:
+            _INITIALIZED_PATHS.add(resolved_key)
     try:
         with conn:
             yield conn
@@ -127,6 +154,10 @@ def set_cached_query(
             """,
             (cache_key, query_summary, json.dumps(response_dict), now_iso, exp_iso),
         )
+        conn.execute(
+            "DELETE FROM discovery_query_cache WHERE expires_at <= ?",
+            (now_iso,),
+        )
         conn.commit()
     return now_iso
 
@@ -172,6 +203,10 @@ def set_cached_onsite(
                 now.isoformat(),
                 (now + timedelta(hours=ttl_hours)).isoformat(),
             ),
+        )
+        conn.execute(
+            "DELETE FROM onsite_domain_cache WHERE expires_at <= ?",
+            (now.isoformat(),),
         )
         conn.commit()
 
@@ -227,6 +262,15 @@ def record_history(
                 now_iso,
                 json.dumps(response_dict),
             ),
+        )
+        conn.execute(
+            """
+            DELETE FROM search_history
+            WHERE id NOT IN (
+                SELECT id FROM search_history ORDER BY created_at DESC LIMIT ?
+            )
+            """,
+            (_MAX_HISTORY_ROWS,),
         )
         conn.commit()
     return run_id
@@ -313,6 +357,7 @@ def upsert_saved_leads(db_path: str, items: list[dict[str, Any]]) -> int:
     if not items:
         return 0
     now_iso = datetime.now(UTC).isoformat()
+    written = 0
     with _ensure_db(db_path) as conn:
         for item in items:
             lead_id = str(item.get("id") or "").strip()
@@ -330,8 +375,9 @@ def upsert_saved_leads(db_path: str, items: list[dict[str, Any]]) -> int:
                 """,
                 (lead_id, json.dumps(item), outreach, now_iso),
             )
+            written += 1
         conn.commit()
-    return len(items)
+    return written
 
 
 def update_saved_lead_status(db_path: str, lead_id: str, outreach_status: str) -> bool:
@@ -358,6 +404,7 @@ def update_saved_lead_status(db_path: str, lead_id: str, outreach_status: str) -
 def replace_saved_leads(db_path: str, items: list[dict[str, Any]]) -> int:
     """Replace the entire saved_leads store cleanly (e.g. after deduplication)."""
     now_iso = datetime.now(UTC).isoformat()
+    written = 0
     with _ensure_db(db_path) as conn:
         conn.execute("DELETE FROM saved_leads")
         for item in items:
@@ -366,12 +413,19 @@ def replace_saved_leads(db_path: str, items: list[dict[str, Any]]) -> int:
                 continue
             outreach = str(item.get("outreach_status") or "new")
             conn.execute(
-                "INSERT INTO saved_leads (id, lead_json, outreach_status, updated_at) "
-                "VALUES (?, ?, ?, ?)",
+                """
+                INSERT INTO saved_leads (id, lead_json, outreach_status, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    lead_json = excluded.lead_json,
+                    outreach_status = excluded.outreach_status,
+                    updated_at = excluded.updated_at
+                """,
                 (lead_id, json.dumps(item), outreach, now_iso),
             )
+            written += 1
         conn.commit()
-    return len(items)
+    return written
 
 
 def delete_saved_lead(db_path: str, lead_id: str) -> bool:

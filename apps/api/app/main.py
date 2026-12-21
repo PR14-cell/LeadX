@@ -52,7 +52,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
-            job_runner.shutdown_background_tasks()
+            await job_runner.shutdown_background_tasks_async()
             try:
                 redis_client.close()
             finally:

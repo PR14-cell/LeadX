@@ -267,9 +267,23 @@ export interface AuthStatus {
   standalone_mode: boolean;
 }
 
+let _unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(cb: (() => void) | null): void {
+  _unauthorizedHandler = cb;
+}
+
+const _AUTH_EXEMPT_PATHS = new Set([
+  "/auth/me",
+  "/auth/status",
+  "/auth/login",
+  "/auth/bootstrap",
+  "/auth/logout",
+]);
+
 async function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
   const url = path.startsWith("http") ? path : `${API_BASE}${path}`;
-  return fetch(url, {
+  const res = await fetch(url, {
     ...init,
     credentials: "include",
     headers: {
@@ -277,6 +291,11 @@ async function apiFetch(path: string, init: RequestInit = {}): Promise<Response>
       ...(init.headers || {}),
     },
   });
+  const basePath = path.split("?")[0];
+  if (res.status === 401 && _unauthorizedHandler && !_AUTH_EXEMPT_PATHS.has(basePath)) {
+    _unauthorizedHandler();
+  }
+  return res;
 }
 
 export async function fetchAuthStatus(): Promise<AuthStatus> {
@@ -1321,7 +1340,10 @@ export async function discoverAllSourceLeadsStream(
             throw streamExplicitError;
           }
         } catch (err) {
-          if (err instanceof SyntaxError) return;
+          if (err instanceof SyntaxError) {
+            streamExplicitError = new Error("Received malformed progress chunk from search stream.");
+            throw streamExplicitError;
+          }
           throw err;
         }
       };
@@ -1348,6 +1370,7 @@ export async function discoverAllSourceLeadsStream(
     }
 
     if (finalResponse) return finalResponse;
+    throw new Error("Search stream ended before returning final results. Please retry.");
   } catch (err) {
     if (
       streamExplicitError ||
@@ -1356,15 +1379,10 @@ export async function discoverAllSourceLeadsStream(
     ) {
       throw err;
     }
-    if (err instanceof Error && /\(HTTP \d{3}\)$/.test(err.message)) {
-      throw err;
-    }
-    // Fallback to standard JSON endpoint only on stream transport interruption
+    throw err instanceof Error
+      ? err
+      : new Error("Search stream interrupted. Please retry or enable Background mode.");
   }
-  if (signal?.aborted) {
-    throw new DOMException("Scraping aborted", "AbortError");
-  }
-  return discoverAllSourceLeads(payload, { signal });
 }
 
 export async function deduplicateLeadsDoubleCheck(practices: Practice[]): Promise<{
@@ -1410,7 +1428,9 @@ export async function fetchSearchHistory(): Promise<SearchHistoryItem[]> {
 }
 
 export async function loadHistoryRun(runId: string): Promise<DiscoveryResult> {
-  const res = await apiFetch(`/research/history/${runId}`, { cache: "no-store" });
+  const res = await apiFetch(`/research/history/${encodeURIComponent(runId)}`, {
+    cache: "no-store",
+  });
   if (!res.ok) {
     throw new Error(await extractApiError(res, `Failed to load history run ${runId}`));
   }
@@ -1418,7 +1438,9 @@ export async function loadHistoryRun(runId: string): Promise<DiscoveryResult> {
 }
 
 export async function deleteHistoryRun(runId: string): Promise<void> {
-  const res = await apiFetch(`/research/history/${runId}`, { method: "DELETE" });
+  const res = await apiFetch(`/research/history/${encodeURIComponent(runId)}`, {
+    method: "DELETE",
+  });
   if (!res.ok) {
     throw new Error(await extractApiError(res, `Failed to delete history run ${runId}`));
   }
@@ -1467,7 +1489,7 @@ export async function updateSavedLeadStatus(
   leadId: string,
   outreach_status: Practice["outreach_status"]
 ): Promise<void> {
-  const res = await apiFetch(`/research/saved-leads/${leadId}`, {
+  const res = await apiFetch(`/research/saved-leads/${encodeURIComponent(leadId)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ outreach_status: outreach_status || "new" }),
@@ -2002,8 +2024,14 @@ export async function fetchDiscoveryRuns(): Promise<BackgroundDiscoveryRun[]> {
   return res.json();
 }
 
-export async function fetchBackgroundDiscoveryRun(runId: string): Promise<BackgroundDiscoveryRun> {
-  const res = await apiFetch(`/research/runs/${runId}`, { cache: "no-store" });
+export async function fetchBackgroundDiscoveryRun(
+  runId: string,
+  options?: { signal?: AbortSignal }
+): Promise<BackgroundDiscoveryRun> {
+  const res = await apiFetch(`/research/runs/${encodeURIComponent(runId)}`, {
+    cache: "no-store",
+    signal: options?.signal,
+  });
   if (!res.ok) throw new Error(await extractApiError(res, "Failed to read background run status"));
   return res.json();
 }
@@ -2017,7 +2045,7 @@ export async function streamBackgroundDiscoveryRun(
   let lastRun: BackgroundDiscoveryRun | null = null;
 
   try {
-    const res = await apiFetch(`/research/runs/${runId}/stream`, {
+    const res = await apiFetch(`/research/runs/${encodeURIComponent(runId)}/stream`, {
       cache: "no-store",
       headers: { Accept: "application/x-ndjson, application/json" },
       signal,
@@ -2085,26 +2113,33 @@ export async function streamBackgroundDiscoveryRun(
     }
   }
 
-  // Fallback polling loop when stream terminates early or proxy buffers SSE/NDJSON
-  while (true) {
+  // Bounded fallback polling loop when stream terminates early or proxy buffers NDJSON
+  let delayMs = 1200;
+  for (let attempt = 0; attempt < 180; attempt += 1) {
     if (signal?.aborted) {
       throw new DOMException("Detached stream", "AbortError");
     }
-    const polled = await fetchBackgroundDiscoveryRun(runId);
+    if (attempt > 0 || lastRun !== null) {
+      await _sleepWithAbort(delayMs, signal);
+      delayMs = Math.min(5000, Math.round(delayMs * 1.25));
+    }
+    const polled = await fetchBackgroundDiscoveryRun(runId, { signal });
     lastRun = polled;
     onUpdate(polled);
     if (_TERMINAL_RUN_STATUSES.has(polled.status)) {
       return polled;
     }
-    await _sleepWithAbort(1200, signal);
   }
+  throw new Error("Timed out tracking background discovery run. Check Intelligence tab.");
 }
 
 export async function controlDiscoveryRun(
   runId: string,
   action: "pause" | "cancel" | "resume" | "retry"
 ): Promise<BackgroundDiscoveryRun> {
-  const res = await apiFetch(`/research/runs/${runId}/${action}`, { method: "POST" });
+  const res = await apiFetch(`/research/runs/${encodeURIComponent(runId)}/${action}`, {
+    method: "POST",
+  });
   if (!res.ok) throw new Error(await extractApiError(res, "Run control action failed"));
   return res.json();
 }
@@ -2130,9 +2165,10 @@ export async function submitLeadFeedback(payload: {
 
 export async function fetchLeadEvidenceTimeline(practice: Practice): Promise<LeadEvidenceTimeline> {
   if (_UUID_RE.test(practice.id)) {
-    const res = await apiFetch(`/research/evidence/by-practice/${practice.id}`, {
-      cache: "no-store",
-    });
+    const res = await apiFetch(
+      `/research/evidence/by-practice/${encodeURIComponent(practice.id)}`,
+      { cache: "no-store" }
+    );
     if (res.ok) return res.json();
   }
   const params = new URLSearchParams({

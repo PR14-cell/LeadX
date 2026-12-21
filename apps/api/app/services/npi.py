@@ -194,6 +194,7 @@ async def query_cms_registry(
             target_url,
             params=query_params,
             headers=headers,
+            timeout=timeout,
         )
         response.raise_for_status()
         return response.json()
@@ -296,6 +297,9 @@ async def search_npi(
             base_url=effective.cms_npi_url,
             api_key=effective.cms_npi_api_key,
         )
+        api_errors = api_data.get("Errors")
+        if api_errors:
+            raise NPIRegistryAPIError(f"CMS NPI Registry query error: {str(api_errors)[:200]}")
         raw_results = api_data.get("results", [])
 
     # Parse and cross-reference
@@ -473,10 +477,10 @@ async def import_npi_record(
 
         # Create Location if address available
         if primary_addr:
-            addr1 = primary_addr.get("address_1", "Main Address")
-            city = primary_addr.get("city", "Unknown")
-            state = primary_addr.get("state", "US")
-            postal = primary_addr.get("postal_code", "00000")[:5]
+            addr1 = primary_addr.get("address_1") or "Main Address"
+            city = primary_addr.get("city") or "Unknown"
+            state = primary_addr.get("state") or "US"
+            postal = str(primary_addr.get("postal_code") or "00000")[:5]
             norm_addr = normalize_address(addr1, city, state, postal)
 
             loc = Location(

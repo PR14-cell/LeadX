@@ -119,7 +119,7 @@ async def fetch_uk_cqc_places(
             name = str(item.get("locationName") or "").strip()
             if not name:
                 continue
-            if cat_token and cat_token not in name.lower() and len(out) >= 4:
+            if cat_token and cat_token not in name.lower():
                 continue
             postcode = str(item.get("postalCode") or "").strip() or None
             loc_id = str(item.get("locationId") or len(out))
@@ -132,6 +132,7 @@ async def fetch_uk_cqc_places(
                     ),
                     city=city,
                     state="UK",
+                    country="UK",
                     postal_code=postcode,
                     business_status="OPERATIONAL",
                     google_maps_url=(

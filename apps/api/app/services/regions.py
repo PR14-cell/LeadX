@@ -166,7 +166,7 @@ def resolve_region_name(country_code: str, state_code: str) -> str | None:
 
 # Bounding rectangles (low_lat, low_lng, high_lat, high_lng), each <= 180° longitude span
 COUNTRY_BOUNDS: dict[str, tuple[float, float, float, float]] = {
-    "US": (24.4, -125.0, 49.5, -66.9),
+    "US": (18.8, -179.2, 71.5, -65.2),
     "CA": (41.6, -141.0, 70.0, -52.6),
     "UK": (49.8, -8.7, 60.9, 1.8),
     "AU": (-43.7, 112.9, -10.5, 153.7),
@@ -273,10 +273,16 @@ def infer_country_from_address(
     formatted_address: str | None, *, phone: str | None = None
 ) -> str | None:
     """Best-effort country inference from formatted address tail / dialing format."""
-    addr_low = f" {(formatted_address or '').strip().lower()}"
-    if addr_low.strip():
-        # Strong India signature: 6-digit PIN or ", india"
-        if re.search(r",\s*india\b", addr_low) or re.search(
+    raw_addr = (formatted_address or "").strip()
+    addr_low = f" {raw_addr.lower()}"
+    if raw_addr:
+        # Check unambiguous trailing US ZIP + USA first so US streets named 'India St' pass
+        if re.search(
+            r",\s*[A-Z]{2}\s+\d{5}(?:-\d{4})?(?:,\s*(?:USA|United States))?\s*$",
+            raw_addr,
+        ):
+            return "US"
+        if re.search(r",\s*india\s*$", addr_low) or re.search(
             r"\b(?:chandigarh|punjab|haryana|mohali|karnataka|maharashtra|delhi)\b.{0,20}\b\d{6}\b",
             addr_low,
         ):
@@ -284,8 +290,6 @@ def infer_country_from_address(
         for code, markers in _FOREIGN_COUNTRY_INDICATORS.items():
             if any(addr_low.endswith(m) or f"{m}," in addr_low for m in markers):
                 return code
-        if re.search(r",\s*[A-Z]{2}\s+\d{5}(?:-\d{4})?(?:,\s*USA)?\s*$", formatted_address or ""):
-            return "US"
     clean_phone = (phone or "").strip()
     if clean_phone.startswith("+91") or (
         re.match(r"^0[6-9]\d{4}\s*\d{5}$", clean_phone)
@@ -302,10 +306,19 @@ def extract_state_code_from_address(country_code: str, formatted_address: str | 
     valid_codes = set(REGIONS_BY_COUNTRY.get(cc, {}))
     if not valid_codes:
         return None
-    # Match ', NY 10032' or ', NY' patterns from right to left
-    for m in reversed(list(re.finditer(r",\s*([A-Z]{2,3})(?:\s+\d{5}|\b)", formatted_address))):
+    if cc == "US":
+        m_zip = re.search(
+            r",\s*([A-Z]{2})\s+\d{5}(?:-\d{4})?(?:,\s*(?:USA|United States))?\s*$",
+            formatted_address,
+        )
+        if m_zip and m_zip.group(1).upper() in valid_codes:
+            return m_zip.group(1).upper()
+    # Match ', NY 10032' or ', NY' patterns from right to left, skipping credentials
+    ignore_tokens = {"MD", "DO", "NP", "PA"} if cc != "US" else set()
+    matches = re.finditer(r",\s*([A-Z]{2,3})(?:\s+\d{4,6}|\s*,|\s*$)", formatted_address)
+    for m in reversed(list(matches)):
         cand = m.group(1).upper()
-        if cand in valid_codes:
+        if cand in valid_codes and cand not in ignore_tokens:
             return cand
     return None
 
@@ -323,34 +336,34 @@ def state_matches_requested(
         return True
 
     cc = normalize_country_code(country_code)
-    name_to_code = {
-        name.lower(): code for code, name in REGIONS_BY_COUNTRY.get(cc, {}).items()
-    }
-    accepted: set[str] = set()
+    # Google Places returns 'England' / 'ENG' for English sub-regions (LDN, NW, SE, etc.)
+    uk_english_regions = {"LDN", "EE", "EM", "NE", "NW", "SE", "SW", "WM", "YH"}
+    region_map = REGIONS_BY_COUNTRY.get(cc, {})
+    name_to_code = {name.lower(): code for code, name in region_map.items()}
+    accepted_codes: set[str] = set()
     for s in req_norm:
-        accepted.add(s)
-        accepted.add(s[:2])
-        full = REGIONS_BY_COUNTRY.get(cc, {}).get(s)
-        if full:
-            accepted.add(full.upper())
+        mapped = name_to_code.get(s.lower(), s)
+        accepted_codes.add(mapped)
+        if cc == "UK" and mapped in uk_english_regions:
+            accepted_codes.add("ENG")
 
     raw_cand = (candidate_state or "").strip()
     if raw_cand:
         cand_upper = raw_cand.upper()
-        cand_mapped = name_to_code.get(raw_cand.lower(), cand_upper)
-        if cand_upper in accepted or cand_mapped in accepted or cand_upper[:2] in accepted:
+        if cc == "UK" and cand_upper in {"UK", "GB"}:
             return True
-        return False
+        cand_mapped = name_to_code.get(raw_cand.lower(), cand_upper)
+        return cand_mapped in accepted_codes
 
     extracted = extract_state_code_from_address(cc, formatted_address)
     if extracted:
-        return extracted in accepted
+        return extracted in accepted_codes
 
     # Check if full state name appears in formatted address for non-abbreviated strings
     if formatted_address:
         addr_low = formatted_address.lower()
-        for code, full_name in REGIONS_BY_COUNTRY.get(cc, {}).items():
-            if code not in accepted and re.search(
+        for code, full_name in region_map.items():
+            if code not in accepted_codes and re.search(
                 rf",\s*{re.escape(full_name.lower())}\b", addr_low
             ):
                 return False

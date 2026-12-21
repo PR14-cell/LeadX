@@ -175,6 +175,9 @@ def user_to_user_read(session: Session, user: User) -> UserRead:
     )
 
 
+_DUMMY_PASSWORD_HASH = hash_password("leadx-dummy-timing-equalization-only")
+
+
 def authenticate_user(
     session: Session,
     *,
@@ -187,7 +190,8 @@ def authenticate_user(
     ensure_system_roles(session)
 
     user = auth_repo.get_user_by_email(session, email)
-    if not user or not verify_password(password, user.password_hash):
+    pw_valid = verify_password(password, user.password_hash if user else _DUMMY_PASSWORD_HASH)
+    if not user or not pw_valid:
         session.add(
             AuditEvent(
                 actor_user_id=user.id if user else None,

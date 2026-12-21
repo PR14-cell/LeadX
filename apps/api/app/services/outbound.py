@@ -58,7 +58,9 @@ _BLOCKED_HOSTS = {
 }
 
 
-def validate_outbound_url_syntax(url: str, *, allow_http: bool = False) -> str:
+def validate_outbound_url_syntax(
+    url: str, *, allow_http: bool = False, allow_fragment: bool = False
+) -> str:
     """Validate URL scheme and reject internal, loopback, or metadata targets without DNS."""
     try:
         parsed = urlsplit((url or "").strip())
@@ -72,12 +74,15 @@ def validate_outbound_url_syntax(url: str, *, allow_http: bool = False) -> str:
         or not parsed.hostname
         or parsed.username is not None
         or parsed.password is not None
-        or parsed.fragment
+        or (parsed.fragment and not allow_fragment)
     ):
         req_desc = "HTTPS/HTTP" if allow_http else "HTTPS"
         raise OutboundPolicyError(f"Only credential-free {req_desc} URLs are permitted")
 
-    host = parsed.hostname.rstrip(".").encode("idna").decode("ascii").casefold()
+    try:
+        host = parsed.hostname.rstrip(".").encode("idna").decode("ascii").casefold()
+    except UnicodeError as error:
+        raise OutboundPolicyError("Destination hostname is invalid") from error
     if (
         host in _BLOCKED_HOSTS
         or host == "localhost"
@@ -120,7 +125,7 @@ def is_safe_browser_request_url(url: str) -> bool:
     if lower.startswith(("data:", "blob:", "about:")):
         return True
     try:
-        validate_outbound_url_syntax(raw, allow_http=True)
+        validate_outbound_url_syntax(raw, allow_http=True, allow_fragment=True)
         return True
     except OutboundPolicyError:
         return False
@@ -252,8 +257,17 @@ class SafeOutboundClient:
             response = connection.getresponse()
             if response.status in {301, 302, 303, 307, 308}:
                 location = response.getheader("Location")
-                response.read(self._max_response_bytes + 1)
+                response.read(8192)
                 return None, location
+
+            if response.status < 200 or response.status >= 400:
+                ra = outbound_guard.parse_retry_after(response.getheader("Retry-After"))
+                response.read(4096)
+                raise OutboundFetchError(
+                    f"Source returned HTTP {response.status}",
+                    status_code=response.status,
+                    retry_after_sec=ra,
+                )
 
             content_type = (
                 (response.getheader("Content-Type") or "").split(";", 1)[0].strip().casefold()
@@ -271,13 +285,6 @@ class SafeOutboundClient:
             body = response.read(self._max_response_bytes + 1)
             if len(body) > self._max_response_bytes:
                 raise OutboundPolicyError("Response exceeds the configured size limit")
-            if response.status < 200 or response.status >= 400:
-                ra = outbound_guard.parse_retry_after(response.getheader("Retry-After"))
-                raise OutboundFetchError(
-                    f"Source returned HTTP {response.status}",
-                    status_code=response.status,
-                    retry_after_sec=ra,
-                )
             return (
                 SafeResponse(
                     status_code=response.status,
@@ -310,7 +317,7 @@ class SafeOutboundClient:
                         return False, None, "policy"
                     if isinstance(exc, OutboundFetchError):
                         st = exc.status_code
-                        retryable = st in {429, 502, 503, 504} or st is None
+                        retryable = st in {429, 502, 503, 504}
                         return retryable, st, f"HTTP {st}" if st else str(exc)
                     return True, None, type(exc).__name__
 

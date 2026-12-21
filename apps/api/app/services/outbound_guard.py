@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import email.utils
 import logging
 import random
@@ -26,6 +27,7 @@ _API_HOSTS = {
     "generativelanguage.googleapis.com",
     "api.openai.com",
     "cloudflare-dns.com",
+    "dns.google",
 }
 
 _TRANSIENT_RETRY_STATUSES = {429, 502, 503, 504}
@@ -80,17 +82,25 @@ class _HostState:
 
 _LOCK = threading.Lock()
 _HOSTS: dict[str, _HostState] = {}
+_MAX_TRACKED_HOSTS = 500
+_POLICY_CTX: contextvars.ContextVar[HostGuardPolicy | None] = contextvars.ContextVar(
+    "leadx_outbound_policy", default=None
+)
 _RUNTIME_POLICY_OVERRIDE: HostGuardPolicy | None = None
 
 
 def set_runtime_policy(policy: HostGuardPolicy | None) -> None:
-    """Apply runtime outbound guard policy overrides configured via UI vault or tests."""
+    """Apply runtime outbound guard policy overrides for current context and fallback."""
     global _RUNTIME_POLICY_OVERRIDE
+    _POLICY_CTX.set(policy)
     with _LOCK:
         _RUNTIME_POLICY_OVERRIDE = policy
 
 
 def get_runtime_policy(default_policy: HostGuardPolicy | None = None) -> HostGuardPolicy:
+    ctx_pol = _POLICY_CTX.get()
+    if ctx_pol is not None:
+        return ctx_pol
     with _LOCK:
         if _RUNTIME_POLICY_OVERRIDE is not None:
             return _RUNTIME_POLICY_OVERRIDE
@@ -112,7 +122,7 @@ def reset_host_circuit(host: str | None = None) -> None:
                 st.circuit_open_until = 0.0
                 st.last_reason = None
         else:
-            key = host.strip().lower()
+            key = _normalize_host(host)
             st = _HOSTS.get(key)
             if st:
                 st.consecutive_failures = 0
@@ -125,6 +135,11 @@ def _normalize_host(url_or_host: str) -> str:
     if "://" in raw:
         parsed = urlsplit(raw)
         host = (parsed.hostname or "").lower()
+    elif raw.startswith("[") and "]" in raw:
+        host = raw[1 : raw.index("]")].lower()
+    elif raw.count(":") > 1:
+        # Bare IPv6 address literal
+        host = raw.split("/")[0].lower()
     else:
         host = raw.split("/")[0].split(":")[0].lower()
     return host or "unknown"
@@ -139,6 +154,13 @@ def _concurrency_for_host(host: str, policy: HostGuardPolicy) -> int:
 def _get_state(host: str) -> _HostState:
     st = _HOSTS.get(host)
     if st is None:
+        if len(_HOSTS) >= _MAX_TRACKED_HOSTS:
+            now = time.monotonic()
+            idle = [
+                k for k, v in _HOSTS.items() if v.in_flight == 0 and v.circuit_open_until <= now
+            ]
+            for old_key in idle[: max(1, len(_HOSTS) - _MAX_TRACKED_HOSTS + 1)]:
+                _HOSTS.pop(old_key, None)
         st = _HostState()
         _HOSTS[host] = st
     return st
@@ -173,7 +195,7 @@ def looks_like_bot_challenge(body_text: str | None) -> bool:
     """Detect Cloudflare / CAPTCHA / anti-bot interstitials without bypassing them."""
     if not body_text:
         return False
-    sample = body_text[:4000].lower()
+    sample = body_text[:16_000].lower()
     return any(marker in sample for marker in _CHALLENGE_MARKERS)
 
 
@@ -209,8 +231,12 @@ def _release_host_slot(host: str) -> None:
 
 def record_host_success(host: str, *, status_code: int = 200) -> None:
     norm = _normalize_host(host)
+    now = time.monotonic()
     with _LOCK:
         st = _get_state(norm)
+        # Never let a stale concurrent 200 close an active circuit opened by another request
+        if st.circuit_open_until > now:
+            return
         st.consecutive_failures = 0
         st.circuit_open_until = 0.0
         st.last_reason = None
@@ -384,7 +410,7 @@ async def guarded_async_request(
 
         if (
             check_challenge_body
-            and resp.status_code == 200
+            and resp.status_code in {200, 403}
             and looks_like_bot_challenge(getattr(resp, "text", None))
         ):
             record_host_failure(
@@ -528,11 +554,18 @@ def run_sync_with_host_guard(
                 should_retry, status_code, reason = is_transient_exc(exc)
             else:
                 should_retry, status_code, reason = (False, None, type(exc).__name__)
-            if status_code is not None or should_retry:
-                record_host_failure(host, policy=eff, status_code=status_code, reason=reason)
+            ra = getattr(exc, "retry_after_sec", None)
+            if (status_code in _BREAKER_STATUSES) or should_retry:
+                record_host_failure(
+                    host,
+                    policy=eff,
+                    status_code=status_code,
+                    reason=reason,
+                    retry_after_sec=ra,
+                )
             if should_retry and attempt + 1 < max_attempts:
                 note_host_retry(host)
-                time.sleep(_compute_backoff_delay(attempt, eff))
+                time.sleep(_compute_backoff_delay(attempt, eff, retry_after_sec=ra))
                 continue
             raise
         _release_host_slot(host)

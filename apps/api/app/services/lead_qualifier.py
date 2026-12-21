@@ -283,7 +283,10 @@ def classify_phone_intelligence(
             "Centralized scheduling or multi-clinic call center detected onsite",
         )
 
-    if any(hint in corpus for hint in _IVR_TEXT_HINTS):
+    if any(
+        re.search(rf"(?<![a-z]){re.escape(hint)}(?![a-z])", corpus)
+        for hint in _IVR_TEXT_HINTS
+    ):
         return PhoneClassification(
             "likely_ivr",
             0.85,
@@ -892,7 +895,7 @@ def compute_five_axis_scores(
     contact = 12.0
     if has_phone:
         contact += round(phone_confidence * 42.0, 1)
-        if phone_type in {"verified_direct", "likely_direct", "main_reception"}:
+        if phone_type in {"verified_direct", "likely_direct", "direct_local", "main_reception"}:
             contact_reasons.append(f"{phone_type.replace('_', ' ').title()} phone evidence")
         elif phone_type == "fax":
             contact -= 24.0
@@ -1071,28 +1074,25 @@ def compute_five_axis_scores(
         "rcm_weight": 0.20,
     }
     if priority_mode == "balanced":
-        raw_priority = (
-            identity_conf * float(w.get("identity_weight", 0.28)) * 1.15
-            + business_exist * float(w.get("existence_weight", 0.16)) * 1.05
-            + contact_conf * float(w.get("contact_weight", 0.22))
-            + practice_indep * float(w.get("independence_weight", 0.14)) * 0.90
-            + rcm_score * float(w.get("rcm_weight", 0.20)) * 0.90
-        )
+        w_id = float(w.get("identity_weight", 0.28)) * 1.15
+        w_ex = float(w.get("existence_weight", 0.16)) * 1.05
+        w_ct = float(w.get("contact_weight", 0.22))
+        w_in = float(w.get("independence_weight", 0.14)) * 0.90
+        w_rc = float(w.get("rcm_weight", 0.20)) * 0.90
     else:
-        raw_priority = (
-            identity_conf * float(w.get("identity_weight", 0.28))
-            + business_exist * float(w.get("existence_weight", 0.16))
-            + contact_conf * float(w.get("contact_weight", 0.22))
-            + practice_indep * float(w.get("independence_weight", 0.14))
-            + rcm_score * float(w.get("rcm_weight", 0.20))
-        )
-    weight_sum = (
-        float(w.get("identity_weight", 0.28))
-        + float(w.get("existence_weight", 0.16))
-        + float(w.get("contact_weight", 0.22))
-        + float(w.get("independence_weight", 0.14))
-        + float(w.get("rcm_weight", 0.20))
-    ) or 1.0
+        w_id = float(w.get("identity_weight", 0.28))
+        w_ex = float(w.get("existence_weight", 0.16))
+        w_ct = float(w.get("contact_weight", 0.22))
+        w_in = float(w.get("independence_weight", 0.14))
+        w_rc = float(w.get("rcm_weight", 0.20))
+    raw_priority = (
+        identity_conf * w_id
+        + business_exist * w_ex
+        + contact_conf * w_ct
+        + practice_indep * w_in
+        + rcm_score * w_rc
+    )
+    weight_sum = (w_id + w_ex + w_ct + w_in + w_rc) or 1.0
     normalized_priority = raw_priority / weight_sum
 
     if identity_conf < identity_gate_threshold:

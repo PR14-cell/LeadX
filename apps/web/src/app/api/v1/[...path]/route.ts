@@ -25,24 +25,43 @@ async function forwardRequest(
       { status: 400 }
     );
   }
-  const joined = segments.join("/");
+  const joined = segments.map((seg) => encodeURIComponent(seg)).join("/");
   const search = req.nextUrl.search || "";
   const targetUrl = `${resolveBackendBase()}/api/v1/${joined}${search}`;
 
   const forwardHeaders = new Headers();
-  const contentType = req.headers.get("content-type");
-  const accept = req.headers.get("accept");
-  const auth = req.headers.get("authorization");
-  const cookie = req.headers.get("cookie");
-  const forwardedProto = req.headers.get("x-forwarded-proto");
-  if (contentType) forwardHeaders.set("content-type", contentType);
-  if (accept) forwardHeaders.set("accept", accept);
-  if (auth) forwardHeaders.set("authorization", auth);
-  if (cookie) forwardHeaders.set("cookie", cookie);
-  if (forwardedProto) forwardHeaders.set("x-forwarded-proto", forwardedProto);
+  const forwardReqHeaders = [
+    "content-type",
+    "accept",
+    "authorization",
+    "cookie",
+    "x-forwarded-proto",
+    "x-forwarded-for",
+    "x-real-ip",
+    "user-agent",
+  ];
+  for (const name of forwardReqHeaders) {
+    const val = req.headers.get(name);
+    if (val) forwardHeaders.set(name, val);
+  }
 
-  const hasBody = !["GET", "HEAD"].includes(req.method.toUpperCase());
+  const MAX_BODY_BYTES = 10 * 1024 * 1024;
+  const methodUpper = req.method.toUpperCase();
+  const hasBody = !["GET", "HEAD"].includes(methodUpper);
+  const contentLength = Number(req.headers.get("content-length") || "0");
+  if (hasBody && contentLength > MAX_BODY_BYTES) {
+    return Response.json(
+      { error: { code: "payload_too_large", message: "Request body exceeds 10 MB limit." } },
+      { status: 413 }
+    );
+  }
   const bodyBuffer = hasBody ? await req.arrayBuffer() : undefined;
+  if (bodyBuffer && bodyBuffer.byteLength > MAX_BODY_BYTES) {
+    return Response.json(
+      { error: { code: "payload_too_large", message: "Request body exceeds 10 MB limit." } },
+      { status: 413 }
+    );
+  }
 
   const ac = new AbortController();
   const onAbort = () => ac.abort();
@@ -50,6 +69,7 @@ async function forwardRequest(
     return new Response(null, { status: 499 });
   }
   req.signal.addEventListener("abort", onAbort, { once: true });
+  let handedOffToStream = false;
 
   try {
     const upstream = await fetch(targetUrl, {
@@ -57,6 +77,7 @@ async function forwardRequest(
       headers: forwardHeaders,
       body: bodyBuffer && bodyBuffer.byteLength > 0 ? bodyBuffer : undefined,
       cache: "no-store",
+      redirect: "manual",
       signal: ac.signal,
     });
 
@@ -66,6 +87,9 @@ async function forwardRequest(
       "content-disposition",
       "cache-control",
       "x-accel-buffering",
+      "retry-after",
+      "www-authenticate",
+      "location",
     ];
     for (const h of passthrough) {
       const val = upstream.headers.get(h);
@@ -87,7 +111,45 @@ async function forwardRequest(
       respHeaders.set("cache-control", "no-store, no-cache, must-revalidate");
     }
 
-    return new Response(upstream.body, {
+    const noBodyStatus =
+      methodUpper === "HEAD" ||
+      upstream.status === 204 ||
+      upstream.status === 205 ||
+      upstream.status === 304;
+    if (noBodyStatus || !upstream.body) {
+      return new Response(null, {
+        status: upstream.status,
+        headers: respHeaders,
+      });
+    }
+
+    const reader = upstream.body.getReader();
+    const cleanup = () => {
+      req.signal.removeEventListener("abort", onAbort);
+    };
+    const proxyStream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        try {
+          const { value, done } = await reader.read();
+          if (done) {
+            cleanup();
+            controller.close();
+            return;
+          }
+          controller.enqueue(value);
+        } catch (err) {
+          cleanup();
+          controller.error(err);
+        }
+      },
+      cancel(reason) {
+        cleanup();
+        ac.abort();
+        return reader.cancel(reason).catch(() => {});
+      },
+    });
+    handedOffToStream = true;
+    return new Response(proxyStream, {
       status: upstream.status,
       headers: respHeaders,
     });
@@ -107,7 +169,9 @@ async function forwardRequest(
       { status: 502 }
     );
   } finally {
-    req.signal.removeEventListener("abort", onAbort);
+    if (!handedOffToStream) {
+      req.signal.removeEventListener("abort", onAbort);
+    }
   }
 }
 

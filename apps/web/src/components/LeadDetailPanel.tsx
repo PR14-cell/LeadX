@@ -97,6 +97,7 @@ export const LeadDetailPanel: React.FC<LeadDetailPanelProps> = ({
       setCrmSuccessMsg(null);
       setTimeline(null);
       setFeedbackBanner(null);
+      setFeedbackNote("");
       setActionError(null);
       return;
     }
@@ -105,6 +106,7 @@ export const LeadDetailPanel: React.FC<LeadDetailPanelProps> = ({
     setInspectResult(null);
     setCrmSuccessMsg(null);
     setFeedbackBanner(null);
+    setFeedbackNote("");
     setActionError(null);
     let isMounted = true;
 
@@ -282,7 +284,9 @@ export const LeadDetailPanel: React.FC<LeadDetailPanelProps> = ({
         setCrossRefResult(res);
       }
     } catch (err) {
-      alert(err instanceof Error ? err.message : "Verification check failed.");
+      if (activePracticeIdRef.current === targetPractice.id) {
+        setActionError(err instanceof Error ? err.message : "Verification check failed.");
+      }
     } finally {
       setIsCrossReferencing(false);
     }
@@ -312,7 +316,9 @@ export const LeadDetailPanel: React.FC<LeadDetailPanelProps> = ({
         ),
       });
     } catch (err) {
-      alert(err instanceof Error ? err.message : "Site inspection request failed.");
+      if (activePracticeIdRef.current === targetPractice.id) {
+        setActionError(err instanceof Error ? err.message : "Site inspection request failed.");
+      }
     } finally {
       setIsInspectingSite(false);
     }

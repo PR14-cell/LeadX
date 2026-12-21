@@ -54,25 +54,30 @@ def _extract_title(html: str) -> str | None:
     return clean[:140] if clean else None
 
 
+_MAX_CDP_FRAME_BYTES = 10_000_000
+
+
 def _resolve_cdp_target(ws_url: str) -> tuple[str, int, str, str]:
-    """Resolve CDP endpoint hostname -> IP and loopback Host header for Docker Chromium."""
+    """Resolve CDP endpoint hostname -> IP and safe Host header for Docker/remote Chromium."""
     raw = (ws_url or "").strip()
     if "://" not in raw:
         raw = f"http://{raw}"
     parsed = urlsplit(raw)
+    is_tls = parsed.scheme in {"https", "wss"}
     orig_host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or (443 if parsed.scheme in {"https", "wss"} else 9222)
+    port = parsed.port or (443 if is_tls else 9222)
     connect_host = orig_host
-    if orig_host not in {"127.0.0.1", "localhost", "::1"}:
+    if not is_tls and orig_host not in {"127.0.0.1", "localhost", "::1"}:
         try:
-            infos = socket.getaddrinfo(orig_host, port, socket.AF_INET, socket.SOCK_STREAM)
+            infos = socket.getaddrinfo(orig_host, port, type=socket.SOCK_STREAM)
             if infos:
                 connect_host = str(infos[0][4][0])
         except OSError:
             pass
-    http_scheme = "https" if parsed.scheme in {"https", "wss"} else "http"
-    http_base = f"{http_scheme}://{connect_host}:{port}"
-    host_header = f"127.0.0.1:{port}"
+    bracketed = f"[{connect_host}]" if ":" in connect_host else connect_host
+    http_scheme = "https" if is_tls else "http"
+    http_base = f"{http_scheme}://{bracketed}:{port}"
+    host_header = f"{orig_host}:{port}" if is_tls else f"127.0.0.1:{port}"
     return connect_host, port, http_base, host_header
 
 
@@ -96,36 +101,51 @@ class _CdpWebSocket:
         path: str,
         host_header: str,
         timeout: float,
+        *,
+        use_tls: bool = False,
+        server_hostname: str | None = None,
     ) -> _CdpWebSocket:
         reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(host, port),
+            asyncio.open_connection(
+                host,
+                port,
+                ssl=use_tls or None,
+                server_hostname=server_hostname if use_tls else None,
+            ),
             timeout=timeout,
         )
-        ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
-        req = (
-            f"GET {path} HTTP/1.1\r\n"
-            f"Host: {host_header}\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {ws_key}\r\n"
-            "Sec-WebSocket-Version: 13\r\n"
-            "\r\n"
-        )
-        writer.write(req.encode("ascii"))
-        await asyncio.wait_for(writer.drain(), timeout=timeout)
-        raw_hdr = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=timeout)
-        status_line = raw_hdr.split(b"\r\n", 1)[0].decode("latin1", errors="ignore")
-        if " 101 " not in status_line:
+        try:
+            ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+            req = (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: {host_header}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {ws_key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n"
+                "\r\n"
+            )
+            writer.write(req.encode("ascii"))
+            await asyncio.wait_for(writer.drain(), timeout=timeout)
+            raw_hdr = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=timeout)
+            status_line = raw_hdr.split(b"\r\n", 1)[0].decode("latin1", errors="ignore")
+            if " 101 " not in status_line:
+                raise RuntimeError(f"CDP WebSocket handshake rejected: {status_line[:80]}")
+            expected_accept = base64.b64encode(
+                hashlib.sha1(
+                    f"{ws_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11".encode("ascii")
+                ).digest()
+            ).decode("ascii")
+            if expected_accept.encode("ascii") not in raw_hdr:
+                raise RuntimeError("CDP WebSocket handshake invalid Sec-WebSocket-Accept header")
+            return cls(reader, writer)
+        except BaseException:
             writer.close()
-            raise RuntimeError(f"CDP WebSocket handshake rejected: {status_line[:80]}")
-        expected_accept = base64.b64encode(
-            hashlib.sha1(
-                f"{ws_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11".encode("ascii")
-            ).digest()
-        ).decode("ascii")
-        if expected_accept.encode("ascii") not in raw_hdr:
-            logger.debug("CDP WebSocket handshake missing standard Sec-WebSocket-Accept header")
-        return cls(reader, writer)
+            try:
+                await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
+            except Exception:
+                pass
+            raise
 
     def _encode_frame(self, opcode: int, payload: bytes) -> bytes:
         header = bytearray([0x80 | (opcode & 0x0F)])
@@ -143,34 +163,49 @@ class _CdpWebSocket:
         masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
         return bytes(header) + masked
 
-    async def send_json(self, obj: dict[str, Any]) -> None:
+    async def send_json(self, obj: dict[str, Any], *, timeout: float = 5.0) -> None:
         raw = json.dumps(obj).encode("utf-8")
         self._writer.write(self._encode_frame(0x1, raw))
-        await self._writer.drain()
+        await asyncio.wait_for(self._writer.drain(), timeout=timeout)
 
     async def recv_json(self, timeout: float) -> dict[str, Any] | None:
+        deadline = time.monotonic() + max(0.05, timeout)
         chunks: list[bytes] = []
+        total_bytes = 0
         while True:
-            hdr = await asyncio.wait_for(self._reader.readexactly(2), timeout=timeout)
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("CDP frame read deadline exceeded")
+            hdr = await asyncio.wait_for(self._reader.readexactly(2), timeout=rem)
             fin = bool(hdr[0] & 0x80)
             opcode = hdr[0] & 0x0F
             masked = bool(hdr[1] & 0x80)
             length = hdr[1] & 0x7F
             if length == 126:
+                rem = max(0.05, deadline - time.monotonic())
                 length = struct.unpack(
-                    "!H", await asyncio.wait_for(self._reader.readexactly(2), timeout=timeout)
+                    "!H", await asyncio.wait_for(self._reader.readexactly(2), timeout=rem)
                 )[0]
             elif length == 127:
+                rem = max(0.05, deadline - time.monotonic())
                 length = struct.unpack(
-                    "!Q", await asyncio.wait_for(self._reader.readexactly(8), timeout=timeout)
+                    "!Q", await asyncio.wait_for(self._reader.readexactly(8), timeout=rem)
                 )[0]
+            if length > _MAX_CDP_FRAME_BYTES:
+                raise RuntimeError("CDP WebSocket frame exceeds max allowed size")
+            if opcode >= 0x8 and length > 125:
+                raise RuntimeError("Invalid RFC 6455 control frame length")
             mask = (
-                await asyncio.wait_for(self._reader.readexactly(4), timeout=timeout)
+                await asyncio.wait_for(
+                    self._reader.readexactly(4), timeout=max(0.05, deadline - time.monotonic())
+                )
                 if masked
                 else b""
             )
             payload = (
-                await asyncio.wait_for(self._reader.readexactly(length), timeout=timeout)
+                await asyncio.wait_for(
+                    self._reader.readexactly(length), timeout=max(0.05, deadline - time.monotonic())
+                )
                 if length
                 else b""
             )
@@ -182,11 +217,16 @@ class _CdpWebSocket:
                 return None
             if opcode == 0x9:  # Ping -> Pong
                 self._writer.write(self._encode_frame(0xA, payload))
-                await self._writer.drain()
+                await asyncio.wait_for(
+                    self._writer.drain(), timeout=max(0.05, deadline - time.monotonic())
+                )
                 continue
             if opcode == 0xA:  # Pong
                 continue
             if opcode in {0x0, 0x1, 0x2}:
+                total_bytes += len(payload)
+                if total_bytes > _MAX_CDP_FRAME_BYTES:
+                    raise RuntimeError("CDP WebSocket message exceeds max allowed size")
                 chunks.append(payload)
                 if fin:
                     text = b"".join(chunks).decode("utf-8", errors="replace")
@@ -197,10 +237,14 @@ class _CdpWebSocket:
             self._closed = True
             try:
                 self._writer.write(self._encode_frame(0x8, b""))
-                await self._writer.drain()
+                await asyncio.wait_for(self._writer.drain(), timeout=1.0)
             except Exception:
                 pass
         self._writer.close()
+        try:
+            await asyncio.wait_for(self._writer.wait_closed(), timeout=1.0)
+        except Exception:
+            pass
 
 
 async def _fetch_rendered_via_cdp(
@@ -210,12 +254,18 @@ async def _fetch_rendered_via_cdp(
     timeout_sec: int,
 ) -> tuple[int | None, str | None, str]:
     """Open an isolated tab in remote Chromium CDP sidecar, enforce SSRF, and read HTML."""
-    connect_host, port, http_base, host_header = _resolve_cdp_target(ws_url)
+    raw_parsed = urlsplit(ws_url if "://" in ws_url else f"http://{ws_url}")
+    use_tls = raw_parsed.scheme in {"https", "wss"}
+    connect_host, port, http_base, host_header = await asyncio.to_thread(
+        _resolve_cdp_target, ws_url
+    )
     cdp_headers = {"Host": host_header}
     target_id: str | None = None
     ws: _CdpWebSocket | None = None
 
-    async with httpx.AsyncClient(timeout=min(float(timeout_sec), 6.0)) as cdp_http:
+    async with httpx.AsyncClient(
+        timeout=min(float(timeout_sec), 6.0), trust_env=False
+    ) as cdp_http:
         try:
             resp = await cdp_http.put(f"{http_base}/json/new?about:blank", headers=cdp_headers)
             if resp.status_code == 405:
@@ -226,16 +276,25 @@ async def _fetch_rendered_via_cdp(
             raw_ws = str(target_info.get("webSocketDebuggerUrl") or "")
             if not raw_ws:
                 raise RuntimeError("CDP sidecar returned no webSocketDebuggerUrl")
-            ws_path = urlsplit(raw_ws).path or "/"
+            ws_parts = urlsplit(raw_ws)
+            ws_path = f"{ws_parts.path or '/'}" + (f"?{ws_parts.query}" if ws_parts.query else "")
 
             deadline = time.monotonic() + float(timeout_sec) + 2.0
             ws = await _CdpWebSocket.connect(
-                connect_host, port, ws_path, host_header, timeout=min(5.0, float(timeout_sec))
+                connect_host,
+                port,
+                ws_path,
+                host_header,
+                timeout=min(5.0, float(timeout_sec)),
+                use_tls=use_tls,
+                server_hostname=raw_parsed.hostname if use_tls else None,
             )
 
             next_id = 0
             status_code: int | None = None
             page_loaded = False
+            main_frame_id: str | None = None
+            nav_started = False
 
             async def _handle_event(msg: dict[str, Any]) -> None:
                 nonlocal next_id, status_code, page_loaded
@@ -267,12 +326,24 @@ async def _fetch_rendered_via_cdp(
                                 }
                             )
                 elif method == "Network.responseReceived":
-                    if str(params.get("type") or "") == "Document" and status_code is None:
+                    evt_frame = str(params.get("frameId") or "")
+                    is_main = not main_frame_id or not evt_frame or evt_frame == main_frame_id
+                    if (
+                        nav_started
+                        and is_main
+                        and str(params.get("type") or "") == "Document"
+                        and status_code is None
+                    ):
                         raw_status = (params.get("response") or {}).get("status")
                         if isinstance(raw_status, int):
                             status_code = raw_status
                 elif method in {"Page.loadEventFired", "Page.frameStoppedLoading"}:
-                    page_loaded = True
+                    evt_frame = str(params.get("frameId") or "")
+                    if nav_started and (
+                        method == "Page.loadEventFired"
+                        or (main_frame_id and evt_frame == main_frame_id)
+                    ):
+                        page_loaded = True
 
             async def _call(method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
                 nonlocal next_id
@@ -282,7 +353,9 @@ async def _fetch_rendered_via_cdp(
                     {"id": cmd_id, "method": method, "params": params or {}}
                 )
                 while True:
-                    rem = max(0.2, deadline - time.monotonic())
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError(f"CDP command {method} exceeded deadline")
                     msg = await ws.recv_json(timeout=rem)  # type: ignore[union-attr]
                     if msg is None:
                         raise RuntimeError("CDP WebSocket closed unexpectedly")
@@ -299,7 +372,12 @@ async def _fetch_rendered_via_cdp(
                 "Fetch.enable",
                 {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]},
             )
-            await _call("Page.navigate", {"url": target_url})
+            nav_started = True
+            nav_res = await _call("Page.navigate", {"url": target_url})
+            if nav_res.get("errorText"):
+                raise RuntimeError(f"Browser navigation failed: {nav_res['errorText']}")
+            if nav_res.get("frameId"):
+                main_frame_id = str(nav_res["frameId"])
 
             while not page_loaded and time.monotonic() < deadline:
                 try:
@@ -504,6 +582,16 @@ async def inspect_site_with_browser(
                     "note": (
                         "Site presented an access block or anti-bot challenge; paused host cleanly."
                     ),
+                }
+
+            if status_code is not None and status_code >= 400:
+                return {
+                    "website_url": normalized,
+                    "mode": "browser",
+                    "reachable": False,
+                    "site_status": "unreachable" if status_code == 404 else "blocked",
+                    "page_title": title,
+                    "note": f"Browser received HTTP {status_code}; skipped caching error page.",
                 }
 
             parsed = onsite_scraper.parse_onsite_html(normalized, html)

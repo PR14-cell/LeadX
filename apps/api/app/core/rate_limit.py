@@ -34,10 +34,19 @@ def _client_identifier(request: Request) -> str:
     return "unknown"
 
 
+_MAX_MEM_BUCKETS = 4096
+
+
 def _consume_memory_bucket(bucket_key: str, *, limit: int, window_sec: int) -> tuple[bool, int]:
     now = time.monotonic()
     cutoff = now - window_sec
     with _MEM_LOCK:
+        if bucket_key not in _MEM_BUCKETS and len(_MEM_BUCKETS) >= _MAX_MEM_BUCKETS:
+            stale = [k for k, dq in _MEM_BUCKETS.items() if not dq or dq[-1] <= cutoff]
+            for sk in stale:
+                _MEM_BUCKETS.pop(sk, None)
+            if len(_MEM_BUCKETS) >= _MAX_MEM_BUCKETS:
+                _MEM_BUCKETS.pop(next(iter(_MEM_BUCKETS)), None)
         q = _MEM_BUCKETS[bucket_key]
         while q and q[0] <= cutoff:
             q.popleft()
@@ -62,17 +71,28 @@ def _consume_redis_bucket(
         return None
     try:
         key = f"leadx:rl:{bucket_key}"
-        pipe = raw_client.pipeline()
-        pipe.incr(key)
-        pipe.ttl(key)
-        count, ttl = pipe.execute()
-        if int(ttl) < 0:
-            raw_client.expire(key, window_sec)
-            ttl = window_sec
+        lua = (
+            "local c = redis.call('INCR', KEYS[1]) "
+            "if c == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end "
+            "local t = redis.call('TTL', KEYS[1]) "
+            "if t < 0 then redis.call('EXPIRE', KEYS[1], ARGV[1]) t = tonumber(ARGV[1]) end "
+            "return {c, t}"
+        )
+        if hasattr(raw_client, "eval"):
+            count, ttl = raw_client.eval(lua, 1, key, window_sec)
+        else:
+            pipe = raw_client.pipeline()
+            pipe.incr(key)
+            pipe.ttl(key)
+            count, ttl = pipe.execute()
+            if int(ttl) < 0:
+                raw_client.expire(key, window_sec)
+                ttl = window_sec
         if int(count) > limit:
             return False, max(1, int(ttl))
         return True, 0
-    except Exception:
+    except Exception as exc:
+        logger.debug("Redis rate-limit fallback to memory (%s).", type(exc).__name__)
         return None
 
 

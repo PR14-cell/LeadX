@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.core.config import Settings, get_settings
 from app.db.session import get_db_session
 from app.main import create_app
-from app.models.core import Practice, Provider, ProviderAffiliation
+from app.models.core import Person, Practice, Provider, ProviderAffiliation
 from app.models.research import (
     DiscoveryRun,
     LeadFeedbackEvent,
@@ -36,12 +36,14 @@ from app.services import (
     ai_reasoning,
     browser_inspector,
     entity_resolution,
+    exports,
     google_maps,
     intelligence,
     job_runner,
     lead_qualifier,
     local_cache,
     onsite_scraper,
+    outbound,
     outbound_guard,
     regions,
     scoring_calibration,
@@ -1709,7 +1711,7 @@ def test_diag_mx_doh_google_fallback_when_cloudflare_timeouts(tmp_path, monkeypa
             raise httpx.ConnectTimeout("timeout reaching cloudflare-dns.com")
         return httpx.Response(
             200,
-            json={"Status": 0, "Answer": [{"data": "10 mail.nyclinic.org."}]},
+            json={"Status": 0, "Answer": [{"type": 15, "data": "10 mail.nyclinic.org."}]},
             request=httpx.Request(method, url),
         )
 
@@ -1775,3 +1777,229 @@ def test_diag_cdp_sidecar_endpoint_and_raw_ws_fallback(tmp_path, monkeypatch) ->
     assert result["mode"] == "browser"
     assert result["reachable"] is True
     assert result["email"] == "care@hudsongyn.com"
+
+
+def test_diag_batch1_vault_raise_on_error_and_put_409(tmp_path, practice_engine) -> None:
+    """Corrupt vault raises when raise_on_error=True and PUT /secrets returns 409."""
+    _app, client, settings, _ = _make_dev_app_and_client(tmp_path, practice_engine)
+    vault_path = secrets_vault.vault_file_path(settings)
+    vault_path.parent.mkdir(parents=True, exist_ok=True)
+    vault_path.write_bytes(b"corrupted-vault-payload-not-valid-json")
+
+    with pytest.raises(secrets_vault.VaultError):
+        secrets_vault.load_vault(settings, raise_on_error=True)
+
+    # Default read path stays backward-compatible and returns an empty VaultPayload
+    assert secrets_vault.load_vault(settings).gemini_api_key is None
+
+    with client:
+        resp = client.put(
+            "/api/v1/research/secrets",
+            json={"gemini_api_key": "AIzaSyShouldNotOverwriteCorruptVault"},
+        )
+        assert resp.status_code == 409, resp.text
+        assert vault_path.read_bytes() == b"corrupted-vault-payload-not-valid-json"
+
+
+def test_diag_batch1_ai_model_validation_thoughts_tokens_and_boundaries(monkeypatch) -> None:
+    """Reject path-injection model names, count thoughtsTokenCount, avoid substring hits."""
+    ok, msg = ai_reasoning.verify_gemini_key("AIzaSyFakeKey", model_name="../evil/path")
+    assert ok is False
+    assert "Invalid Gemini model name" in msg
+
+    def _mock_gemini(_client, method, url, **_kwargs):
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "verification_confidence": 88.0,
+                                            "match_status": "VERIFIED_HIGH_CONFIDENCE",
+                                            "ai_reasoning": "Matched",
+                                            "discrepancies": [],
+                                            "detected_ehr_tech": [],
+                                            "detected_patient_portal": None,
+                                            "b2b_sales_angle": "Pitch",
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 100,
+                    "candidatesTokenCount": 25,
+                    "thoughtsTokenCount": 75,
+                },
+            },
+            request=httpx.Request(method, url),
+        )
+
+    monkeypatch.setattr("app.services.outbound_guard.guarded_sync_request", _mock_gemini)
+    req = AICrossReferenceRequest(
+        npi="1234567890",
+        practice_name="Heart Center",
+        npi_official_address="100 Main St, Chicago, IL 60601",
+        city="Chicago",
+        state="IN",
+        website_text_sample="An epic story of clinical care in Springfield.",
+    )
+    llm_resp = ai_reasoning.cross_reference_with_gemini(req, "AIzaSyFakeKey", "gemini-2.5-flash")
+    assert llm_resp.completion_tokens == 100
+
+    heur = ai_reasoning.heuristic_cross_reference(
+        AICrossReferenceRequest(
+            npi="1234567890",
+            practice_name="Heart Center",
+            npi_official_address="100 Main St, Chicago, IN 46204",
+            city="Chicago",
+            state="IN",
+            website_text_sample="An epic journey of medicine for patients.",
+        )
+    )
+    assert "Epic" not in heur.detected_ehr_tech
+    assert not any(d.field == "state" for d in heur.discrepancies)
+
+
+def test_diag_batch2_regions_address_suite_domains_and_outbound_guard() -> None:
+    """Verify state matching, FL ZIP suite parsing, .co.uk root, search unwrap, guard rules."""
+    assert regions.state_matches_requested("US", "Maryland", ["MA"]) is False
+    assert regions.state_matches_requested("US", "Minnesota", ["MI"]) is False
+    assert regions.state_matches_requested("US", "New York", ["NE"]) is False
+    assert regions.state_matches_requested("UK", "ENG", ["LDN"]) is True
+
+    parsed_fl = entity_resolution.parse_address_parts("123 Main St, Miami, FL 33101, USA")
+    assert parsed_fl.suite == ""
+
+    assert onsite_scraper._root_domain("clinic.co.uk") == "clinic.co.uk"
+
+    encoded = base64.urlsafe_b64encode(b"https://clinic.org/about").decode("ascii").rstrip("=")
+    bing_escaped = f"https://www.bing.com/ck/a?!&amp;p=1&amp;u=a1{encoded}&amp;ntb=1"
+    assert search_engines._unwrap_search_href(bing_escaped) == "https://clinic.org/about"
+    ddg_escaped = "https://duckduckgo.com/l/?kh=1&amp;uddg=https%3A%2F%2Fclinic.org%2Fcontact"
+    assert search_engines._unwrap_search_href(ddg_escaped) == "https://clinic.org/contact"
+
+    assert outbound.is_safe_browser_request_url("https://clinic.com/#/book") is True
+
+    outbound_guard.reset_all_guards()
+    policy = outbound_guard.HostGuardPolicy(
+        min_delay_ms=1,
+        jitter_ms=0,
+        max_retries=0,
+        backoff_base_ms=1,
+        circuit_failures=2,
+        circuit_cooldown_sec=30,
+    )
+    outbound_guard.set_runtime_policy(policy)
+    try:
+        for _ in range(3):
+            res = outbound_guard.run_sync_with_host_guard(
+                "https://notfound.example.org/page",
+                lambda: (404, None),
+            )
+            assert res == (404, None)
+        report = {r["host"]: r for r in outbound_guard.get_host_health_report()}
+        assert report["notfound.example.org"]["state"] == "healthy"
+
+        outbound_guard.record_host_failure(
+            "flaky.example.org",
+            policy=policy,
+            status_code=503,
+            reason="upstream 503",
+            trip_immediately=True,
+        )
+        outbound_guard.record_host_success("flaky.example.org", status_code=200)
+        report_after = {r["host"]: r for r in outbound_guard.get_host_health_report()}
+        assert report_after["flaky.example.org"]["state"] == "open"
+    finally:
+        outbound_guard.set_runtime_policy(None)
+        outbound_guard.reset_all_guards()
+
+
+def test_diag_batch3_exports_local_cache_job_runner_and_config(
+    tmp_path, practice_engine, monkeypatch
+) -> None:
+    """Verify formula guard, empty Excel export, cache counts/pruning, NPI hint, explicit False."""
+    assert exports._safe_cell("  +1+1") == "'  +1+1"
+
+    with Session(practice_engine) as s:
+        buf = exports.generate_leads_excel(s, practice_ids=[])
+        wb = openpyxl.load_workbook(io.BytesIO(buf.getvalue()))
+        assert wb["Leads Overview"].max_row == 1
+
+        prac = Practice(
+            practice_name="Hint Resolve Clinic",
+            normalized_name="hint resolve clinic",
+            first_discovered_at=datetime.now(UTC),
+        )
+        person = Person(
+            first_name="Hint",
+            last_name="Doctor",
+            full_name="Hint Doctor",
+            normalized_name="hint doctor",
+        )
+        s.add_all([prac, person])
+        s.flush()
+        prov = Provider(
+            person_id=person.id,
+            npi="1777666555",
+            primary_specialty="Cardiology",
+            first_discovered_at=datetime.now(UTC),
+        )
+        s.add(prov)
+        s.flush()
+        s.add(ProviderAffiliation(practice_id=prac.id, provider_id=prov.id, is_primary=True))
+        s.commit()
+
+        resolved = job_runner.resolve_subject_for_lead_hint(
+            s, practice_name="Other Name", npi="1777666555"
+        )
+        assert resolved is not None and resolved.practice_id == prac.id
+
+    cache_db = str(tmp_path / "batch3-cache.sqlite")
+    written = local_cache.replace_saved_leads(
+        cache_db,
+        [
+            {"id": "", "facility_name": "Skip Empty"},
+            {"id": "dup-1", "facility_name": "First Copy"},
+            {"id": "dup-1", "facility_name": "Second Copy"},
+            {"id": "ok-2", "facility_name": "Valid Lead"},
+        ],
+    )
+    assert written == 3
+    saved = local_cache.list_saved_leads(cache_db)
+    assert len(saved) == 2
+    assert {row["id"] for row in saved} == {"dup-1", "ok-2"}
+
+    # Verify search_history pruning caps rows to _MAX_HISTORY_ROWS
+    monkeypatch.setattr(local_cache, "_MAX_HISTORY_ROWS", 3)
+    for idx in range(5):
+        local_cache.record_history(
+            cache_db,
+            cache_key=f"k-{idx}",
+            query_summary=f"Query {idx}",
+            country="US",
+            state="IL",
+            city="Chicago",
+            postal_code=None,
+            category="Cardiology",
+            office_size="any",
+            total_count=1,
+            duplicates_removed=0,
+            emails_found=0,
+            source_mode="live",
+            from_cache=False,
+            revalidated=False,
+            response_dict={"items": []},
+        )
+    assert len(local_cache.list_history(cache_db, limit=20)) == 3
+
+    monkeypatch.setenv("STANDALONE_MODE", "true")
+    cfg = Settings(_env_file=None, standalone_mode=False)
+    assert cfg.standalone_mode is False

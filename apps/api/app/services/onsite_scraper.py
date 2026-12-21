@@ -139,11 +139,21 @@ class OnsiteIntelligence:
     from_cache: bool = False
 
 
+_MULTIPART_PUBLIC_SUFFIXES = {
+    "co.uk", "org.uk", "gov.uk", "ac.uk", "nhs.uk", "me.uk",
+    "com.au", "net.au", "org.au", "edu.au", "gov.au",
+    "co.in", "org.in", "net.in", "gov.in", "ac.in", "edu.in",
+    "co.nz", "org.nz", "com.br", "co.jp", "co.za", "com.mx",
+}
+
+
 def _root_domain(host: str | None) -> str:
-    clean = (host or "").lower().strip()
+    clean = (host or "").lower().strip().rstrip(".")
     if clean.startswith("www."):
         clean = clean[4:]
     parts = clean.split(".")
+    if len(parts) >= 3 and ".".join(parts[-2:]) in _MULTIPART_PUBLIC_SUFFIXES:
+        return ".".join(parts[-3:])
     if len(parts) >= 2:
         return ".".join(parts[-2:])
     return clean
@@ -578,14 +588,15 @@ def _normalize_https_url(url: str) -> str | None:
     cleaned = url.strip()
     if not cleaned:
         return None
-    if cleaned.startswith("http://"):
+    if cleaned.lower().startswith("http://"):
         cleaned = "https://" + cleaned[len("http://") :]
-    elif not cleaned.startswith("https://"):
+    elif not cleaned.lower().startswith("https://"):
         cleaned = "https://" + cleaned
     parsed = urlsplit(cleaned)
     if not parsed.hostname or parsed.hostname.endswith((".example.org", ".example.com")):
         return None
-    return f"https://{parsed.netloc}{parsed.path or ''}"
+    query_part = f"?{parsed.query}" if parsed.query else ""
+    return f"https://{parsed.netloc}{parsed.path or ''}{query_part}"
 
 
 async def check_email_mx_valid(
@@ -631,7 +642,11 @@ async def check_email_mx_valid(
                 data = resp.json()
                 status_code = data.get("Status")
                 answers = data.get("Answer") or []
-                valid = bool(status_code == 0 and len(answers) > 0)
+                has_mx = any(
+                    isinstance(ans, dict) and int(ans.get("type") or 0) == 15
+                    for ans in answers
+                )
+                valid = bool(status_code == 0 and has_mx)
                 if cache_db_path:
                     local_cache.set_cached_onsite(
                         cache_db_path, cache_key, {"mx_valid": valid}, ttl_hours=168
@@ -859,8 +874,8 @@ async def scrape_onsite_website(
         mx_valid = await check_email_mx_valid(parsed.email, cache_db_path=cache_db_path)
         parsed.email_mx_valid = mx_valid
         if cache_db_path and mx_valid is not None:
-            cache_key = urlsplit(parsed.website_url).hostname or parsed.website_url
+            orig_key = urlsplit(_normalize_https_url(url) or url).hostname or url
             local_cache.set_cached_onsite(
-                cache_db_path, cache_key, asdict(parsed), ttl_hours=ttl_hours
+                cache_db_path, orig_key, asdict(parsed), ttl_hours=ttl_hours
             )
     return parsed

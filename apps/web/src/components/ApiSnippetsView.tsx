@@ -6,10 +6,12 @@ import { Copy, Check } from "lucide-react";
 export const ApiSnippetsView: React.FC = () => {
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
 
-  const curlCode = `curl -X POST "http://127.0.0.1:8000/api/v1/research/discover" \\
+  const curlCode = `curl -X POST "http://localhost:3000/api/v1/research/discover" \\
+  -H "Authorization: Bearer <ACCESS_TOKEN>" \\
   -H "Content-Type: application/json" \\
   -d '{
     "category": "Cardiology",
+    "country": "US",
     "state": "IL",
     "city": "Chicago",
     "postal_code": "60611",
@@ -20,9 +22,11 @@ export const ApiSnippetsView: React.FC = () => {
   const pythonCode = `import requests
 
 resp = requests.post(
-    "http://127.0.0.1:8000/api/v1/research/discover",
+    "http://localhost:3000/api/v1/research/discover",
+    headers={"Authorization": "Bearer <ACCESS_TOKEN>"},
     json={
         "category": "Cardiology",
+        "country": "US",
         "state": "IL",
         "postal_code": "60611",
         "limit": 25,
@@ -37,7 +41,22 @@ print(data["total_count"], data["items"])`;
   ];
 
   const handleCopy = (code: string, index: number) => {
-    navigator.clipboard.writeText(code);
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(code).catch(() => {});
+    } else if (typeof document !== "undefined") {
+      const ta = document.createElement("textarea");
+      ta.value = code;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand("copy");
+      } catch {
+        // Ignore unsupported clipboard
+      }
+      document.body.removeChild(ta);
+    }
     setCopiedIndex(index);
     setTimeout(() => setCopiedIndex(null), 1800);
   };

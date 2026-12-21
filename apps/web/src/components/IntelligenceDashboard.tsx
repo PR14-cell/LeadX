@@ -48,8 +48,10 @@ export const IntelligenceDashboard: React.FC<IntelligenceDashboardProps> = ({
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const loadSeqRef = React.useRef(0);
 
   const loadAll = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setErrorMsg(null);
     try {
@@ -60,15 +62,19 @@ export const IntelligenceDashboard: React.FC<IntelligenceDashboardProps> = ({
         fetchStrategies().catch(() => []),
         fetchScoringVersions().catch(() => []),
       ]);
+      if (seq !== loadSeqRef.current) return;
       setTelemetry(tel);
       setQueueItems(q);
       setRuns(r);
       setStrategies(strats);
       setScoringVersions(scores);
     } catch (err: unknown) {
+      if (seq !== loadSeqRef.current) return;
       setErrorMsg(err instanceof Error ? err.message : "Failed to load intelligence telemetry");
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [queueFilter]);
 

@@ -38,8 +38,8 @@ def _safe_cell(value: Any) -> Any:
     if isinstance(value, str):
         stripped = value.lstrip()
         if value and (
-            value[0] in ("=", "+", "-", "@", "\t", "\r")
-            or (stripped and stripped[0] in ("=", "@"))
+            value[0] in ("=", "+", "-", "@", "\t", "\r", "\n")
+            or (stripped and stripped[0] in ("=", "+", "-", "@"))
         ):
             return "'" + value
     return value
@@ -126,9 +126,14 @@ def generate_leads_excel(
         selectinload(Practice.locations),
         selectinload(Practice.employees),
     )
-    if practice_ids:
-        stmt = stmt.where(Practice.id.in_(practice_ids))
-    practices = session.scalars(stmt).all()
+    if practice_ids is not None:
+        if len(practice_ids) == 0:
+            practices: list[Practice] = []
+        else:
+            stmt = stmt.where(Practice.id.in_(practice_ids))
+            practices = list(session.scalars(stmt).all())
+    else:
+        practices = list(session.scalars(stmt).all())
 
     for p in practices:
         score = calculate_lead_score(session, p.id)

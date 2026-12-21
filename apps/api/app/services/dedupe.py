@@ -81,14 +81,19 @@ def _merge_lead_dicts(primary: dict[str, Any], incoming: dict[str, Any]) -> dict
     merged = {**primary}
     fill_fields = (
         "provider_name",
+        "npi_status",
         "email",
+        "email_mx_valid",
         "website_url",
         "google_maps_url",
         "doximity_url",
         "healthgrades_url",
+        "yelp_url",
         "linkedin_url",
         "facebook_url",
         "instagram_url",
+        "twitter_url",
+        "detected_portal",
         "rating",
         "reviews_count",
         "address",
@@ -99,6 +104,31 @@ def _merge_lead_dicts(primary: dict[str, Any], incoming: dict[str, Any]) -> dict
     for field in fill_fields:
         if not merged.get(field) and incoming.get(field):
             merged[field] = incoming[field]
+    if (
+        (not merged.get("npi") or merged.get("npi") == "Unmatched")
+        and incoming.get("npi")
+        and incoming.get("npi") != "Unmatched"
+    ):
+        merged["npi"] = incoming["npi"]
+    for list_field in ("external_verified_sources", "data_quality_issues"):
+        comb = [*(merged.get(list_field) or []), *(incoming.get(list_field) or [])]
+        if comb:
+            seen_j: set[str] = set()
+            deduped_l: list[Any] = []
+            for entry in comb:
+                k = str(entry)
+                if k not in seen_j:
+                    seen_j.add(k)
+                    deduped_l.append(entry)
+            merged[list_field] = deduped_l
+
+    merged_ev = merged.get("field_evidence")
+    incoming_ev = incoming.get("field_evidence")
+    if isinstance(merged_ev, dict) or isinstance(incoming_ev, dict):
+        combined_ev: dict[str, Any] = dict(incoming_ev) if isinstance(incoming_ev, dict) else {}
+        if isinstance(merged_ev, dict):
+            combined_ev.update(merged_ev)
+        merged["field_evidence"] = combined_ev
 
     # Combine unique emails and EHRs
     combined_emails = list(
@@ -178,7 +208,11 @@ def deduplicate_records_with_resolution(
                 break
             if decision.disposition == "ambiguous":
                 ambiguous_pairs.append((existing, candidate, decision))
-            if dedupe_shared_directors and cand_director:
+            if (
+                dedupe_shared_directors
+                and cand_director
+                and decision.disposition != "separate"
+            ):
                 ex_director = _normalize_director_name(existing.get("provider_name"))
                 ex_dom = entity_resolution.extract_owned_domain(existing.get("website_url"))
                 ex_city = (existing.get("city") or "").strip().lower()

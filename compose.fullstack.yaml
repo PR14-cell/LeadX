@@ -104,13 +104,13 @@ services:
 
   api:
     build:
-      context: https://github.com/PR14-cell/LeadX.git#main:apps/api
+      context: ./apps/api
       dockerfile: Dockerfile
     restart: unless-stopped
     environment:
       STANDALONE_MODE: ${STANDALONE_MODE:-false}
-      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://healthcare_runtime:leadx-local-runtime-password@db:5432/healthcare_leads}
-      REDIS_URL: ${REDIS_URL:-redis://:leadx-local-redis-password@redis:6379/0}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://${POSTGRES_APP_USER:-healthcare_runtime}:${POSTGRES_APP_PASSWORD:-leadx-local-runtime-password}@db:5432/${POSTGRES_DB:-healthcare_leads}}
+      REDIS_URL: ${REDIS_URL:-redis://:${REDIS_PASSWORD:-leadx-local-redis-password}@redis:6379/0}
       POSTGRES_USER: ${POSTGRES_USER:-healthcare_app}
       POSTGRES_APP_USER: ${POSTGRES_APP_USER:-healthcare_runtime}
       APP_ENV: ${APP_ENV:-production}
@@ -167,7 +167,7 @@ services:
 
   web:
     build:
-      context: https://github.com/PR14-cell/LeadX.git#main:apps/web
+      context: ./apps/web
       dockerfile: Dockerfile
     restart: unless-stopped
     environment:
@@ -179,7 +179,7 @@ services:
       api:
         condition: service_healthy
     networks:
-      - api-egress
+      - app-internal
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 30s
@@ -197,13 +197,13 @@ services:
 
   api-migrate:
     build:
-      context: https://github.com/PR14-cell/LeadX.git#main:apps/api
+      context: ./apps/api
       dockerfile: Dockerfile
     profiles: ["migration"]
     command: ["alembic", "upgrade", "head"]
     restart: "no"
     environment:
-      MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:-postgresql+psycopg://healthcare_app:leadx-local-bootstrap-password@db:5432/healthcare_leads}
+      MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:-postgresql+psycopg://${POSTGRES_USER:-healthcare_app}:${POSTGRES_PASSWORD:-leadx-local-bootstrap-password}@db:5432/${POSTGRES_DB:-healthcare_leads}}
     depends_on:
       db:
         condition: service_healthy
@@ -265,13 +265,17 @@ services:
     image: chromedp/headless-shell:latest
     profiles: ["browser"]
     restart: unless-stopped
-    shm_size: 2gb
+    shm_size: 1g
     networks:
       - api-egress
-      - app-internal
     mem_limit: ${BROWSER_MEMORY_LIMIT:-1536m}
     security_opt:
       - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 networks:
   app-internal:

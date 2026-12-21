@@ -241,7 +241,8 @@ async def batch_enrich_npi_items(
 
         if enrich_ai_score:
             try:
-                ai_res = ai_service.execute_ai_cross_reference(
+                ai_res = await asyncio.to_thread(
+                    ai_service.execute_ai_cross_reference,
                     AICrossReferenceRequest(
                         npi=npi_num,
                         practice_name=rec.display_name,
@@ -251,7 +252,7 @@ async def batch_enrich_npi_items(
                         npi_official_address=f"{city or ''}, {state or ''}".strip(", "),
                         npi_taxonomy=specialty,
                     ),
-                    settings=settings,
+                    settings,
                 )
                 verif_score = round((verif_score + ai_res.verification_confidence) / 2.0, 1)
                 if enrich_ehr and ai_res.detected_ehr_tech:
@@ -286,6 +287,7 @@ async def batch_enrich_npi_items(
             service_recommendations=svc_recs,
         )
 
+    clean_npis = list(dict.fromkeys(clean_npis))
     async with httpx.AsyncClient(timeout=4.0) as client:
         tasks = [_fetch_one(npi_num, client) for npi_num in clean_npis]
         return list(await asyncio.gather(*tasks))
@@ -644,11 +646,17 @@ async def discover_all_sources(
             "google_maps": request.sources.google_maps,
             "gmaps_connected": google_maps_connected,
             "websites": request.sources.websites,
+            "search_engines": request.sources.search_engines,
             "social_media": request.sources.social_media,
             "doximity": request.sources.doximity,
             "ai_cross_reference": request.sources.ai_cross_reference,
             "ai_mode": ai_cache_mode,
             "allow_demo": request.allow_demo_fallback,
+            "rdap_enabled": (
+                vault_raw.rdap_lookup_enabled
+                if vault_raw.rdap_lookup_enabled is not None
+                else settings.rdap_lookup_enabled
+            ),
         }
     )
 
@@ -752,15 +760,17 @@ async def discover_all_sources(
 
     # Expand (category, state, city, zip) query combinations cleanly (<= 12 targets)
     query_combos: list[tuple[str, str, str | None, str | None]] = []
+    combos_truncated = False
     for cat_item in effective_categories:
         for st_item in effective_states:
             for t_city, t_zip in batch_targets:
-                query_combos.append((cat_item, st_item, t_city, t_zip))
                 if len(query_combos) >= 12:
+                    combos_truncated = True
                     break
-            if len(query_combos) >= 12:
+                query_combos.append((cat_item, st_item, t_city, t_zip))
+            if combos_truncated:
                 break
-        if len(query_combos) >= 12:
+        if combos_truncated:
             break
 
     # 1. Fetch Google Maps Places, CMS NPPES, and Care Compare / UK CQC across batch targets
@@ -2123,10 +2133,7 @@ async def discover_all_sources(
                     strategy_thresholds.get("ambiguous_ai_trigger_high", 85.0)
                 ),
             )
-            if tier == "skip" and (
-                d.get("business_status") == "CLOSED_PERMANENTLY"
-                or not (ai_overrides and ai_overrides.ai_api_key)
-            ):
+            if tier == "skip":
                 planner_stats["ai_calls_skipped"] = int(planner_stats["ai_calls_skipped"]) + 1
                 d["ai_reasoning"] = f"{d.get('ai_reasoning', '')} ({tier_reason})".strip()
                 return
@@ -2188,7 +2195,13 @@ async def discover_all_sources(
                 d["b2b_sales_angle"] = ai_res.b2b_sales_angle
                 d["_ai_model_used"] = ai_res.llm_model_used
 
-        await asyncio.gather(*[_verify_item(d) for d in kept_dicts])
+        async def _safe_verify_item(d: dict[str, Any]) -> None:
+            try:
+                await _verify_item(d)
+            except Exception as ai_exc:
+                logger.warning("AI verification skipped for lead (%s).", type(ai_exc).__name__)
+
+        await asyncio.gather(*[_safe_verify_item(d) for d in kept_dicts])
 
     for d in kept_dicts:
         d.pop("_has_rec", None)
@@ -2357,16 +2370,29 @@ async def discover_all_sources(
         items=final_items,
     )
 
+    if combos_truncated:
+        run_warnings.append(
+            "Search combinations capped at 12 targets per run; "
+            "narrow states or categories for full coverage."
+        )
     response_dict = response.model_dump()
-    cached_at = local_cache.set_cached_query(
-        cache_path,
-        cache_key,
-        query_summary=query_summary,
-        response_dict=response_dict,
-        ttl_hours=settings.discovery_cache_ttl_hours,
+    should_cache_query = (
+        source_mode != "offline_fallback"
+        and not is_demo_run
+        and cms_lookup_errors == 0
+        and gmaps_lookup_errors == 0
+        and not places_quota_paused
     )
-    response.cached_at = cached_at
-    response_dict["cached_at"] = cached_at
+    if should_cache_query:
+        cached_at = local_cache.set_cached_query(
+            cache_path,
+            cache_key,
+            query_summary=query_summary,
+            response_dict=response_dict,
+            ttl_hours=settings.discovery_cache_ttl_hours,
+        )
+        response.cached_at = cached_at
+        response_dict["cached_at"] = cached_at
 
     history_id = local_cache.record_history(
         cache_path,
@@ -2411,14 +2437,16 @@ async def enrich_csv_rows(
         async with sem:
             name = row.name.strip()
             city = (row.city or "").strip() or "Unknown"
-            state = (row.state or "").strip().upper() or "US"
-            country = (row.country or "US").strip().upper()
+            state = (row.state or "").strip().upper() or None
+            country = region_service.normalize_country_code(row.country or "US") or "US"
             zip_code = (row.postal_code or "").strip() or None
             phone = (row.phone or "").strip() or None
             website_url = (row.website_url or "").strip() or None
             npi_val = (row.npi or "").strip() or None
             specialty = (row.specialty or "Healthcare Practice").strip()
-            addr_full = ", ".join(p for p in [city, state, zip_code] if p and p != "Unknown")
+            addr_full = ", ".join(
+                p for p in [city, state, zip_code] if p and p != "Unknown"
+            )
 
             rec: npi_service.NPIRecord | None = None
             cms_failed = False
@@ -2429,12 +2457,13 @@ async def enrich_csv_rows(
                         params["number"] = npi_val
                     else:
                         params["organization_name"] = name
-                        if state and len(state) == 2:
+                        if state and len(state) == 2 and state != "US":
                             params["state"] = state
                         if city and city != "Unknown":
                             params["city"] = city
                     cms_res = await npi_service.query_cms_registry(
                         params,
+                        client=csv_client,
                         timeout=4.0,
                         base_url=effective.cms_npi_url,
                         api_key=effective.cms_npi_api_key,
@@ -2494,30 +2523,33 @@ async def enrich_csv_rows(
             detected_portal = onsite.detected_portal if onsite else None
 
             if payload.ai_cross_reference:
-                ai_res = await asyncio.to_thread(
-                    ai_service.execute_ai_cross_reference,
-                    AICrossReferenceRequest(
-                        npi=npi_val,
-                        practice_name=name,
-                        city=city,
-                        state=state,
-                        phone=phone,
-                        website_url=website_url,
-                        website_text_sample=onsite.text_sample if onsite else "",
-                        npi_official_name=rec.organization_name if rec else None,
-                        npi_official_address=addr_full,
-                        npi_taxonomy=specialty,
-                    ),
-                    settings,
-                )
-                ai_conf = ai_res.verification_confidence
-                match_status = ai_res.match_status
-                ai_reason = ai_res.ai_reasoning
-                ai_model = ai_res.llm_model_used
-                for tech in ai_res.detected_ehr_tech:
-                    if tech not in detected_ehr:
-                        detected_ehr.append(tech)
-                detected_portal = detected_portal or ai_res.detected_patient_portal
+                try:
+                    ai_res = await asyncio.to_thread(
+                        ai_service.execute_ai_cross_reference,
+                        AICrossReferenceRequest(
+                            npi=npi_val,
+                            practice_name=name,
+                            city=city,
+                            state=state or "",
+                            phone=phone,
+                            website_url=website_url,
+                            website_text_sample=onsite.text_sample if onsite else "",
+                            npi_official_name=rec.organization_name if rec else None,
+                            npi_official_address=addr_full,
+                            npi_taxonomy=specialty,
+                        ),
+                        settings,
+                    )
+                    ai_conf = ai_res.verification_confidence
+                    match_status = ai_res.match_status
+                    ai_reason = ai_res.ai_reasoning
+                    ai_model = ai_res.llm_model_used
+                    for tech in ai_res.detected_ehr_tech:
+                        if tech not in detected_ehr:
+                            detected_ehr.append(tech)
+                    detected_portal = detected_portal or ai_res.detected_patient_portal
+                except Exception as ai_exc:
+                    logger.warning("CSV AI cross-ref skipped (%s).", type(ai_exc).__name__)
 
             npi_status = (
                 ("verified" if rec.addresses else "partially_enriched")
@@ -2698,9 +2730,10 @@ async def enrich_csv_rows(
                 "_ai_model": ai_model,
             }
 
-    enriched_dicts = list(
-        await asyncio.gather(*[_enrich_row(i, row) for i, row in enumerate(payload.rows)])
-    )
+    async with httpx.AsyncClient(timeout=6.0) as csv_client:
+        enriched_dicts = list(
+            await asyncio.gather(*[_enrich_row(i, row) for i, row in enumerate(payload.rows)])
+        )
     ai_model_used = next(
         (d.pop("_ai_model") for d in enriched_dicts if "_ai_model" in d),
         "Rule-based check",

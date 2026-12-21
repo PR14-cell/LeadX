@@ -282,7 +282,6 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
   } | null>(null);
 
   const finalizeCompletedBgRun = async (finalRun: BackgroundDiscoveryRun) => {
-    setStoredBgRunId(null);
     const historyId =
       finalRun.result_summary?.history_id || finalRun.cursor_state?.history_id || null;
     if (historyId) {
@@ -305,6 +304,7 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
         leads: apiResponse.items,
       });
     }
+    setStoredBgRunId(null);
     setActiveBgRun(null);
   };
 
@@ -411,11 +411,11 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
           }
         }
         const recentRuns = await fetchDiscoveryRuns().catch(() => []);
-        if (!active) return;
+        if (!active || abortControllerRef.current) return;
         const activeOnServer = recentRuns.find(
           (r) => r.status === "running" || r.status === "queued"
         );
-        if (activeOnServer) {
+        if (activeOnServer && !abortControllerRef.current) {
           setBackgroundMode(true);
           await attachToBackgroundRun(activeOnServer.id, activeOnServer);
         }
@@ -502,7 +502,7 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
       return `All ${country} ${regionPlural} (${selectableRegions.length || 1})`;
     }
     if (selectedStates.length === 0) {
-      return `Select ${regionPlural}...`;
+      return `All ${country} ${regionPlural}`;
     }
     if (selectedStates.length <= 2) {
       return selectedStates
@@ -542,6 +542,16 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
         });
       }
     } catch (err) {
+      // Refresh authoritative server status so pause/cancel conflicts never strand UI
+      const fresh = await fetchBackgroundDiscoveryRun(activeBgRun.id).catch(() => null);
+      if (fresh) {
+        if (fresh.status === "succeeded") {
+          await finalizeCompletedBgRun(fresh).catch(() => {});
+        } else {
+          setActiveBgRun(fresh);
+          setLiveCounters(mapRunToCounters(fresh));
+        }
+      }
       setSearchError(
         err instanceof Error && err.message.trim()
           ? err.message
@@ -634,6 +644,7 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
     setIsLocationMenuOpen(false);
 
     if (backgroundMode) {
+      stoppedByUserRef.current = false;
       setLiveCounters({
         stage: "Queueing background sweep...",
         mapsFound: 0,
@@ -647,6 +658,11 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
       setIsExtracting(true);
       try {
         const createdRun = await launchBackgroundDiscoveryRun(requestPayload);
+        if (stoppedByUserRef.current) {
+          await controlDiscoveryRun(createdRun.id, "cancel").catch(() => {});
+          setIsExtracting(false);
+          return;
+        }
         await attachToBackgroundRun(createdRun.id, createdRun);
       } catch (err) {
         setIsExtracting(false);
@@ -1018,24 +1034,19 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
 
           <div className="lg:col-span-3 relative">
             <label className="block text-xs font-medium text-zinc-700 mb-1">
-              {countryMeta.regionLabel}s
+              {regionPlural.charAt(0).toUpperCase() + regionPlural.slice(1)}
             </label>
             <button
               type="button"
+              disabled={country === "ALL"}
               onClick={() => {
                 setIsLocationMenuOpen((v) => !v);
                 setIsCategoryMenuOpen(false);
               }}
               aria-label="Select states or regions"
-              className="w-full rounded-md border border-zinc-300 bg-white py-1.5 px-2.5 text-left text-[13px] text-zinc-900 flex items-center justify-between hover:border-zinc-400 focus:border-zinc-900 focus:outline-none"
+              className="w-full rounded-md border border-zinc-300 bg-white py-1.5 px-2.5 text-left text-[13px] text-zinc-900 flex items-center justify-between hover:border-zinc-400 focus:border-zinc-900 focus:outline-none disabled:bg-zinc-50 disabled:text-zinc-400 disabled:cursor-not-allowed"
             >
-              <span
-                className={`truncate ${
-                  country !== "ALL" && !isAllStatesSelected && selectedStates.length === 0
-                    ? "text-zinc-400"
-                    : "text-zinc-900"
-                }`}
-              >
+              <span className="truncate text-zinc-900">
                 {formatStatesButtonLabel()}
               </span>
               <ChevronDown className="h-3.5 w-3.5 text-zinc-400 shrink-0 ml-1" />
@@ -1049,7 +1060,7 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
                     type="text"
                     value={stateSearch}
                     onChange={(e) => setStateSearch(e.target.value)}
-                    placeholder={`Filter ${countryMeta.regionLabel.toLowerCase()}s...`}
+                    placeholder={`Filter ${regionPlural}...`}
                     className="w-full rounded border border-zinc-200 py-1.5 pl-7 pr-2 text-xs text-zinc-900 focus:border-zinc-900 focus:outline-none"
                   />
                 </div>
@@ -1063,7 +1074,7 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
                     {isAllStatesSelected && <Check className="h-3 w-3 text-zinc-900" />}
                     <span>
                       {isAllStatesSelected
-                        ? `All ${countryMeta.regionLabel.toLowerCase()}s active (click one below)`
+                        ? `All ${regionPlural} (click below to narrow)`
                         : "Select All"}
                     </span>
                   </button>

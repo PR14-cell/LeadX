@@ -44,7 +44,7 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/50 backdrop-blur-xs p-4">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/50 backdrop-blur-sm p-4">
       <div className="w-full max-w-md rounded-xl border border-zinc-200 bg-white shadow-xl overflow-hidden">
         <div className="border-b border-zinc-100 bg-zinc-50 px-6 py-4 flex items-center space-x-2.5">
           {initialized ? (

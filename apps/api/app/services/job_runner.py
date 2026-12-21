@@ -12,7 +12,14 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
-from app.models.core import Location, Practice, PracticeSpecialty, Specialty
+from app.models.core import (
+    Location,
+    Practice,
+    PracticeSpecialty,
+    Provider,
+    ProviderAffiliation,
+    Specialty,
+)
 from app.models.research import (
     DiscoveryRun,
     DuplicateCandidate,
@@ -158,7 +165,28 @@ def resolve_subject_for_lead_hint(
     norm_name = normalize_name(practice_name) or practice_name.strip().lower()
 
     practice: Practice | None = None
-    if norm_domain:
+    if norm_npi:
+        ev_subj_id = session.scalar(
+            select(ResearchEvidence.subject_id)
+            .where(
+                ResearchEvidence.field_name == "npi",
+                ResearchEvidence.observed_value == norm_npi,
+            )
+            .limit(1)
+        )
+        if ev_subj_id is not None:
+            subj = session.get(ResearchSubject, ev_subj_id)
+            if subj is not None and subj.practice_id is not None:
+                practice = session.get(Practice, subj.practice_id)
+        if practice is None:
+            practice = session.scalar(
+                select(Practice)
+                .join(ProviderAffiliation, ProviderAffiliation.practice_id == Practice.id)
+                .join(Provider, Provider.id == ProviderAffiliation.provider_id)
+                .where(Provider.npi == norm_npi)
+                .limit(1)
+            )
+    if practice is None and norm_domain:
         practice = session.scalar(
             select(Practice).where(Practice.normalized_domain == norm_domain).limit(1)
         )
@@ -499,7 +527,12 @@ def create_and_launch_discovery_run(
             )
         )
         _ACTIVE_RUN_TASKS[run_id_val] = task
-        task.add_done_callback(lambda _, rid=run_id_val: _ACTIVE_RUN_TASKS.pop(rid, None))
+
+        def _cleanup_created(t: asyncio.Task, rid: uuid.UUID = run_id_val) -> None:
+            if _ACTIVE_RUN_TASKS.get(rid) is t:
+                _ACTIVE_RUN_TASKS.pop(rid, None)
+
+        task.add_done_callback(_cleanup_created)
 
     return run
 
@@ -622,7 +655,7 @@ async def _execute_background_run(
         )
         with session_factory() as db:
             run = db.get(DiscoveryRun, run_id)
-            if run:
+            if run and run.status == "running":
                 run.status = "failed"
                 run.error_message = safe_err[:1000]
                 run.finished_at = datetime.now(UTC)
@@ -645,8 +678,8 @@ def control_discovery_run(
         return None
 
     if action in {"pause", "cancel"}:
-        if run.status == "succeeded":
-            raise ValueError(f"Cannot {action} a discovery run that already succeeded.")
+        if run.status in {"succeeded", "failed"}:
+            raise ValueError(f"Cannot {action} a discovery run with status '{run.status}'.")
         if action == "pause" and run.status == "cancelled":
             raise ValueError("Cannot pause a cancelled discovery run.")
         run.status = "paused" if action == "pause" else "cancelled"
@@ -663,6 +696,10 @@ def control_discovery_run(
     if action == "retry" and run.status in {"running", "queued"}:
         raise ValueError("Discovery run is already active.")
 
+    validated_req: AllSourceDiscoveryRequest | None = None
+    if session_factory is not None and settings is not None:
+        validated_req = AllSourceDiscoveryRequest(**(run.request_payload or {}))
+
     # Resume or retry
     run.status = "queued"
     run.error_message = None
@@ -671,19 +708,23 @@ def control_discovery_run(
     session.refresh(run)
     run_id_val = run.id
 
-    if session_factory is not None and settings is not None:
-        req = AllSourceDiscoveryRequest(**(run.request_payload or {}))
+    if session_factory is not None and settings is not None and validated_req is not None:
         task = asyncio.create_task(
             _execute_background_run(
                 run_id_val,
                 session_factory=session_factory,
-                request=req,
+                request=validated_req,
                 settings=settings,
                 actor_user_id=actor_user_id or run.requested_by_user_id,
             )
         )
         _ACTIVE_RUN_TASKS[run_id_val] = task
-        task.add_done_callback(lambda _, rid=run_id_val: _ACTIVE_RUN_TASKS.pop(rid, None))
+
+        def _cleanup_resumed(t: asyncio.Task, rid: uuid.UUID = run_id_val) -> None:
+            if _ACTIVE_RUN_TASKS.get(rid) is t:
+                _ACTIVE_RUN_TASKS.pop(rid, None)
+
+        task.add_done_callback(_cleanup_resumed)
     return run
 
 
@@ -1011,3 +1052,17 @@ def shutdown_background_tasks() -> None:
         if not task.done():
             with contextlib.suppress(Exception):
                 task.cancel()
+
+
+async def shutdown_background_tasks_async(timeout_sec: float = 5.0) -> None:
+    """Cancel and await active background tasks so DB sessions close before engine.dispose()."""
+    active = [t for t in list(_ACTIVE_RUN_TASKS.values()) if not t.done()]
+    for task in active:
+        with contextlib.suppress(Exception):
+            task.cancel()
+    if active:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(
+                asyncio.gather(*active, return_exceptions=True),
+                timeout=timeout_sec,
+            )

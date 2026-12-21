@@ -159,7 +159,12 @@ def parse_address_parts(
     """Parse normalized street number, street core tokens, suite, city, state, and ZIP5."""
     raw = (address or "").strip()
     first_line = raw.split(",")[0].strip() if raw else ""
-    suite = _extract_suite(raw)
+    # Anchor suite extraction to the street line so 'Miami, FL 33101' never parses '33101' as suite
+    suite = _extract_suite(first_line)
+    if not suite and "," in raw:
+        parts = [p.strip() for p in raw.split(",")]
+        if len(parts) >= 2 and _SUITE_RE.fullmatch(parts[1]):
+            suite = _extract_suite(parts[1])
     cleaned_line = _SUITE_RE.sub(" ", first_line).lower()
     raw_tokens = re.findall(r"[a-z0-9]+", cleaned_line)
 
@@ -220,7 +225,10 @@ def _compare_addresses(a: AddressParts, b: AddressParts) -> tuple[str | None, st
     )
     if a.street_num and b.street_num:
         if a.street_num == b.street_num:
-            overlap = len(set(a.street_core[:2]) & set(b.street_core[:2]))
+            directional = {"n", "s", "e", "w", "ne", "nw", "se", "sw"}
+            a_core = {t for t in a.street_core[:3] if t not in directional}
+            b_core = {t for t in b.street_core[:3] if t not in directional}
+            overlap = len(a_core & b_core) if (a_core and b_core) else 0
             if overlap >= 1 and same_geo:
                 if a.suite and b.suite and a.suite != b.suite:
                     return None, "suite_mismatch"
@@ -251,7 +259,11 @@ def evaluate_place_npi_match(
         state=place.state,
         postal_code=place.postal_code,
     )
-    rec_addrs = rec.addresses or []
+    rec_addrs = [
+        a
+        for a in (rec.addresses or [])
+        if str(a.get("address_purpose") or "").upper() != "MAILING"
+    ] or (rec.addresses or [])
     rec_parts = [
         parse_address_parts(
             f"{a.get('address_1', '')} {a.get('address_2', '')}".strip(),
@@ -261,8 +273,18 @@ def evaluate_place_npi_match(
         )
         for a in rec_addrs
     ]
+    for sec in getattr(rec, "practice_locations", None) or []:
+        if isinstance(sec, dict):
+            rec_parts.append(
+                parse_address_parts(
+                    f"{sec.get('address_1', '')} {sec.get('address_2', '')}".strip(),
+                    city=sec.get("city"),
+                    state=sec.get("state"),
+                    postal_code=sec.get("postal_code"),
+                )
+            )
 
-    # Check location match across ALL registered NPPES locations (primary + secondary sites)
+    # Check location match across ALL registered NPPES physical locations
     best_addr_match: str | None = None
     best_addr_conflict: str | None = None
     any_state_match = False
@@ -276,7 +298,9 @@ def evaluate_place_npi_match(
             break
         if sig and not best_addr_match:
             best_addr_match = sig
-        if conf and not best_addr_conflict:
+        if conf and conf != "state_mismatch" and not best_addr_conflict:
+            best_addr_conflict = conf
+        elif conf == "state_mismatch" and not best_addr_conflict:
             best_addr_conflict = conf
 
     if place_addr.state and rec_parts and not any_state_match:
@@ -327,7 +351,13 @@ def evaluate_place_npi_match(
         last_lower = rec.last_name.strip().lower()
         first_lower = (rec.first_name or "").strip().lower()
         if len(last_lower) >= 3 and re.search(rf"\b{re.escape(last_lower)}\b", affiliated_lower):
-            if not first_lower or re.search(rf"\b{re.escape(first_lower[:1])}", affiliated_lower):
+            has_first_match = not first_lower or bool(
+                re.search(
+                    rf"\b{re.escape(first_lower[:1])}[a-z]*\s+{re.escape(last_lower)}\b",
+                    affiliated_lower,
+                )
+            )
+            if has_first_match:
                 matched.append("provider_affiliation")
                 score += 0.28
         elif len(last_lower) >= 3 and re.search(rf"\b{re.escape(last_lower)}\b", place_lower):
@@ -335,8 +365,15 @@ def evaluate_place_npi_match(
             score += 0.16
 
     if rec.is_organization and rec.authorized_official_name:
-        auth_parts = rec.authorized_official_name.lower().split()
-        if len(auth_parts) >= 2 and all(p in affiliated_lower for p in auth_parts[:2]):
+        auth_parts = [
+            p
+            for p in re.findall(r"[a-z]+", rec.authorized_official_name.lower())
+            if len(p) >= 2
+        ]
+        if len(auth_parts) >= 2 and all(
+            re.search(rf"\b{re.escape(p)}\b", affiliated_lower)
+            for p in (auth_parts[0], auth_parts[-1])
+        ):
             matched.append("authorized_official_affiliation")
             score += 0.24
 

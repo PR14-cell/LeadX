@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import { Search, Download, Sliders, Copy, Check } from "lucide-react";
 import { Practice, exportToCsv, downloadExcelReport, safeExternalHref } from "../lib/api";
 import { ExportColumnModal } from "./ExportColumnModal";
@@ -34,77 +34,103 @@ export const SpreadsheetDataGrid: React.FC<SpreadsheetDataGridProps> = ({
   const [isColumnModalOpen, setIsColumnModalOpen] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  const specialties = [
-    "ALL",
-    ...Array.from(new Set(practices.map((p) => p.specialty || "General"))).filter(Boolean),
-  ];
+  const specialties = useMemo(
+    () => [
+      "ALL",
+      ...Array.from(new Set(practices.map((p) => p.specialty || "General"))).filter(Boolean),
+    ],
+    [practices]
+  );
 
-  const filtered = practices
-    .filter((p) => {
-      const s = searchTerm.toLowerCase();
-      const matchSearch =
-        !searchTerm ||
-        p.name.toLowerCase().includes(s) ||
-        p.facility_name?.toLowerCase().includes(s) ||
-        p.provider_name?.toLowerCase().includes(s) ||
-        p.address?.toLowerCase().includes(s) ||
-        p.postal_code?.includes(s) ||
-        p.specialty?.toLowerCase().includes(s) ||
-        p.city?.toLowerCase().includes(s) ||
-        p.state?.toLowerCase().includes(s) ||
-        p.npi?.includes(s) ||
-        p.primary_phone?.includes(s);
+  const filtered = useMemo(
+    () =>
+      practices
+        .filter((p) => {
+          const s = searchTerm.toLowerCase();
+          const matchSearch =
+            !searchTerm ||
+            p.name.toLowerCase().includes(s) ||
+            p.facility_name?.toLowerCase().includes(s) ||
+            p.provider_name?.toLowerCase().includes(s) ||
+            p.address?.toLowerCase().includes(s) ||
+            p.postal_code?.includes(s) ||
+            p.specialty?.toLowerCase().includes(s) ||
+            p.city?.toLowerCase().includes(s) ||
+            p.state?.toLowerCase().includes(s) ||
+            p.npi?.includes(s) ||
+            p.primary_phone?.includes(s);
 
-      const matchSpec =
-        selectedSpecialty === "ALL" ||
-        (p.specialty && p.specialty.toLowerCase().includes(selectedSpecialty.toLowerCase()));
+          const matchSpec =
+            selectedSpecialty === "ALL" ||
+            (p.specialty || "General").toLowerCase() === selectedSpecialty.toLowerCase();
 
-      const currentStatus = p.outreach_status || "new";
-      const matchOutreach = selectedOutreach === "ALL" || currentStatus === selectedOutreach;
+          const currentStatus = p.outreach_status || "new";
+          const matchOutreach = selectedOutreach === "ALL" || currentStatus === selectedOutreach;
 
-      const users = p.users_count ?? p.provider_count ?? 1;
-      const isDirectLine =
-        p.phone_type === "verified_direct" ||
-        p.phone_type === "likely_direct" ||
-        p.phone_type === "direct_local";
-      const matchConnectivity =
-        connectivityFilter === "ALL" ||
-        (connectivityFilter === "DIRECT" && isDirectLine) ||
-        (connectivityFilter === "NEW_SMALL" &&
-          isDirectLine &&
-          (p.is_newly_opened || users <= 5));
+          const users = p.users_count ?? p.provider_count ?? 1;
+          const isDirectLine =
+            p.phone_type === "verified_direct" ||
+            p.phone_type === "likely_direct" ||
+            p.phone_type === "direct_local";
+          const matchConnectivity =
+            connectivityFilter === "ALL" ||
+            (connectivityFilter === "DIRECT" && isDirectLine) ||
+            (connectivityFilter === "NEW_SMALL" &&
+              isDirectLine &&
+              (p.is_newly_opened || users <= 5));
 
-      const reviewsCount = p.google_reviews_count;
-      let matchReviews = true;
-      if (maxReviewsFilter === "NONE") {
-        matchReviews = reviewsCount === null || reviewsCount === undefined || reviewsCount === 0;
-      } else if (maxReviewsFilter !== "ANY") {
-        const cap = Number(maxReviewsFilter);
-        matchReviews = reviewsCount === null || reviewsCount === undefined || reviewsCount <= cap;
-      }
+          const reviewsCount = p.google_reviews_count;
+          let matchReviews = true;
+          if (maxReviewsFilter === "NONE") {
+            matchReviews = reviewsCount === 0;
+          } else if (maxReviewsFilter !== "ANY") {
+            const cap = Number(maxReviewsFilter);
+            matchReviews =
+              reviewsCount !== null && reviewsCount !== undefined && reviewsCount <= cap;
+          }
 
-      const isChain =
-        Boolean(p.chain_matched) ||
-        CLIENT_CHAIN_REGEX.test(`${p.facility_name || p.name} ${p.legal_name || ""} ${p.website_url || ""}`);
-      const matchChain = !hideChains || !isChain;
+          const isChain =
+            Boolean(p.chain_matched) ||
+            CLIENT_CHAIN_REGEX.test(
+              `${p.facility_name || p.name} ${p.legal_name || ""} ${p.website_url || ""}`
+            );
+          const matchChain = !hideChains || !isChain;
 
-      return matchSearch && matchSpec && matchOutreach && matchConnectivity && matchReviews && matchChain;
-    })
-    .sort((a, b) => {
-      if (sortBy === "reviews_asc") {
-        const ra = a.google_reviews_count ?? Number.MAX_SAFE_INTEGER;
-        const rb = b.google_reviews_count ?? Number.MAX_SAFE_INTEGER;
-        if (ra !== rb) return ra - rb;
-        return (b.lead_score ?? 0) - (a.lead_score ?? 0);
-      }
-      if (sortBy === "newest_npi") {
-        const da = a.enumeration_date || "0000-00-00";
-        const db = b.enumeration_date || "0000-00-00";
-        if (da !== db) return db.localeCompare(da);
-        return (b.lead_score ?? 0) - (a.lead_score ?? 0);
-      }
-      return (b.lead_score ?? 0) - (a.lead_score ?? 0);
-    });
+          return (
+            matchSearch &&
+            matchSpec &&
+            matchOutreach &&
+            matchConnectivity &&
+            matchReviews &&
+            matchChain
+          );
+        })
+        .sort((a, b) => {
+          if (sortBy === "reviews_asc") {
+            const ra = a.google_reviews_count ?? Number.MAX_SAFE_INTEGER;
+            const rb = b.google_reviews_count ?? Number.MAX_SAFE_INTEGER;
+            if (ra !== rb) return ra - rb;
+            return (b.lead_score ?? 0) - (a.lead_score ?? 0);
+          }
+          if (sortBy === "newest_npi") {
+            const da = a.enumeration_date || "0000-00-00";
+            const db = b.enumeration_date || "0000-00-00";
+            if (da !== db) return db.localeCompare(da);
+            return (b.lead_score ?? 0) - (a.lead_score ?? 0);
+          }
+          return (b.lead_score ?? 0) - (a.lead_score ?? 0);
+        }),
+    [
+      practices,
+      searchTerm,
+      selectedSpecialty,
+      selectedOutreach,
+      connectivityFilter,
+      maxReviewsFilter,
+      hideChains,
+      sortBy,
+    ]
+  );
 
   const handleCopyContact = (e: React.MouseEvent, practice: Practice) => {
     e.stopPropagation();
@@ -117,7 +143,22 @@ export const SpreadsheetDataGrid: React.FC<SpreadsheetDataGridProps> = ({
     ]
       .filter(Boolean)
       .join(" | ");
-    navigator.clipboard.writeText(line);
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(line).catch(() => {});
+    } else if (typeof document !== "undefined") {
+      const ta = document.createElement("textarea");
+      ta.value = line;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand("copy");
+      } catch {
+        // Ignore unsupported clipboard
+      }
+      document.body.removeChild(ta);
+    }
     setCopiedId(practice.id);
     setTimeout(() => setCopiedId(null), 1500);
   };
@@ -145,7 +186,11 @@ export const SpreadsheetDataGrid: React.FC<SpreadsheetDataGridProps> = ({
 
           {onClearAll && practices.length > 0 && (
             <button
-              onClick={onClearAll}
+              onClick={() => {
+                if (window.confirm(`Clear all ${practices.length} saved lead(s)?`)) {
+                  onClearAll();
+                }
+              }}
               className="rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-600 hover:bg-zinc-50"
             >
               Clear
