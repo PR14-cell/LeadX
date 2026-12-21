@@ -238,11 +238,29 @@ def calibrate_scoring_weights(
         )
     ).all()
 
-    # Keep the latest observation for each subject/type pair deterministically.
+    # Keep only the latest observation per subject and feedback domain. This
+    # prevents repeated submissions and contradictory outcomes from double-counting.
+    feedback_domains = {
+        "correct_practice": "identity",
+        "wrong_practice": "identity",
+        "correct_provider_affiliation": "identity",
+        "incorrect_provider_affiliation": "identity",
+        "correct_phone": "contact",
+        "direct_office_line_confirmed": "contact",
+        "disconnected_phone": "contact",
+        "shared_reception": "contact",
+        "independent_practice": "ownership",
+        "corporate_owned_practice": "ownership",
+        "converted_customer": "outreach",
+        "interested": "outreach",
+        "not_interested": "outreach",
+        "follow_up_required": "outreach",
+    }
     seen_pairs: set[tuple[Any, str]] = set()
     events: list[LeadFeedbackEvent] = []
     for ev in raw_events:
-        pair = (ev.subject_id, ev.feedback_type)
+        domain = feedback_domains.get(ev.feedback_type, ev.feedback_type)
+        pair = (ev.subject_id, domain)
         if pair not in seen_pairs:
             seen_pairs.add(pair)
             events.append(ev)
