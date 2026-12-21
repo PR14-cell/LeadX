@@ -4,10 +4,11 @@
 
 ## Key Capabilities
 
-- **New-Clinic & Direct-Line Priority Scoring**: Classifies `direct_local` numbers vs. `toll_free` / `likely_ivr` phone trees and flags newly opened practices using CMS NPI `enumeration_date`, cached RDAP domain age, Google review footprint, and optional chain/franchise exclusions.
-- **Rate-Limit Guardrails & Daily Quota Cap**: Built-in per-host concurrency limits, delay + jitter, `429`/`503` exponential backoff, circuit breakers, slow sequential cache warming, and a daily Google Places request budget (`GOOGLE_PLACES_DAILY_QUOTA`).
-- **Private Encrypted Key Vault**: Configure CMS NPPES, Google Maps Places API (New), Google Gemini, OpenAI / compatible keys, and outbound safety limits directly inside the UI (**API Keys** modal) with live connection testing; keys are stored encrypted server-side in `/data/private_vault.dat` (Windows DPAPI / HMAC-CTR), never browser memory.
-- **Persistent Cache, History & Saved Leads**: Discovery queries, domain scrapes, search history, saved leads, outreach statuses, and quota counters persist in SQLite (`/data/discovery_cache.sqlite`), with **Revalidate**, **Deduplicate** (`>= 2` independent signals), and **CSV / Excel (`.xlsx`)** exports.
+- **New-Clinic & Direct-Line Priority Scoring**: Uses evidence-based phone classification (`verified_direct`, `likely_direct`, `main_reception`, `shared_reception`, `centralized_scheduling`, `likely_ivr`, `toll_free`, `unknown`) without treating ordinary local numbers as verified direct. Separates verification confidence from RCM opportunity across five scoring axes, keeps provider/org NPI enumeration, RDAP domain age, and confirmed/estimated opening dates distinct, leaves missing reviews unknown, and supports optional chain/franchise exclusions.
+- **Geo-Restricted Discovery & Adaptive Verification**: Sends country/US-state bounding rectangles to Google Places and filters out-of-region results. Supports entity-resolution checks (`>= 2` independent signals with no fatal suite/state/domain conflicts), field-level evidence history, adaptive source selection, feedback calibration, and resumable background discovery runs (`/research/runs`).
+- **Rate-Limit Guardrails & Daily Quota Cap**: Per-host concurrency limits, delay + jitter, `429`/`503` exponential backoff, circuit breakers (tripping only on transient/blocking failures, never `404`), DNS-over-HTTPS MX checks (`cloudflare-dns.com` with `dns.google` fallback), and a daily Google Places request budget (`GOOGLE_PLACES_DAILY_QUOTA`).
+- **Auth, RBAC & Encrypted Key Vault**: JWT authentication (cookie + Bearer token), role-based access control, and rate limits protect research, export, and secret endpoints. Configure CMS NPPES, Google Maps Places API (New), Google Gemini, OpenAI / compatible keys, and outbound safety limits in the **API Keys** modal with live testing; keys persist encrypted server-side in `/data/private_vault.dat` (Windows DPAPI `dpapi-v2` / AES-256-GCM `v2`, auto-migrating legacy `hmac-ctr`, with passphrase-protected key recovery and `409 Conflict` protection against overwriting corrupt vaults).
+- **Persistent Cache, History & Saved Leads**: Discovery queries, domain scrapes, search history (capped at the latest `250` runs with expired-cache pruning), saved leads, outreach statuses, and quota counters persist in SQLite (`/data/discovery_cache.sqlite`), with **Revalidate**, **Deduplicate**, and formula-safe **CSV / Excel (`.xlsx`)** exports.
 - **Multi-Country & Batch Support**: Supports `US`, `CA`, `UK`, `AU`, and `IN` with full state/province/region lists, custom result limits (`1–500` or all available), stop-scraping cancellation, comma-separated multi-ZIP/city batches, and CSV upload enrichment.
 
 ---
@@ -18,7 +19,7 @@ Choose whichever setup fits your environment—every option keeps your saved lea
 
 | Method | Best For | Auto-Updates on `git push` | Containers |
 | :--- | :--- | :--- | :--- |
-| **[Dockge / Docker Compose (`compose.yaml`)](#1-easiest-dockge-or-docker-compose-recommended)** | Home server, NAS, VPS, Dockge (`dockge.lan`) | Yes (via Watchtower every 5 min) | `leadx` + `watchtower` |
+| **[Dockge / Docker Compose (`compose.yaml`)](#1-easiest-dockge-or-docker-compose-recommended)** | Home server, NAS, VPS, Dockge (`dockge.lan`) | Yes (via Watchtower every 5 min) | `leadx`, `watchtower`, `browser` |
 | **[One-Command `docker run`](#2-one-command-docker-run-any-linux-vps)** | Quick VPS, Portainer, Unraid | Manual pull or Watchtower | 1 container (`leadx`) |
 | **[Cloud PaaS (Render / Fly.io / Coolify)](#3-cloud-paas-render-flyio-coolify-vercel)** | Zero server maintenance, managed HTTPS | Yes (via GitHub webhooks / hooks) | Managed |
 | **[Full Stack (`compose.fullstack.yaml`)](#4-enterprise-multi-container-stack-postgresql--redis)** | Separate PostgreSQL (`pgvector`) & Redis | Build from source | `db`, `redis`, `api`, `web` |
@@ -39,7 +40,7 @@ You do **not** need to clone this repository or run separate `db`, `redis`, `api
 **What you will see running in Dockge:**
 - **`leadx` (`healthy`, port `3000`)**: Runs both the Next.js Web UI and FastAPI backend inside one container with SQLite storage on `/data` (`STANDALONE_MODE=true`).
 - **`watchtower` (`healthy`)**: Checks GHCR every `300` seconds (`WATCHTOWER_POLL_INTERVAL`) and automatically updates `leadx` when new commits land on `main`, without touching `/data`.
-- **`browser` (`N/A`)**: Optional headless Chromium sidecar behind `profiles: ["browser"]`. It stays stopped (`N/A`) to save RAM unless you enable it (see [Optional Headless Browser Sidecar](#optional-headless-browser-sidecar---profile-browser)).
+- **`browser`**: Headless Chromium CDP sidecar (`chromedp/headless-shell:latest`, `shm_size: 1g`) started automatically with `compose.yaml` (`ENABLE_BROWSER_ENRICHMENT=true`, `BROWSER_WS_ENDPOINT=http://browser:9222`) for opt-in **Deep inspect** rendering via LeadX's built-in async CDP client. (In `compose.fullstack.yaml`, it remains optional behind `profiles: ["browser"]`.)
 
 ---
 
@@ -96,6 +97,8 @@ cp .env.example .env
 # Edit POSTGRES_PASSWORD, POSTGRES_APP_PASSWORD, REDIS_PASSWORD, and CORS_ORIGINS in .env
 docker compose -f compose.fullstack.yaml up -d --build
 docker compose -f compose.fullstack.yaml --profile migration run --rm api-migrate
+# Optional: include the headless browser sidecar (also set ENABLE_BROWSER_ENRICHMENT=true and BROWSER_WS_ENDPOINT=http://browser:9222)
+# docker compose -f compose.fullstack.yaml --profile browser up -d --build
 ```
 
 ---
@@ -105,7 +108,7 @@ docker compose -f compose.fullstack.yaml --profile migration run --rm api-migrat
 - **`http://localhost:3000` only works when your browser is on the same machine running Docker.**
 - **From another device on your network**, open `http://<docker-host-ip>:3000`.
 - **HTTPS / Public Access (Recommended if exposing outside LAN)**: Put **Nginx Proxy Manager**, **Caddy**, **Traefik**, or **Cloudflare Tunnel (`cloudflared`)** in front of port `3000` instead of exposing Docker ports directly to the public internet.
-- Default single-app `compose.yaml` sets `CORS_ORIGINS=*` (UI requests go through Next.js on `:3000`). If using `compose.fullstack.yaml` or split hosting, set `CORS_ORIGINS` explicitly in `.env`:
+- Default `compose.yaml` sets `CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:3000}` because Next.js proxies `/api/v1/*` same-origin from `:3000`. If you call the API directly from another origin (or use `compose.fullstack.yaml` / split hosting), set `CORS_ORIGINS` explicitly in `.env`:
 
 ```dotenv
 CORS_ORIGINS=http://localhost:3000,http://192.168.1.50:3000,http://dockge.lan:3000
@@ -115,17 +118,20 @@ CORS_ORIGINS=http://localhost:3000,http://192.168.1.50:3000,http://dockge.lan:30
 
 ---
 
-### Optional Headless Browser Sidecar (`--profile browser`)
+### Headless Browser Sidecar (Deep Inspect)
 
-LeadX uses lightweight HTTP pre-checks first so the main container stays fast and low-RAM. Enable the optional `browser` CDP sidecar only if you want deep Playwright JavaScript rendering via **Deep inspect**:
+LeadX runs lightweight HTTP pre-checks first and uses its built-in async CDP client only for opt-in per-lead **Deep inspect** actions (no Playwright dependency required in the API container):
+
+- **`compose.yaml` (single-app stack):** Starts `browser` (`chromedp/headless-shell:latest`, `shm_size: 1g`) automatically with `ENABLE_BROWSER_ENRICHMENT=true` and `BROWSER_WS_ENDPOINT=http://browser:9222`.
+- **`compose.fullstack.yaml` (multi-container stack):** `browser` is opt-in behind `profiles: ["browser"]` (`ENABLE_BROWSER_ENRICHMENT=false` by default):
 
 ```bash
-# In .env:
+# In .env (fullstack stack only):
 ENABLE_BROWSER_ENRICHMENT=true
 BROWSER_WS_ENDPOINT=http://browser:9222
 
-# Start LeadX + optional browser sidecar:
-docker compose --profile browser up -d
+# Start fullstack + optional browser sidecar:
+docker compose -f compose.fullstack.yaml --profile browser up -d --build
 ```
 
 ---
@@ -144,8 +150,10 @@ npm --prefix apps/web run dev
 Run checks:
 
 ```powershell
-apps\api\.venv\Scripts\python -m ruff check apps/api
-apps\api\.venv\Scripts\python -m pytest apps/api/tests -q
-apps\web\node_modules\.bin\tsc -p apps/web/tsconfig.json --noEmit
+$env:OPENBLAS_NUM_THREADS = "1"
+apps\api\.venv\Scripts\python.exe -m ruff check apps/api
+apps\api\.venv\Scripts\python.exe -m pytest apps/api/tests -q
+$env:NODE_OPTIONS = "--max-old-space-size=1024"
+apps\web\node_modules\.bin\tsc.cmd -p apps\web\tsconfig.json --noEmit
 npm --prefix apps/web run build
 ```
