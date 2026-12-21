@@ -450,15 +450,23 @@ def test_gold_qualification_identity_gate_and_calibration_improvement(practice_e
         subj = intelligence.get_or_create_practice_subject(session, p.id)
         base = scoring_calibration.ensure_active_scoring_version(session)
         base_indep_w = base.weights["independence_weight"]
+        p2 = Practice(
+            practice_name="Calib Gold Corporate Peer",
+            normalized_name="calib gold corporate peer",
+            first_discovered_at=datetime.now(UTC),
+        )
+        session.add(p2)
+        session.flush()
+        subj2 = intelligence.get_or_create_practice_subject(session, p2.id)
 
-        for ft in (
-            "corporate_owned_practice",
-            "corporate_owned_practice",
-            "wrong_practice",
-            "disconnected_phone",
-            "converted_customer",
+        for subject_id, ft in (
+            (subj.id, "corporate_owned_practice"),
+            (subj2.id, "corporate_owned_practice"),
+            (subj.id, "wrong_practice"),
+            (subj.id, "disconnected_phone"),
+            (subj.id, "converted_customer"),
         ):
-            session.add(LeadFeedbackEvent(subject_id=subj.id, feedback_type=ft))
+            session.add(LeadFeedbackEvent(subject_id=subject_id, feedback_type=ft))
         session.flush()
 
         calibrated = scoring_calibration.calibrate_scoring_weights(

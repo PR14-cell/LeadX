@@ -232,18 +232,40 @@ def calibrate_scoring_weights(
 ) -> ScoringWeightVersion:
     """Calibrate new reversible ScoringWeightVersion from domain-specific feedback outcomes."""
     current = ensure_active_scoring_version(session)
-    raw_events = session.scalars(select(LeadFeedbackEvent)).all()
-    if len(raw_events) < min_feedback_samples:
-        return current
+    raw_events = session.scalars(
+        select(LeadFeedbackEvent).order_by(
+            LeadFeedbackEvent.created_at.desc(), LeadFeedbackEvent.id.desc()
+        )
+    ).all()
 
-    # Deduplicate identical (subject_id, feedback_type) submissions so spam cannot skew calibration
+    # Keep only the latest observation per subject and feedback domain. This
+    # prevents repeated submissions and contradictory outcomes from double-counting.
+    feedback_domains = {
+        "correct_practice": "identity",
+        "wrong_practice": "identity",
+        "correct_provider_affiliation": "identity",
+        "incorrect_provider_affiliation": "identity",
+        "correct_phone": "contact",
+        "direct_office_line_confirmed": "contact",
+        "disconnected_phone": "contact",
+        "shared_reception": "contact",
+        "independent_practice": "ownership",
+        "corporate_owned_practice": "ownership",
+        "converted_customer": "outreach",
+        "interested": "outreach",
+        "not_interested": "outreach",
+        "follow_up_required": "outreach",
+    }
     seen_pairs: set[tuple[Any, str]] = set()
     events: list[LeadFeedbackEvent] = []
     for ev in raw_events:
-        pair = (ev.subject_id, ev.feedback_type)
+        domain = feedback_domains.get(ev.feedback_type, ev.feedback_type)
+        pair = (ev.subject_id, domain)
         if pair not in seen_pairs:
             seen_pairs.add(pair)
             events.append(ev)
+    if len(events) < min_feedback_samples:
+        return current
 
     base_weights = _normalize_weights(dict(current.weights or DEFAULT_SCORING_WEIGHTS))
     weights = dict(base_weights)

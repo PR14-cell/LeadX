@@ -242,6 +242,8 @@ class Settings(BaseSettings):
     def validate_database_role_separation(self) -> "Settings":
         if self.app_environment == "production" and "*" in self.cors_origins:
             raise ValueError("Wildcard '*' in CORS_ORIGINS is disallowed in production")
+        if self.app_environment == "production" and not self.standalone_mode and self.jwt_secret is None:
+            raise ValueError("JWT_SECRET is required in production when STANDALONE_MODE is false")
         parsed = make_url(self.database_url.get_secret_value())
         if self.standalone_mode:
             if parsed.drivername != "sqlite":
