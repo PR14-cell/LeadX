@@ -64,8 +64,9 @@ def _make_dev_app_and_client(
     gmaps_key: str | None = "AIzaSyDiagGmapsTestKey_0001",
     gemini_key: str | None = "AIzaSyDiagGeminiTestKey_0002",
     standalone: bool = True,
+    enable_cms: bool = True,
 ):
-    settings = Settings(
+    settings_kwargs = dict(
         app_environment="development",
         standalone_mode=standalone,
         database_url=str(practice_engine.url),
@@ -74,6 +75,9 @@ def _make_dev_app_and_client(
         google_maps_api_key=gmaps_key,
         gemini_api_key=gemini_key,
     )
+    if enable_cms:
+        settings_kwargs["npi_registry_url"] = "https://npiregistry.cms.hhs.gov/api/?version=2.1"
+    settings = Settings(**settings_kwargs)
     app = create_app(settings)
     factory = sessionmaker(bind=practice_engine, autoflush=False, expire_on_commit=False)
 

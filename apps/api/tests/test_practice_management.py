@@ -221,7 +221,7 @@ def test_db_session_dependency_rolls_back_on_error(practice_engine) -> None:
 
 def test_model_metadata_contains_all_tables_and_expected_foreign_keys(practice_engine) -> None:
     inspector = inspect(practice_engine)
-    assert len(inspector.get_table_names()) == 31
+    assert len(inspector.get_table_names()) == 32
     location_forekeys = inspector.get_foreign_keys("practice_locations")
     assert any(
         foreign_key["referred_table"] == "practices"
@@ -242,7 +242,7 @@ def test_alembic_schema_migration_upgrade_and_downgrade(tmp_path, monkeypatch) -
     command.upgrade(config, "head")
     command.check(config)
     engine = create_engine(database_url)
-    assert len(inspect(engine).get_table_names()) == 32
+    assert len(inspect(engine).get_table_names()) == 33
 
     command.downgrade(config, "0001_enable_pgvector")
     assert inspect(engine).get_table_names() == ["alembic_version"]

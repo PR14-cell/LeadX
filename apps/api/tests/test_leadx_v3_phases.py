@@ -377,19 +377,28 @@ def test_phase2_scoring_weight_calibration_and_rollback(practice_engine) -> None
         session.add(practice)
         session.flush()
         subject = intelligence.get_or_create_practice_subject(session, practice.id)
+        p2 = Practice(
+            practice_name="Calib Peer Clinic",
+            normalized_name="calib peer clinic",
+            rcm_opportunity_score=78.0,
+            first_discovered_at=datetime.now(UTC),
+        )
+        session.add(p2)
+        session.flush()
+        subject2 = intelligence.get_or_create_practice_subject(session, p2.id)
         base = scoring_calibration.ensure_active_scoring_version(session)
         assert base.version_tag == "v3.0-baseline"
 
-        for ft in (
-            "wrong_practice",
-            "disconnected_phone",
-            "corporate_owned_practice",
-            "interested",
-            "converted_customer",
+        for target_subject_id, ft in (
+            (subject.id, "wrong_practice"),
+            (subject.id, "disconnected_phone"),
+            (subject.id, "corporate_owned_practice"),
+            (subject.id, "interested"),
+            (subject2.id, "converted_customer"),
         ):
             session.add(
                 LeadFeedbackEvent(
-                    subject_id=subject.id,
+                    subject_id=target_subject_id,
                     feedback_type=ft,
                     strategy_version_tag="s_v1",
                     scoring_version=base.version_tag,
@@ -719,6 +728,16 @@ def test_phase4_feedback_loop_updates_evidence_telemetry_and_separates_conversio
     )
     assert r5.status_code == 201
 
+    r6 = practice_client.post(
+        "/api/v1/research/feedback",
+        json={
+            "practice_name": "Verified Heart Clinic",
+            "feedback_type": "correct_practice",
+        },
+        headers=admin_hdrs,
+    )
+    assert r6.status_code == 201
+
     # Verify timeline inspection reflects direct confirmation and feedback log
     tl_resp = practice_client.get(
         "/api/v1/research/evidence/by-lead",
@@ -745,6 +764,14 @@ def test_phase4_feedback_loop_updates_evidence_telemetry_and_separates_conversio
     strat_resp = practice_client.get("/api/v1/research/strategies", headers=admin_hdrs)
     assert strat_resp.status_code == 200
     assert len(strat_resp.json()) >= 2
+
+    # After r5 (total=5) interested was superseded by converted_customer on the same subject
+    # (4 distinct subject-domain samples); r6 brings distinct samples to 5 so calibration runs.
+    cal_resp = practice_client.post(
+        "/api/v1/research/scoring-versions/calibrate", headers=admin_hdrs
+    )
+    assert cal_resp.status_code == 200
+    assert cal_resp.json()["version_tag"] != "v3.0-baseline"
 
     score_resp = practice_client.get("/api/v1/research/scoring-versions", headers=admin_hdrs)
     assert score_resp.status_code == 200
