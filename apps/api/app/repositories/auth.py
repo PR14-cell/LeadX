@@ -2,10 +2,10 @@ import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session, selectinload
 
-from app.models.security import Role, User, UserRole, UserSession
+from app.models.security import PasswordRecoveryCode, Role, User, UserRole, UserSession
 
 
 def get_user_by_id(session: Session, user_id: uuid.UUID) -> User | None:
@@ -168,3 +168,74 @@ def revoke_user_session(session: Session, token_id: str) -> bool:
         session.flush()
         return True
     return False
+
+
+def revoke_all_user_sessions(session: Session, user_id: uuid.UUID) -> int:
+    now = datetime.now(UTC)
+    active = session.scalars(
+        select(UserSession).where(
+            UserSession.user_id == user_id,
+            UserSession.revoked_at.is_(None),
+        )
+    ).all()
+    for row in active:
+        row.revoked_at = now
+    if active:
+        session.flush()
+    return len(active)
+
+
+def replace_recovery_codes(
+    session: Session,
+    user_id: uuid.UUID,
+    hashed_pairs: list[tuple[str, str]],
+) -> None:
+    session.execute(
+        delete(PasswordRecoveryCode).where(PasswordRecoveryCode.user_id == user_id)
+    )
+    now = datetime.now(UTC)
+    for salt, code_hash in hashed_pairs:
+        session.add(
+            PasswordRecoveryCode(
+                user_id=user_id,
+                code_salt=salt,
+                code_hash=code_hash,
+                created_at=now,
+                used_at=None,
+            )
+        )
+    session.flush()
+
+
+def list_unused_recovery_codes(
+    session: Session, user_id: uuid.UUID
+) -> Sequence[PasswordRecoveryCode]:
+    return session.scalars(
+        select(PasswordRecoveryCode).where(
+            PasswordRecoveryCode.user_id == user_id,
+            PasswordRecoveryCode.used_at.is_(None),
+        )
+    ).all()
+
+
+def count_recovery_codes(session: Session, user_id: uuid.UUID) -> tuple[int, int]:
+    total = int(
+        session.scalar(
+            select(func.count())
+            .select_from(PasswordRecoveryCode)
+            .where(PasswordRecoveryCode.user_id == user_id)
+        )
+        or 0
+    )
+    remaining = int(
+        session.scalar(
+            select(func.count())
+            .select_from(PasswordRecoveryCode)
+            .where(
+                PasswordRecoveryCode.user_id == user_id,
+                PasswordRecoveryCode.used_at.is_(None),
+            )
+        )
+        or 0
+    )
+    return remaining, total

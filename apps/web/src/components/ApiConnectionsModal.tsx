@@ -73,7 +73,7 @@ export const ApiConnectionsModal: React.FC<ApiConnectionsModalProps> = ({
     try {
       const res = await exportVaultRecovery(recoveryPassphrase.trim());
       setExportedBundle(JSON.stringify(res.bundle, null, 2));
-      setRecoveryStatus(`Exported recovery bundle for key ${res.key_id}. Store it offline safely.`);
+      setRecoveryStatus(`Exported backup bundle for key ${res.key_id}. Store it offline safely.`);
       setRecoveryPassphrase("");
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Failed to export recovery key.");
@@ -106,7 +106,7 @@ export const ApiConnectionsModal: React.FC<ApiConnectionsModalProps> = ({
     setRecoveryStatus(null);
     try {
       const res = await restoreVaultRecovery(parsedBundle, trimmedPass);
-      setRecoveryStatus(`Restored vault encryption key ${res.key_id}.`);
+      setRecoveryStatus(`Restored vault key ${res.key_id}.`);
       setRecoveryBundleInput("");
       setRecoveryPassphrase("");
       await loadStatus();
@@ -307,7 +307,7 @@ export const ApiConnectionsModal: React.FC<ApiConnectionsModalProps> = ({
             <h2 className="text-sm font-semibold text-zinc-900">API Setup &amp; Private Keys</h2>
             <p className="text-xs text-zinc-500 mt-0.5 flex items-center space-x-1">
               <Lock className="h-3 w-3 text-zinc-400" />
-              <span>Stored encrypted on your local server, never in browser memory.</span>
+              <span>Stored privately on your local server, never in browser memory.</span>
             </p>
           </div>
           <button
@@ -941,18 +941,12 @@ export const ApiConnectionsModal: React.FC<ApiConnectionsModalProps> = ({
             )}
           </div>
 
-          {/* Vault Encryption & Key Backup/Recovery */}
+          {/* Key Backup & Recovery */}
           <div className="rounded-md border border-zinc-200 p-3.5 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center space-x-2">
                 <Key className="h-3.5 w-3.5 text-zinc-500" />
-                <span className="font-medium text-zinc-900">Vault Encryption &amp; Recovery</span>
-                {status?.vault_encryption && (
-                  <span className="rounded bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
-                    {status.vault_encryption.scheme} v{status.vault_encryption.version}
-                    {status.vault_encryption.key_id ? ` · ${status.vault_encryption.key_id}` : ""}
-                  </span>
-                )}
+                <span className="font-medium text-zinc-900">Key Backup &amp; Recovery</span>
               </div>
               <button
                 type="button"
@@ -972,7 +966,7 @@ export const ApiConnectionsModal: React.FC<ApiConnectionsModalProps> = ({
             {showRecovery && (
               <div className="space-y-2.5 pt-1 border-t border-zinc-100">
                 <p className="text-[11px] text-zinc-500">
-                  Back up or restore the Linux AES-256-GCM vault master key using a passphrase-protected PBKDF2 bundle.
+                  Back up or restore your server key using a passphrase-protected backup bundle.
                 </p>
                 <div className="flex items-center gap-2">
                   <input
@@ -1006,7 +1000,7 @@ export const ApiConnectionsModal: React.FC<ApiConnectionsModalProps> = ({
                     rows={2}
                     value={recoveryBundleInput}
                     onChange={(e) => setRecoveryBundleInput(e.target.value)}
-                    placeholder="Paste encrypted recovery bundle JSON to restore key..."
+                    placeholder="Paste recovery bundle JSON to restore key..."
                     className="flex-1 rounded border border-zinc-300 p-2 font-mono text-[10px] text-zinc-900"
                   />
                   <button

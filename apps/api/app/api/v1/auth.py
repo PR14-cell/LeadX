@@ -13,7 +13,17 @@ from app.core.security import (
 )
 from app.db.session import get_db_session
 from app.models.security import User
-from app.schemas.auth import AuthStatusResponse, LoginRequest, TokenResponse, UserRead
+from app.schemas.auth import (
+    AuthStatusResponse,
+    ForgotPasswordResetRequest,
+    ForgotPasswordResetResponse,
+    LoginRequest,
+    RecoveryCodesStatusResponse,
+    RegenerateRecoveryCodesRequest,
+    RegenerateRecoveryCodesResponse,
+    TokenResponse,
+    UserRead,
+)
 from app.services import auth as auth_service
 from app.services.auth import BootstrapClosedError, InactiveUserError, InvalidCredentialsError
 
@@ -163,3 +173,75 @@ def get_me(
     session: Annotated[Session, Depends(get_db_session)],
 ) -> UserRead:
     return auth_service.user_to_user_read(session, current_user)
+
+
+@router.get(
+    "/recovery-codes/status",
+    response_model=RecoveryCodesStatusResponse,
+    summary="Check how many unused password recovery codes remain for the signed-in user",
+)
+def recovery_codes_status(
+    current_user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+) -> RecoveryCodesStatusResponse:
+    return auth_service.get_recovery_codes_status(session, current_user.id)
+
+
+@router.post(
+    "/recovery-codes/regenerate",
+    response_model=RegenerateRecoveryCodesResponse,
+    dependencies=[Depends(rate_limit_auth)],
+    summary="Invalidate old codes and generate 8 new single-use password recovery codes",
+)
+def regenerate_recovery_codes(
+    payload: RegenerateRecoveryCodesRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+) -> RegenerateRecoveryCodesResponse:
+    try:
+        codes, remaining = auth_service.regenerate_recovery_codes(
+            session,
+            current_user,
+            current_password=payload.current_password,
+        )
+        return RegenerateRecoveryCodesResponse(
+            recovery_codes=codes,
+            remaining_count=remaining,
+        )
+    except InvalidCredentialsError as error:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(error),
+        ) from error
+
+
+@router.post(
+    "/forgot-password/reset",
+    response_model=ForgotPasswordResetResponse,
+    dependencies=[Depends(rate_limit_auth)],
+    summary="Reset a forgotten password using a single-use recovery code",
+)
+def forgot_password_reset(
+    payload: ForgotPasswordResetRequest,
+    session: Annotated[Session, Depends(get_db_session)],
+) -> ForgotPasswordResetResponse:
+    try:
+        remaining = auth_service.reset_password_with_recovery_code(
+            session,
+            email=payload.email,
+            recovery_code=payload.recovery_code,
+            new_password=payload.new_password,
+        )
+        return ForgotPasswordResetResponse(
+            ok=True,
+            message=(
+                f"Password updated. All previous sessions signed out. "
+                f"{remaining} unused recovery code(s) remain."
+            ),
+            remaining_codes=remaining,
+        )
+    except InvalidCredentialsError as error:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(error),
+        ) from error

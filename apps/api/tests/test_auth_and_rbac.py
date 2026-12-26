@@ -170,3 +170,104 @@ def test_rbac_user_management_access_control(practice_client: TestClient, practi
     created_user = new_user_resp.json()
     assert created_user["email"] == "new.member@healthcare.org"
     assert "researcher" in created_user["roles"]
+
+
+def test_recovery_codes_bootstrap_regenerate_and_forgot_password_reset(
+    practice_client: TestClient,
+):
+    # 1. First-run bootstrap returns 8 single-use recovery codes
+    boot = practice_client.post(
+        "/api/v1/auth/bootstrap",
+        json={"email": "owner@leadx.org", "password": "InitialPassword123!"},
+    )
+    assert boot.status_code == 201, boot.text
+    boot_data = boot.json()
+    first_token = boot_data["access_token"]
+    initial_codes = boot_data["recovery_codes"]
+    assert isinstance(initial_codes, list) and len(initial_codes) == 8
+
+    auth_hdr = {"Authorization": f"Bearer {first_token}"}
+    st = practice_client.get("/api/v1/auth/recovery-codes/status", headers=auth_hdr)
+    assert st.status_code == 200
+    assert st.json() == {"remaining_count": 8, "total_count": 8}
+
+    # 2. Regenerate requires correct current password and invalidates old codes
+    bad_regen = practice_client.post(
+        "/api/v1/auth/recovery-codes/regenerate",
+        headers=auth_hdr,
+        json={"current_password": "WrongPassword999!"},
+    )
+    assert bad_regen.status_code == 401
+
+    regen = practice_client.post(
+        "/api/v1/auth/recovery-codes/regenerate",
+        headers=auth_hdr,
+        json={"current_password": "InitialPassword123!"},
+    )
+    assert regen.status_code == 200, regen.text
+    new_codes = regen.json()["recovery_codes"]
+    assert len(new_codes) == 8
+    assert regen.json()["remaining_count"] == 8
+
+    # Old code must no longer work
+    old_reset = practice_client.post(
+        "/api/v1/auth/forgot-password/reset",
+        json={
+            "email": "owner@leadx.org",
+            "recovery_code": initial_codes[0],
+            "new_password": "BrandNewPassword123!",
+        },
+    )
+    assert old_reset.status_code == 401
+
+    # Unknown email returns uniform 401 (no account enumeration)
+    unknown_reset = practice_client.post(
+        "/api/v1/auth/forgot-password/reset",
+        json={
+            "email": "ghost@leadx.org",
+            "recovery_code": new_codes[0],
+            "new_password": "BrandNewPassword123!",
+        },
+    )
+    assert unknown_reset.status_code == 401
+    assert unknown_reset.json()["error"]["message"] == old_reset.json()["error"]["message"]
+
+    # 3. Valid recovery code (case/hyphen-insensitive) resets password and revokes old sessions
+    ok_reset = practice_client.post(
+        "/api/v1/auth/forgot-password/reset",
+        json={
+            "email": "owner@leadx.org",
+            "recovery_code": new_codes[0].lower().replace("-", " "),
+            "new_password": "BrandNewPassword123!",
+        },
+    )
+    assert ok_reset.status_code == 200, ok_reset.text
+    assert ok_reset.json()["remaining_codes"] == 7
+
+    # Old session JWT is revoked
+    revoked_me = practice_client.get("/api/v1/auth/me", headers=auth_hdr)
+    assert revoked_me.status_code == 401
+
+    # Reusing the same recovery code fails
+    replay = practice_client.post(
+        "/api/v1/auth/forgot-password/reset",
+        json={
+            "email": "owner@leadx.org",
+            "recovery_code": new_codes[0],
+            "new_password": "AnotherPassword123!",
+        },
+    )
+    assert replay.status_code == 401
+
+    # Old password fails, new password succeeds
+    old_login = practice_client.post(
+        "/api/v1/auth/login",
+        json={"email": "owner@leadx.org", "password": "InitialPassword123!"},
+    )
+    assert old_login.status_code == 401
+
+    new_login = practice_client.post(
+        "/api/v1/auth/login",
+        json={"email": "owner@leadx.org", "password": "BrandNewPassword123!"},
+    )
+    assert new_login.status_code == 200

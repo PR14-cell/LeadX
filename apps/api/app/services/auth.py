@@ -1,3 +1,7 @@
+import hashlib
+import hmac
+import re
+import secrets
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -8,7 +12,128 @@ from app.core.config import Settings
 from app.core.security import create_access_token, hash_password, verify_password
 from app.models.security import AuditEvent, User
 from app.repositories import auth as auth_repo
-from app.schemas.auth import TokenResponse, UserCreate, UserRead, UserUpdate
+from app.schemas.auth import (
+    RecoveryCodesStatusResponse,
+    TokenResponse,
+    UserCreate,
+    UserRead,
+    UserUpdate,
+)
+
+_RECOVERY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+_RECOVERY_CODE_COUNT = 8
+
+
+def _generate_recovery_code() -> str:
+    raw = "".join(secrets.choice(_RECOVERY_ALPHABET) for _ in range(12))
+    return f"{raw[:4]}-{raw[4:8]}-{raw[8:12]}"
+
+
+def _normalize_recovery_code(raw: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "", (raw or "").strip().upper())
+
+
+def _hash_recovery_code(salt: str, normalized_code: str) -> str:
+    return hashlib.sha256(f"{salt}:{normalized_code}".encode()).hexdigest()
+
+
+def issue_recovery_codes(
+    session: Session, user_id: uuid.UUID, *, count: int = _RECOVERY_CODE_COUNT
+) -> list[str]:
+    """Generate fresh single-use recovery codes, store only salted SHA-256 hashes, return plain."""
+    plain_codes = [_generate_recovery_code() for _ in range(count)]
+    hashed_pairs: list[tuple[str, str]] = []
+    for code in plain_codes:
+        salt = secrets.token_hex(16)
+        hashed_pairs.append((salt, _hash_recovery_code(salt, _normalize_recovery_code(code))))
+    auth_repo.replace_recovery_codes(session, user_id, hashed_pairs)
+    return plain_codes
+
+
+def get_recovery_codes_status(session: Session, user_id: uuid.UUID) -> RecoveryCodesStatusResponse:
+    remaining, total = auth_repo.count_recovery_codes(session, user_id)
+    return RecoveryCodesStatusResponse(remaining_count=remaining, total_count=total)
+
+
+def regenerate_recovery_codes(
+    session: Session,
+    user: User,
+    *,
+    current_password: str,
+) -> tuple[list[str], int]:
+    """Verify current password, replace unused recovery codes, and return new plaintext set."""
+    if not verify_password(current_password, user.password_hash):
+        raise InvalidCredentialsError("Current password is incorrect.")
+    codes = issue_recovery_codes(session, user.id)
+    session.add(
+        AuditEvent(
+            actor_user_id=user.id,
+            action="auth.recovery_codes_regenerated",
+            target_type="user",
+            target_id=str(user.id),
+            occurred_at=datetime.now(UTC),
+            outcome="success",
+            details=f"Generated {len(codes)} new single-use recovery codes.",
+        )
+    )
+    session.flush()
+    return codes, len(codes)
+
+
+def reset_password_with_recovery_code(
+    session: Session,
+    *,
+    email: str,
+    recovery_code: str,
+    new_password: str,
+) -> int:
+    """Reset forgotten password using a single-use recovery code and revoke all sessions."""
+    user = auth_repo.get_user_by_email(session, email)
+    normalized_code = _normalize_recovery_code(recovery_code)
+    matched_row = None
+
+    if user and user.is_active and len(normalized_code) >= 6:
+        for candidate in auth_repo.list_unused_recovery_codes(session, user.id):
+            expected_hash = _hash_recovery_code(candidate.code_salt, normalized_code)
+            if hmac.compare_digest(expected_hash, candidate.code_hash):
+                matched_row = candidate
+                break
+
+    if not user or not user.is_active or matched_row is None:
+        # Constant-ish timing equalization on invalid lookup
+        _hash_recovery_code("0" * 32, normalized_code or "INVALID")
+        session.add(
+            AuditEvent(
+                actor_user_id=user.id if user else None,
+                action="auth.password_reset_failed",
+                target_type="user",
+                target_id=str(user.id) if user else None,
+                occurred_at=datetime.now(UTC),
+                outcome="failure",
+                details="Password reset rejected (invalid email or recovery code).",
+            )
+        )
+        session.flush()
+        raise InvalidCredentialsError("Invalid email or recovery code.")
+
+    now = datetime.now(UTC)
+    matched_row.used_at = now
+    user.password_hash = hash_password(new_password)
+    auth_repo.revoke_all_user_sessions(session, user.id)
+    remaining, _ = auth_repo.count_recovery_codes(session, user.id)
+    session.add(
+        AuditEvent(
+            actor_user_id=user.id,
+            action="auth.password_reset_recovery_code",
+            target_type="user",
+            target_id=str(user.id),
+            occurred_at=now,
+            outcome="success",
+            details=f"Password reset via recovery code; {remaining} unused code(s) remain.",
+        )
+    )
+    session.flush()
+    return remaining
 
 # Default system roles with permission sets
 DEFAULT_SYSTEM_ROLES = {
@@ -123,6 +248,7 @@ def bootstrap_first_admin(
         roles=["admin"],
     )
     created = create_user(session, admin_create, actor_user_id=None)
+    codes = issue_recovery_codes(session, created.id)
     session.add(
         AuditEvent(
             actor_user_id=created.id,
@@ -135,13 +261,15 @@ def bootstrap_first_admin(
         )
     )
     session.flush()
-    return authenticate_user(
+    token_resp = authenticate_user(
         session,
         email=payload.email,
         password=payload.password,
         settings=settings,
         user_agent=user_agent,
     )
+    token_resp.recovery_codes = codes
+    return token_resp
 
 
 def get_user_permissions(session: Session, user_id: uuid.UUID) -> list[str]:

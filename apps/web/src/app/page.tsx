@@ -11,6 +11,7 @@ import { ApiSnippetsView } from "../components/ApiSnippetsView";
 import { LeadDetailPanel } from "../components/LeadDetailPanel";
 import { ApiConnectionsModal } from "../components/ApiConnectionsModal";
 import { AuthGateModal } from "../components/AuthGateModal";
+import { RecoveryCodesModal } from "../components/RecoveryCodesModal";
 import {
   AuthStatus,
   AuthUser,
@@ -54,6 +55,7 @@ export default function App() {
   const [refreshingHistory, setRefreshingHistory] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [isConnectionsOpen, setIsConnectionsOpen] = useState(false);
+  const [isRecoveryCodesOpen, setIsRecoveryCodesOpen] = useState(false);
   const [apiOverrides] = useState<RuntimeApiOverrides>({});
   const [integrationsStatus, setIntegrationsStatus] = useState<IntegrationsStatus | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
@@ -451,6 +453,7 @@ export default function App() {
         onOpenConnections={() => setIsConnectionsOpen(true)}
         currentUser={currentUser}
         canManageSecrets={canManageSecrets}
+        onOpenRecoveryCodes={() => setIsRecoveryCodesOpen(true)}
         onSignOut={handleSignOut}
       />
 
@@ -572,6 +575,14 @@ export default function App() {
         onScoreUpdated={handleScoreUpdated}
         apiOverrides={apiOverrides}
       />
+
+      {currentUser && (
+        <RecoveryCodesModal
+          isOpen={isRecoveryCodesOpen}
+          userEmail={currentUser.email}
+          onClose={() => setIsRecoveryCodesOpen(false)}
+        />
+      )}
     </div>
   );
 }

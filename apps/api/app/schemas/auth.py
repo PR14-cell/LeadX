@@ -75,8 +75,40 @@ class TokenResponse(BaseModel):
     token_type: str = "bearer"
     expires_in_seconds: int
     user: UserRead
+    recovery_codes: list[str] | None = None
 
 
 class AuthStatusResponse(BaseModel):
     initialized: bool
     standalone_mode: bool = False
+
+
+class RecoveryCodesStatusResponse(BaseModel):
+    remaining_count: int
+    total_count: int
+
+
+class RegenerateRecoveryCodesRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+
+
+class RegenerateRecoveryCodesResponse(BaseModel):
+    recovery_codes: list[str]
+    remaining_count: int
+
+
+class ForgotPasswordResetRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+    recovery_code: str = Field(min_length=6, max_length=64)
+    new_password: str = Field(min_length=8, max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def check_email(cls, v: str) -> str:
+        return _validate_email(v)
+
+
+class ForgotPasswordResetResponse(BaseModel):
+    ok: bool
+    message: str
+    remaining_codes: int

@@ -72,6 +72,19 @@ class UserSession(UUIDPrimaryKeyMixin, Base):
     user: Mapped[User] = relationship(back_populates="sessions")
 
 
+class PasswordRecoveryCode(UUIDPrimaryKeyMixin, Base):
+    __tablename__ = "password_recovery_codes"
+    __table_args__ = (Index("ix_recovery_codes_user_used", "user_id", "used_at"),)
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("app_users.id", ondelete="CASCADE"), nullable=False
+    )
+    code_salt: Mapped[str] = mapped_column(String(32), nullable=False)
+    code_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+
 class AuditEvent(UUIDPrimaryKeyMixin, Base):
     __tablename__ = "audit_events"
     __table_args__ = (Index("ix_audit_events_actor_time", "actor_user_id", "occurred_at"),)

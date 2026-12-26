@@ -285,6 +285,7 @@ const _AUTH_EXEMPT_PATHS = new Set([
   "/auth/login",
   "/auth/bootstrap",
   "/auth/logout",
+  "/auth/forgot-password/reset",
 ]);
 
 async function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
@@ -336,7 +337,10 @@ export async function loginUser(email: string, password: string): Promise<AuthUs
   return data.user;
 }
 
-export async function bootstrapAdmin(email: string, password: string): Promise<AuthUser> {
+export async function bootstrapAdmin(
+  email: string,
+  password: string
+): Promise<{ user: AuthUser; recovery_codes: string[] }> {
   const res = await apiFetch("/auth/bootstrap", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -346,7 +350,51 @@ export async function bootstrapAdmin(email: string, password: string): Promise<A
     throw new Error(await extractApiError(res, "Administrator setup failed"));
   }
   const data = await res.json();
-  return data.user;
+  return {
+    user: data.user,
+    recovery_codes: Array.isArray(data.recovery_codes) ? data.recovery_codes : [],
+  };
+}
+
+export async function fetchRecoveryCodesStatus(): Promise<{
+  remaining_count: number;
+  total_count: number;
+}> {
+  const res = await apiFetch("/auth/recovery-codes/status", { cache: "no-store" });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, "Failed to load recovery code status"));
+  }
+  return res.json();
+}
+
+export async function regenerateRecoveryCodes(
+  currentPassword: string
+): Promise<{ recovery_codes: string[]; remaining_count: number }> {
+  const res = await apiFetch("/auth/recovery-codes/regenerate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ current_password: currentPassword }),
+  });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, "Could not generate recovery codes"));
+  }
+  return res.json();
+}
+
+export async function resetPasswordWithRecoveryCode(payload: {
+  email: string;
+  recovery_code: string;
+  new_password: string;
+}): Promise<{ ok: boolean; message: string; remaining_codes: number }> {
+  const res = await apiFetch("/auth/forgot-password/reset", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, "Password reset failed"));
+  }
+  return res.json();
 }
 
 export async function logoutUser(): Promise<void> {

@@ -1,7 +1,7 @@
 "use client";
 
 import React from "react";
-import { Search, Table, History, Activity, Upload, Code2, KeyRound, LogOut } from "lucide-react";
+import { Search, Table, History, Activity, Upload, Code2, KeyRound, LogOut, ShieldCheck } from "lucide-react";
 import { AuthUser } from "../lib/api";
 
 export type NavTab = "extractor" | "leads" | "history" | "intelligence" | "bulk" | "api";
@@ -17,6 +17,7 @@ interface SidebarProps {
   onOpenConnections: () => void;
   currentUser?: AuthUser | null;
   canManageSecrets?: boolean;
+  onOpenRecoveryCodes?: () => void;
   onSignOut?: () => void;
 }
 
@@ -31,6 +32,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenConnections,
   currentUser,
   canManageSecrets = true,
+  onOpenRecoveryCodes,
   onSignOut,
 }) => {
   const navItems = [
@@ -147,16 +149,30 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 {currentUser.roles[0] || "user"}
               </div>
             </div>
-            {onSignOut && (
-              <button
-                type="button"
-                onClick={onSignOut}
-                title="Sign out"
-                className="ml-2 rounded p-1 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900"
-              >
-                <LogOut className="h-3.5 w-3.5" />
-              </button>
-            )}
+            <div className="flex items-center shrink-0 ml-1">
+              {onOpenRecoveryCodes && (
+                <button
+                  type="button"
+                  onClick={onOpenRecoveryCodes}
+                  title="Manage password recovery codes"
+                  aria-label="Manage password recovery codes"
+                  className="rounded p-1 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900"
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                </button>
+              )}
+              {onSignOut && (
+                <button
+                  type="button"
+                  onClick={onSignOut}
+                  title="Sign out"
+                  aria-label="Sign out"
+                  className="rounded p-1 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
           </div>
         )}
       </div>
