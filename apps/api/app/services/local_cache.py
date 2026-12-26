@@ -380,25 +380,67 @@ def upsert_saved_leads(db_path: str, items: list[dict[str, Any]]) -> int:
     return written
 
 
-def update_saved_lead_status(db_path: str, lead_id: str, outreach_status: str) -> bool:
-    """Update outreach_status for a saved lead in SQLite."""
+def get_saved_lead(db_path: str, lead_id: str) -> dict[str, Any] | None:
+    """Return a single saved lead from SQLite by ID."""
+    with _ensure_db(db_path) as conn:
+        row = conn.execute(
+            "SELECT lead_json, outreach_status FROM saved_leads WHERE id = ?",
+            (lead_id,),
+        ).fetchone()
+        if not row:
+            return None
+        payload = json.loads(row["lead_json"])
+        if isinstance(payload, dict):
+            payload["outreach_status"] = row["outreach_status"] or payload.get(
+                "outreach_status", "new"
+            )
+            return payload
+        return None
+
+
+def update_saved_lead_crm(
+    db_path: str,
+    lead_id: str,
+    *,
+    outreach_status: str | None = None,
+    crm_notes: str | None = None,
+    crm_tags: list[str] | None = None,
+    follow_up_date: str | None = None,
+) -> dict[str, Any] | None:
+    """Update outreach_status and lightweight CRM fields (notes, tags, follow-up) on a lead."""
     now_iso = datetime.now(UTC).isoformat()
     with _ensure_db(db_path) as conn:
         row = conn.execute(
-            "SELECT lead_json FROM saved_leads WHERE id = ?", (lead_id,)
+            "SELECT lead_json, outreach_status FROM saved_leads WHERE id = ?", (lead_id,)
         ).fetchone()
         if not row:
-            return False
+            return None
         payload = json.loads(row["lead_json"])
-        if isinstance(payload, dict):
-            payload["outreach_status"] = outreach_status
+        if not isinstance(payload, dict):
+            payload = {"id": lead_id}
+        next_status = (
+            outreach_status or row["outreach_status"] or payload.get("outreach_status", "new")
+        )
+        payload["outreach_status"] = next_status
+        if crm_notes is not None:
+            payload["crm_notes"] = crm_notes
+        if crm_tags is not None:
+            payload["crm_tags"] = crm_tags
+        if follow_up_date is not None:
+            payload["follow_up_date"] = follow_up_date
         conn.execute(
             "UPDATE saved_leads SET lead_json = ?, outreach_status = ?, updated_at = ? "
             "WHERE id = ?",
-            (json.dumps(payload), outreach_status, now_iso, lead_id),
+            (json.dumps(payload), next_status, now_iso, lead_id),
         )
         conn.commit()
-        return True
+        return payload
+
+
+def update_saved_lead_status(db_path: str, lead_id: str, outreach_status: str) -> bool:
+    """Update outreach_status for a saved lead in SQLite."""
+    updated = update_saved_lead_crm(db_path, lead_id, outreach_status=outreach_status)
+    return updated is not None
 
 
 def replace_saved_leads(db_path: str, items: list[dict[str, Any]]) -> int:

@@ -27,6 +27,8 @@ import {
   fetchSavedLeads,
   upsertSavedLeads,
   updateSavedLeadStatus,
+  updateSavedLeadCrm,
+  enrichSavedLead,
   clearSavedLeadsApi,
   fetchIntegrationsStatus,
   fetchSearchHistory,
@@ -35,9 +37,8 @@ import {
   warmHistoryCache,
   discoverAllSourceLeads,
   deduplicateLeadsDoubleCheck,
-  downloadExcelReport,
 } from "../lib/api";
-import { Download, KeyRound } from "lucide-react";
+import { KeyRound } from "lucide-react";
 
 export default function App() {
   const [currentTab, setCurrentTab] = useState<NavTab>("extractor");
@@ -233,6 +234,59 @@ export default function App() {
     });
   };
 
+  const handleUpdateLeadCrm = async (
+    id: string,
+    patch: {
+      outreach_status?: Practice["outreach_status"];
+      crm_notes?: string;
+      crm_tags?: string[];
+      follow_up_date?: string;
+    }
+  ) => {
+    const next = practicesRef.current.map((p) =>
+      p.id === id ? { ...p, ...patch } : p
+    );
+    practicesRef.current = next;
+    setPractices(next);
+    if (selectedPractice?.id === id) {
+      setSelectedPractice({ ...selectedPractice, ...patch });
+    }
+    try {
+      await updateSavedLeadCrm(id, patch);
+      showToast("Saved lead notes & CRM fields");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not save CRM fields");
+    }
+  };
+
+  const handleEnrichSingleLead = async (id: string) => {
+    try {
+      const updated = await enrichSavedLead(id);
+      const next = practicesRef.current.map((p) =>
+        p.id === id ? { ...p, ...updated } : p
+      );
+      practicesRef.current = next;
+      setPractices(next);
+      if (selectedPractice?.id === id) {
+        setSelectedPractice({ ...selectedPractice, ...updated });
+      }
+      showToast(`Enriched ${updated.facility_name || updated.name}`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Lead enrichment failed");
+    }
+  };
+
+  const handleReplaceLeadsAfterMerge = async (mergedList: Practice[], removedCount: number) => {
+    try {
+      practicesRef.current = mergedList;
+      setPractices(mergedList);
+      await upsertSavedLeads(mergedList, true);
+      showToast(`Merged ${removedCount} duplicate lead(s)`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not persist merged leads");
+    }
+  };
+
   const handleDeduplicate = async () => {
     try {
       const res = await deduplicateLeadsDoubleCheck(practicesRef.current);
@@ -345,11 +399,6 @@ export default function App() {
     }
   };
 
-  const handleExportAll = async () => {
-    const fromApi = await downloadExcelReport(practices);
-    showToast(fromApi ? "Downloaded .xlsx workbook" : "Downloaded .csv file");
-  };
-
   const cmsNpiActive = Boolean(integrationsStatus?.cms_npi_configured);
   const googleMapsActive = Boolean(integrationsStatus?.google_maps_configured);
   const aiBrainActive = Boolean(
@@ -421,14 +470,6 @@ export default function App() {
                 <span>API Keys</span>
               </button>
             )}
-
-            <button
-              onClick={handleExportAll}
-              className="inline-flex items-center space-x-1.5 rounded-md border border-zinc-200 bg-white px-2.5 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
-            >
-              <Download className="h-3.5 w-3.5 text-zinc-500" />
-              <span>Export</span>
-            </button>
           </div>
         </header>
 
@@ -463,8 +504,12 @@ export default function App() {
               practices={practices}
               onSelectPractice={(practice) => setSelectedPractice(practice)}
               onUpdateOutreachStatus={handleUpdateOutreachStatus}
+              onUpdateLeadCrm={handleUpdateLeadCrm}
+              onEnrichLead={handleEnrichSingleLead}
               onDeduplicate={handleDeduplicate}
+              onApplyMerge={handleReplaceLeadsAfterMerge}
               onClearAll={handleClearSavedLeads}
+              onNotify={showToast}
             />
           )}
 
@@ -498,7 +543,9 @@ export default function App() {
             />
           )}
 
-          {currentTab === "api" && <ApiSnippetsView />}
+          {currentTab === "api" && (
+            <ApiSnippetsView onOpenConnections={() => setIsConnectionsOpen(true)} />
+          )}
         </main>
       </div>
 

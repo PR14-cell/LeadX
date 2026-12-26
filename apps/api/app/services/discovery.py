@@ -2,6 +2,7 @@ import asyncio
 import inspect
 import logging
 import re
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -23,6 +24,7 @@ from app.schemas.research import (
 from app.services import adaptive_planner as planner_service
 from app.services import ai_reasoning as ai_service
 from app.services import dedupe as dedupe_service
+from app.services import domain_matcher as domain_matcher_service
 from app.services import entity_resolution as entity_res_service
 from app.services import google_maps as gmaps_service
 from app.services import intelligence as intelligence_service
@@ -782,7 +784,14 @@ async def discover_all_sources(
     gmaps_filtered_out = 0
     gmaps_error_messages: list[str] = []
     rdap_observations: list[bool] = []
-    search_observations: list[tuple[str, bool]] = []
+    search_observations: list[tuple[str, bool, int]] = []
+    gmaps_latencies_ms: list[int] = []
+    cms_latencies_ms: list[int] = []
+    onsite_latencies_ms: list[int] = []
+    rdap_latencies_ms: list[int] = []
+    sites_failed_count = 0
+    deadline_truncated = False
+    deadline_at = time.monotonic() + max(45.0, min(150.0, 45.0 + effective_limit * 0.6))
 
     async with httpx.AsyncClient(timeout=8.0) as client:
         target_divisor = max(1, len(query_combos))
@@ -851,10 +860,12 @@ async def discover_all_sources(
                                     gmaps_kwargs["location_rectangle"] = rect
                             except (TypeError, ValueError):
                                 pass
+                            t0 = time.perf_counter()
                             results = await gmaps_service.search_google_places(
                                 query_text,
                                 **gmaps_kwargs,
                             )
+                            gmaps_latencies_ms.append(int((time.perf_counter() - t0) * 1000))
                             if local_errors:
                                 gmaps_lookup_errors += len(local_errors)
                                 for err_msg in local_errors:
@@ -901,6 +912,7 @@ async def discover_all_sources(
                                 req_params = {**base_params, "taxonomy_description": tax}
                                 if skip_val > 0:
                                     req_params["skip"] = str(skip_val)
+                                t0_cms = time.perf_counter()
                                 data = await npi_service.query_cms_registry(
                                     req_params,
                                     client=client,
@@ -908,6 +920,7 @@ async def discover_all_sources(
                                     base_url=effective_secrets.cms_npi_url,
                                     api_key=effective_secrets.cms_npi_api_key,
                                 )
+                                cms_latencies_ms.append(int((time.perf_counter() - t0_cms) * 1000))
                                 page_rows = data.get("results", [])
                                 collected_rows.extend(page_rows)
                                 if len(page_rows) < page_limit:
@@ -1043,6 +1056,63 @@ async def discover_all_sources(
                 postal_raw=area_or_zip,
             )
 
+    partial_preview: list[dict[str, Any]] = []
+    for p_idx, p_place in enumerate(gmaps_places[:25]):
+        partial_preview.append(
+            {
+                "id": f"partial_gmaps_{p_idx}",
+                "facility_name": p_place.name,
+                "name": p_place.name,
+                "specialty": category,
+                "address": p_place.formatted_address,
+                "country": country_code,
+                "state": (p_place.state or state_code)[:8].upper(),
+                "city": p_place.city or city_clean or "",
+                "postal_code": p_place.postal_code,
+                "npi": "Unmatched",
+                "npi_status": "unchecked",
+                "phone": p_place.phone,
+                "primary_phone": p_place.phone,
+                "website_url": p_place.website_url,
+                "rating": p_place.rating,
+                "reviews_count": p_place.reviews_count,
+                "lead_score": 50.0,
+                "tier": "TIER_4_UNVERIFIED",
+                "verification_confidence": 50.0,
+                "match_status": "PARTIAL_DISCREPANCY",
+                "ai_reasoning": "Partial result captured before enrichment completed.",
+            }
+        )
+    if len(partial_preview) < 25:
+        for n_idx, n_raw in enumerate(raw_npi_results[: 25 - len(partial_preview)]):
+            n_parsed = npi_service.parse_cms_raw_record(n_raw)
+            n_addr = _pick_location_address(n_parsed.addresses) or {}
+            partial_preview.append(
+                {
+                    "id": f"partial_npi_{n_parsed.npi}_{n_idx}",
+                    "provider_name": (
+                        n_parsed.display_name if not n_parsed.is_organization else None
+                    ),
+                    "facility_name": n_parsed.organization_name or n_parsed.display_name,
+                    "name": n_parsed.organization_name or n_parsed.display_name,
+                    "specialty": n_parsed.primary_specialty or category,
+                    "address": n_addr.get("address_1"),
+                    "country": "US",
+                    "state": str(n_addr.get("state") or state_code)[:8].upper(),
+                    "city": str(n_addr.get("city") or city_clean or ""),
+                    "postal_code": str(n_addr.get("postal_code") or "")[:10] or None,
+                    "npi": n_parsed.npi,
+                    "npi_status": "verified",
+                    "phone": n_addr.get("telephone_number"),
+                    "primary_phone": n_addr.get("telephone_number"),
+                    "lead_score": 55.0,
+                    "tier": "TIER_4_UNVERIFIED",
+                    "verification_confidence": 60.0,
+                    "match_status": "PARTIAL_DISCREPANCY",
+                    "ai_reasoning": "Partial result captured before enrichment completed.",
+                }
+            )
+
     await _emit(
         on_progress,
         {
@@ -1050,6 +1120,7 @@ async def discover_all_sources(
             "maps_found": len(gmaps_places),
             "nppes_found": len(raw_npi_results),
             "raw_total": len(gmaps_places) + len(raw_npi_results),
+            "partial_leads": partial_preview,
         },
     )
 
@@ -1252,8 +1323,10 @@ async def discover_all_sources(
             if place and place.website_url:
                 known_sites.append((i, place.website_url))
 
-    async def _scrape_site_batch(batch: list[tuple[int, str]]) -> None:
-        nonlocal emails_running, socials_running
+    async def _scrape_site_batch(
+        batch: list[tuple[int, str]], *, phase_label: str = "onsite"
+    ) -> None:
+        nonlocal emails_running, socials_running, sites_failed_count, deadline_truncated
         if not batch:
             return
         site_sem = asyncio.Semaphore(4)
@@ -1261,39 +1334,75 @@ async def discover_all_sources(
         async def _crawl_indexed(
             idx: int, url: str
         ) -> tuple[int, onsite_service.OnsiteIntelligence]:
-            async with site_sem:
-                res = await onsite_service.scrape_onsite_website(
-                    url,
-                    timeout=3.5,
-                    cache_db_path=cache_path,
-                    force_refresh=request.force_refresh,
-                    ttl_hours=settings.discovery_cache_ttl_hours,
+            nonlocal deadline_truncated
+            if time.monotonic() >= deadline_at:
+                deadline_truncated = True
+                return idx, onsite_service.OnsiteIntelligence(
+                    website_url=url, reachable=False, site_status="timeout"
                 )
+            async with site_sem:
+                t0_site = time.perf_counter()
+                try:
+                    res = await asyncio.wait_for(
+                        onsite_service.scrape_onsite_website(
+                            url,
+                            timeout=6.0,
+                            cache_db_path=cache_path,
+                            force_refresh=request.force_refresh,
+                            ttl_hours=settings.discovery_cache_ttl_hours,
+                        ),
+                        timeout=9.0,
+                    )
+                except TimeoutError:
+                    res = onsite_service.OnsiteIntelligence(
+                        website_url=url, reachable=False, site_status="timeout"
+                    )
+                except Exception:
+                    res = onsite_service.OnsiteIntelligence(
+                        website_url=url, reachable=False, site_status="unreachable"
+                    )
+                onsite_latencies_ms.append(int((time.perf_counter() - t0_site) * 1000))
                 if (
                     rdap_enabled
                     and settings.app_environment != "test"
                     and res.domain_age_days is None
+                    and time.monotonic() < deadline_at - 3.0
                 ):
+                    t0_rdap = time.perf_counter()
                     try:
-                        reg_date, age_days = await onsite_service.check_domain_age_rdap(
-                            url, cache_db_path=cache_path
+                        reg_date, age_days = await asyncio.wait_for(
+                            onsite_service.check_domain_age_rdap(url, cache_db_path=cache_path),
+                            timeout=5.5,
                         )
                         res.domain_registered_date = reg_date
                         res.domain_age_days = age_days
                         rdap_observations.append(reg_date is not None)
                     except Exception:
                         rdap_observations.append(False)
+                    rdap_latencies_ms.append(int((time.perf_counter() - t0_rdap) * 1000))
                 return idx, res
 
         tasks = [asyncio.create_task(_crawl_indexed(i, u)) for i, u in batch]
         try:
             checked = 0
-            for fut in asyncio.as_completed(tasks):
-                idx, onsite_res = await fut
+            remaining = max(5.0, deadline_at - time.monotonic())
+            for fut in asyncio.as_completed(tasks, timeout=remaining):
+                try:
+                    idx, onsite_res = await fut
+                except TimeoutError:
+                    deadline_truncated = True
+                    break
                 onsite_by_idx[idx] = onsite_res
                 planner_stats["source_calls"] = int(planner_stats["source_calls"]) + 1
                 if onsite_res.from_cache:
                     planner_stats["cache_hits"] = int(planner_stats["cache_hits"]) + 1
+                if not onsite_res.reachable and onsite_res.site_status in {
+                    "timeout",
+                    "unreachable",
+                    "blocked",
+                    "challenge",
+                }:
+                    sites_failed_count += 1
                 checked += 1
                 if onsite_res.email:
                     emails_running += 1
@@ -1303,12 +1412,16 @@ async def discover_all_sources(
                     on_progress,
                     {
                         "stage": "onsite_progress",
+                        "phase": phase_label,
                         "sites_checked": checked,
                         "sites_total": len(batch),
+                        "sites_failed": sites_failed_count,
                         "emails_found": emails_running,
                         "socials_found": socials_running,
                     },
                 )
+        except TimeoutError:
+            deadline_truncated = True
         finally:
             for t in tasks:
                 if not t.done():
@@ -1414,66 +1527,137 @@ async def discover_all_sources(
                     )
                 prof_candidates.append((i, fname, c_val, s_val, followup_q))
 
-        if missing_web and request.sources.search_engines:
+        if (
+            missing_web
+            and request.sources.search_engines
+            and time.monotonic() < deadline_at - 4.0
+        ):
             search_sem = asyncio.Semaphore(4)
+            web_done = 0
 
             async def _find_site(
                 idx: int, name_val: str, c_v: str | None, s_v: str | None
             ) -> tuple[int, str | None]:
+                if time.monotonic() >= deadline_at - 2.0:
+                    return idx, None
                 async with search_sem:
-                    found = await search_service.find_official_website(
-                        facility_name=name_val,
-                        city=c_v,
-                        state=s_v,
-                        country=country_code,
-                        cache_db_path=cache_path,
-                        timeout=5.0,
-                    )
+                    t0_s = time.perf_counter()
+                    try:
+                        found = await asyncio.wait_for(
+                            search_service.find_official_website(
+                                facility_name=name_val,
+                                city=c_v,
+                                state=s_v,
+                                country=country_code,
+                                cache_db_path=cache_path,
+                                timeout=5.0,
+                            ),
+                            timeout=8.0,
+                        )
+                    except (TimeoutError, Exception):
+                        found = None
+                    s_lat = int((time.perf_counter() - t0_s) * 1000)
                     if found:
-                        search_observations.append(("Bing Search", True))
+                        search_observations.append(("Bing Search", True, s_lat))
                     return idx, found
 
-            resolved_sites = await asyncio.gather(
-                *[_find_site(i, n, c, s) for i, n, c, s in missing_web]
-            )
+            find_tasks = [asyncio.create_task(_find_site(i, n, c, s)) for i, n, c, s in missing_web]
             newly_found_sites: list[tuple[int, str]] = []
-            for idx, found_url in resolved_sites:
-                if found_url:
-                    discovered_urls[idx] = found_url
-                    if want_onsite and idx not in onsite_by_idx:
-                        newly_found_sites.append((idx, found_url))
-            if newly_found_sites:
-                await _scrape_site_batch(newly_found_sites)
+            try:
+                for fut in asyncio.as_completed(
+                    find_tasks, timeout=max(4.0, deadline_at - time.monotonic() - 2.0)
+                ):
+                    idx, found_url = await fut
+                    web_done += 1
+                    await _emit(
+                        on_progress,
+                        {
+                            "stage": "onsite_progress",
+                            "phase": "search_websites",
+                            "sites_checked": web_done,
+                            "sites_total": len(missing_web),
+                            "sites_failed": sites_failed_count,
+                            "emails_found": emails_running,
+                            "socials_found": socials_running,
+                        },
+                    )
+                    if found_url:
+                        discovered_urls[idx] = found_url
+                        if want_onsite and idx not in onsite_by_idx:
+                            newly_found_sites.append((idx, found_url))
+            except TimeoutError:
+                deadline_truncated = True
+            finally:
+                for t in find_tasks:
+                    if not t.done():
+                        t.cancel()
+            if newly_found_sites and time.monotonic() < deadline_at - 2.0:
+                await _scrape_site_batch(newly_found_sites, phase_label="discovered_sites")
 
-        if prof_candidates:
+        if prof_candidates and time.monotonic() < deadline_at - 3.0:
             prof_sem = asyncio.Semaphore(4)
+            prof_done = 0
 
             async def _verify_prof(
                 idx: int, name_val: str, c_v: str | None, s_v: str | None, fq: str | None
             ) -> tuple[int, search_service.PublicProfileMatches]:
+                if time.monotonic() >= deadline_at - 1.5:
+                    return idx, search_service.PublicProfileMatches()
                 async with prof_sem:
+                    t0_p = time.perf_counter()
                     query_name = fq or name_val
-                    pm = await search_service.verify_public_profiles(
-                        facility_name=query_name,
-                        city=None if fq else c_v,
-                        state=None if fq else s_v,
-                        country=country_code,
-                        cache_db_path=cache_path,
-                        timeout=5.0,
-                    )
+                    try:
+                        pm = await asyncio.wait_for(
+                            search_service.verify_public_profiles(
+                                facility_name=query_name,
+                                city=None if fq else c_v,
+                                state=None if fq else s_v,
+                                country=country_code,
+                                cache_db_path=cache_path,
+                                timeout=5.0,
+                            ),
+                            timeout=8.0,
+                        )
+                    except (TimeoutError, Exception):
+                        pm = search_service.PublicProfileMatches()
+                    p_lat = int((time.perf_counter() - t0_p) * 1000)
                     planner_stats["source_calls"] = int(planner_stats["source_calls"]) + 1
                     for v_src in pm.verified_sources or []:
                         if "duckduckgo" in v_src.lower():
-                            search_observations.append(("DuckDuckGo Search", True))
+                            search_observations.append(("DuckDuckGo Search", True, p_lat))
                         elif "bing" in v_src.lower():
-                            search_observations.append(("Bing Search", True))
+                            search_observations.append(("Bing Search", True, p_lat))
                     return idx, pm
 
-            prof_results = await asyncio.gather(
-                *[_verify_prof(i, n, c, s, fq) for i, n, c, s, fq in prof_candidates]
-            )
-            for idx, pm in prof_results:
-                profiles_by_idx[idx] = pm
+            prof_tasks = [
+                asyncio.create_task(_verify_prof(i, n, c, s, fq))
+                for i, n, c, s, fq in prof_candidates
+            ]
+            try:
+                for fut in asyncio.as_completed(
+                    prof_tasks, timeout=max(4.0, deadline_at - time.monotonic())
+                ):
+                    idx, pm = await fut
+                    prof_done += 1
+                    profiles_by_idx[idx] = pm
+                    await _emit(
+                        on_progress,
+                        {
+                            "stage": "onsite_progress",
+                            "phase": "directories",
+                            "sites_checked": prof_done,
+                            "sites_total": len(prof_candidates),
+                            "sites_failed": sites_failed_count,
+                            "emails_found": emails_running,
+                            "socials_found": socials_running,
+                        },
+                    )
+            except TimeoutError:
+                deadline_truncated = True
+            finally:
+                for t in prof_tasks:
+                    if not t.done():
+                        t.cancel()
 
     # 4. Assemble candidate dicts cleanly
     ai_model_used = active_status.active_ai_model
@@ -1593,28 +1777,49 @@ async def discover_all_sources(
         if not _matches_office_size(users_count, request.office_size):
             continue
 
+        raw_website_url = (place.website_url if place else None) or discovered_urls.get(idx)
+        from_gmaps_site = bool(place and place.website_url and raw_website_url == place.website_url)
+        web_match = domain_matcher_service.score_website_match(
+            raw_website_url,
+            facility_name=facility_name,
+            phone=rec_phone,
+            city=rec_city,
+            postal_code=rec_zip,
+            page_title=onsite.page_title if onsite else None,
+            text_sample=onsite.text_sample if onsite else None,
+            onsite_phones=onsite.phones if onsite else None,
+            from_google_maps=from_gmaps_site,
+        )
+        if web_match.status == "blocked" or web_match.status == "rejected":
+            website_url = None
+            allow_site_attach = False
+        elif web_match.status == "low_confidence_review":
+            website_url = raw_website_url
+            allow_site_attach = False
+        else:
+            website_url = raw_website_url
+            allow_site_attach = web_match.allow_attach
+
         gmaps_url = place.google_maps_url if place else None
         dox_url = pub_prof.doximity_url if pub_prof else None
         hg_url = pub_prof.healthgrades_url if pub_prof else None
         yelp_url = pub_prof.yelp_url if pub_prof else None
-        li_url = (onsite.linkedin_url if onsite else None) or (
+        li_url = (onsite.linkedin_url if (onsite and allow_site_attach) else None) or (
             pub_prof.linkedin_url if pub_prof else None
         )
-        fb_url = (onsite.facebook_url if onsite else None) or (
+        fb_url = (onsite.facebook_url if (onsite and allow_site_attach) else None) or (
             pub_prof.facebook_url if pub_prof else None
         )
-        ig_url = (onsite.instagram_url if onsite else None) or (
+        ig_url = (onsite.instagram_url if (onsite and allow_site_attach) else None) or (
             pub_prof.instagram_url if pub_prof else None
         )
 
-        website_url = (place.website_url if place else None) or discovered_urls.get(idx)
-
         ext_verified: list[str] = []
-        if onsite and onsite.linkedin_url:
+        if onsite and allow_site_attach and onsite.linkedin_url:
             ext_verified.append("Website -> LinkedIn")
-        if onsite and onsite.facebook_url:
+        if onsite and allow_site_attach and onsite.facebook_url:
             ext_verified.append("Website -> Facebook")
-        if onsite and onsite.instagram_url:
+        if onsite and allow_site_attach and onsite.instagram_url:
             ext_verified.append("Website -> Instagram")
         if pub_prof and pub_prof.verified_sources:
             for src in pub_prof.verified_sources:
@@ -1808,6 +2013,30 @@ async def discover_all_sources(
                     "field_name": "npi",
                     "issue_type": "npi_lookup_failed",
                     "details": {"reason": "CMS NPPES API lookup failed during search"},
+                }
+            )
+        if web_match.status == "blocked":
+            dq_issues.append(
+                {
+                    "field_name": "website_url",
+                    "issue_type": "website_domain_blocked",
+                    "details": {
+                        "candidate_url": raw_website_url,
+                        "score": web_match.score,
+                        "reason": web_match.block_reason,
+                    },
+                }
+            )
+        elif web_match.status == "low_confidence_review":
+            dq_issues.append(
+                {
+                    "field_name": "website_url",
+                    "issue_type": "low_confidence_website_match",
+                    "details": {
+                        "candidate_url": raw_website_url,
+                        "score": web_match.score,
+                        "reasons": web_match.reasons,
+                    },
                 }
             )
         if place is None or review_status == "unknown":
@@ -2018,11 +2247,16 @@ async def discover_all_sources(
                 "ownership_type": ownership_type,
                 "ownership_note": ownership_note,
                 "priority_reasons": priority_reasons,
-                "email": onsite.email if onsite else None,
-                "emails": list(onsite.emails) if onsite else [],
-                "email_mx_valid": onsite.email_mx_valid if onsite else None,
+                "email": (onsite.email if (onsite and allow_site_attach) else None),
+                "emails": (list(onsite.emails) if (onsite and allow_site_attach) else []),
+                "email_mx_valid": (
+                    onsite.email_mx_valid if (onsite and allow_site_attach) else None
+                ),
                 "website_url": website_url,
                 "website_footprint": website_footprint,
+                "website_match_score": web_match.score if raw_website_url else None,
+                "website_match_status": web_match.status if raw_website_url else "none",
+                "website_match_reasons": web_match.reasons,
                 "site_status": (
                     onsite.site_status
                     if onsite
@@ -2226,18 +2460,32 @@ async def discover_all_sources(
     _sort_by_priority(kept_dicts, request.priority_mode)
 
     if db_session is not None and not is_demo_run:
+        cms_avg_lat = (
+            int(sum(cms_latencies_ms) / len(cms_latencies_ms)) if cms_latencies_ms else 0
+        )
+        gmaps_avg_lat = (
+            int(sum(gmaps_latencies_ms) / len(gmaps_latencies_ms)) if gmaps_latencies_ms else 0
+        )
+        onsite_avg_lat = (
+            int(sum(onsite_latencies_ms) / len(onsite_latencies_ms)) if onsite_latencies_ms else 0
+        )
+        rdap_avg_lat = (
+            int(sum(rdap_latencies_ms) / len(rdap_latencies_ms)) if rdap_latencies_ms else 0
+        )
         if nppes_eligible:
             if cms_lookup_errors > 0 and not parsed_npi_records:
                 planner_service.record_source_observation(
                     db_session,
                     source_name="CMS NPI Registry",
                     verified_useful=False,
+                    latency_ms=cms_avg_lat,
                 )
             elif parsed_npi_records:
                 planner_service.record_source_observation(
                     db_session,
                     source_name="CMS NPI Registry",
                     verified_useful=True,
+                    latency_ms=cms_avg_lat,
                 )
             else:
                 intelligence_service.ensure_research_source(
@@ -2250,12 +2498,14 @@ async def discover_all_sources(
                     db_session,
                     source_name="Google Maps Places API",
                     verified_useful=False,
+                    latency_ms=gmaps_avg_lat,
                 )
             elif gmaps_places:
                 planner_service.record_source_observation(
                     db_session,
                     source_name="Google Maps Places API",
                     verified_useful=True,
+                    latency_ms=gmaps_avg_lat,
                 )
             else:
                 intelligence_service.ensure_research_source(
@@ -2268,18 +2518,21 @@ async def discover_all_sources(
                 db_session,
                 source_name="Onsite Website Scraper",
                 verified_useful=any_reachable and sites_checked > 0,
+                latency_ms=onsite_avg_lat,
             )
         if rdap_observations:
             planner_service.record_source_observation(
                 db_session,
                 source_name="RDAP Domain Registry",
                 verified_useful=any(rdap_observations),
+                latency_ms=rdap_avg_lat,
             )
-        for s_name, s_ok in search_observations:
+        for s_name, s_ok, s_lat in search_observations:
             planner_service.record_source_observation(
                 db_session,
                 source_name=s_name,
                 verified_useful=s_ok,
+                latency_ms=s_lat,
             )
 
     if db_session is not None and not is_demo_run and kept_dicts:
@@ -2303,6 +2556,15 @@ async def discover_all_sources(
     final_items = [DiscoveredLeadItem(**d) for d in kept_dicts]
     emails_found = sum(1 for item in final_items if item.email)
     run_warnings = outbound_guard.collect_open_circuit_warnings()
+    if deadline_truncated:
+        run_warnings.append(
+            "Website enrichment reached the run timeout budget; returned partial enriched results."
+        )
+    if sites_failed_count > 0:
+        run_warnings.append(
+            f"{sites_failed_count} clinic website(s) timed out, blocked, or were unreachable."
+        )
+    planner_stats["sites_failed"] = sites_failed_count
     if gmaps_filtered_out > 0:
         run_warnings.append(
             f"Filtered {gmaps_filtered_out} out-of-region Google Maps result(s) "

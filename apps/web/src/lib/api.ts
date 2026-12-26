@@ -57,6 +57,12 @@ export interface Practice {
   address_provider_density?: number;
   shared_director_count?: number;
   website_footprint?: "none" | "minimal_booking" | "full_site";
+  website_match_score?: number | null;
+  website_match_status?: string | null;
+  website_match_reasons?: string[];
+  crm_notes?: string | null;
+  crm_tags?: string[];
+  follow_up_date?: string | null;
   site_status?: string;
   page_title?: string | null;
   booking_cta_found?: boolean;
@@ -1079,10 +1085,13 @@ export interface DiscoveryProgressEvent {
   maps_found?: number;
   nppes_found?: number;
   raw_total?: number;
+  phase?: string;
   sites_checked?: number;
   sites_total?: number;
+  sites_failed?: number;
   emails_found?: number;
   socials_found?: number;
+  partial_leads?: any[];
   verified?: number;
   total?: number;
   discrepancies?: number;
@@ -1131,6 +1140,11 @@ function mapDiscoveredItem(item: any): Practice {
     npi_status: item.npi_status ?? null,
     website_url: item.website_url ?? null,
     website_footprint: item.website_footprint ?? (item.website_url ? "full_site" : "none"),
+    website_match_score: item.website_match_score ?? null,
+    website_match_status: item.website_match_status ?? null,
+    website_match_reasons: Array.isArray(item.website_match_reasons)
+      ? item.website_match_reasons
+      : [],
     site_status: item.site_status ?? (item.website_url ? "unchecked" : "no_site"),
     page_title: item.page_title ?? null,
     booking_cta_found: Boolean(item.booking_cta_found),
@@ -1485,18 +1499,118 @@ export async function upsertSavedLeads(items: Practice[], replace = false): Prom
   }
 }
 
+export interface DuplicatePairPreview {
+  pair_id: string;
+  primary: Practice;
+  duplicate: Practice;
+  matched_signals: string[];
+}
+
+export async function previewDuplicateLeads(practices: Practice[]): Promise<{
+  total_checked: number;
+  duplicate_count: number;
+  pairs: DuplicatePairPreview[];
+}> {
+  const res = await apiFetch("/research/deduplicate/preview", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      items: practices.map((p) => ({
+        ...p,
+        facility_name: p.facility_name || p.name,
+        phone: p.primary_phone,
+        email: p.primary_email,
+      })),
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, "Duplicate preview failed"));
+  }
+  const data = await res.json();
+  const normalize = (row: any): Practice => ({
+    ...row,
+    name: row.name || row.facility_name,
+    primary_phone: row.primary_phone ?? row.phone ?? null,
+    primary_email: row.primary_email ?? row.email ?? null,
+  });
+  return {
+    total_checked: data.total_checked ?? practices.length,
+    duplicate_count: data.duplicate_count ?? 0,
+    pairs: (data.pairs || []).map((pair: any) => ({
+      pair_id: pair.pair_id,
+      primary: normalize(pair.primary),
+      duplicate: normalize(pair.duplicate),
+      matched_signals: Array.isArray(pair.matched_signals) ? pair.matched_signals : [],
+    })),
+  };
+}
+
+export async function updateSavedLeadCrm(
+  leadId: string,
+  patch: {
+    outreach_status?: Practice["outreach_status"];
+    crm_notes?: string;
+    crm_tags?: string[];
+    follow_up_date?: string;
+  }
+): Promise<{
+  id: string;
+  outreach_status: Practice["outreach_status"];
+  crm_notes?: string | null;
+  crm_tags: string[];
+  follow_up_date?: string | null;
+}> {
+  const res = await apiFetch(`/research/saved-leads/${encodeURIComponent(leadId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, "Failed to update lead CRM fields"));
+  }
+  return res.json();
+}
+
+export async function enrichSavedLead(leadId: string): Promise<Practice> {
+  const res = await apiFetch(`/research/saved-leads/${encodeURIComponent(leadId)}/enrich`, {
+    method: "POST",
+  });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, "Lead enrichment failed"));
+  }
+  const row = await res.json();
+  return {
+    ...row,
+    name: row.name || row.facility_name,
+    primary_phone: row.primary_phone ?? row.phone ?? null,
+    primary_email: row.primary_email ?? row.email ?? null,
+  };
+}
+
+export async function exportLeadsToWebhook(
+  webhookUrl: string,
+  leads: Practice[]
+): Promise<{ ok: boolean; status_code?: number | null; sent_count: number; message: string }> {
+  const res = await apiFetch("/research/webhook-export", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ webhook_url: webhookUrl, leads }),
+  });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, "Webhook export failed"));
+  }
+  return res.json();
+}
+
+export function mapPartialLeadPreview(item: any): Practice {
+  return mapDiscoveredItem(item);
+}
+
 export async function updateSavedLeadStatus(
   leadId: string,
   outreach_status: Practice["outreach_status"]
 ): Promise<void> {
-  const res = await apiFetch(`/research/saved-leads/${encodeURIComponent(leadId)}`, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ outreach_status: outreach_status || "new" }),
-  });
-  if (!res.ok) {
-    throw new Error(await extractApiError(res, "Failed to update lead status"));
-  }
+  await updateSavedLeadCrm(leadId, { outreach_status: outreach_status || "new" });
 }
 
 export async function clearSavedLeadsApi(): Promise<void> {
@@ -1848,6 +1962,7 @@ export interface BackgroundDiscoveryRun {
     nppes_found?: number;
     sites_checked?: number;
     sites_total?: number;
+    sites_failed?: number;
     emails_found?: number;
     socials_found?: number;
     duplicates_removed?: number;

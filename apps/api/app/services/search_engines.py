@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, quote_plus, unquote, urlsplit
 
 import httpx
 
-from app.services import local_cache, outbound_guard
+from app.services import domain_matcher, local_cache, outbound_guard
 
 logger = logging.getLogger(__name__)
 
@@ -148,17 +148,22 @@ def _is_relevant_first_party_url(candidate_url: str, facility_name: str) -> bool
     host = _root_host(candidate_url)
     if not host or "." not in host:
         return False
+    blocked, _ = domain_matcher.is_blocklisted_domain(host)
+    if blocked:
+        return False
     if any(host == agg or host.endswith(f".{agg}") for agg in _AGGREGATOR_HOSTS):
         return False
 
-    name_tokens = _facility_core_tokens(facility_name)
+    name_tokens = domain_matcher.core_name_tokens(facility_name)
     if not name_tokens:
-        return True
+        return False
     compact_host = re.sub(r"[^a-z0-9]", "", host)
-    return any(
-        tok in compact_host or (len(tok) >= 5 and tok[:4] in compact_host)
-        for tok in name_tokens[:4]
-    )
+    exact_hits = [tok for tok in name_tokens[:4] if len(tok) >= 4 and tok in compact_host]
+    if len(exact_hits) >= 2:
+        return True
+    if len(exact_hits) == 1 and (len(name_tokens) == 1 or len(exact_hits[0]) >= 6):
+        return True
+    return False
 
 
 def extract_candidate_website_from_html(html: str, facility_name: str) -> str | None:
@@ -311,8 +316,8 @@ async def find_official_website(
     resolved: str | None = None
     any_http_ok = False
     try:
-        eff_timeout = max(timeout, 0.5)
-        client_timeout = httpx.Timeout(eff_timeout, connect=min(eff_timeout, 4.5))
+        eff_timeout = max(min(timeout, 8.0), 0.5)
+        client_timeout = httpx.Timeout(eff_timeout, connect=min(eff_timeout, 4.0))
         async with httpx.AsyncClient(timeout=client_timeout, follow_redirects=True) as client:
             for search_url in (bing_url, ddg_url):
                 try:
@@ -379,8 +384,8 @@ async def verify_public_profiles(
     combined = PublicProfileMatches()
     any_http_ok = False
     try:
-        eff_timeout = max(timeout, 0.5)
-        client_timeout = httpx.Timeout(eff_timeout, connect=min(eff_timeout, 4.5))
+        eff_timeout = max(min(timeout, 8.0), 0.5)
+        client_timeout = httpx.Timeout(eff_timeout, connect=min(eff_timeout, 4.0))
         async with httpx.AsyncClient(timeout=client_timeout, follow_redirects=True) as client:
             for engine_label, search_url in (("Bing", bing_url), ("DuckDuckGo", ddg_url)):
                 try:

@@ -110,9 +110,11 @@ def test_cors_origins_accepts_json_wildcard_and_empty_env(
     assert Settings(_env_file=None).cors_origins == ["http://localhost:3000"]
 
 
-def test_fullstack_production_requires_explicit_jwt_secret() -> None:
+def test_fullstack_production_requires_explicit_jwt_secret(monkeypatch) -> None:
+    monkeypatch.delenv("JWT_SECRET", raising=False)
     with pytest.raises(ValidationError, match="JWT_SECRET is required"):
         Settings(
+            _env_file=None,
             app_environment="production",
             standalone_mode=False,
             database_url="postgresql+psycopg://healthcare_runtime:test@localhost:5432/leads",

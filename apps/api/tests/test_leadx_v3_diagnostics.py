@@ -35,6 +35,7 @@ from app.services import (
     adaptive_planner,
     ai_reasoning,
     browser_inspector,
+    domain_matcher,
     entity_resolution,
     exports,
     google_maps,
@@ -2028,3 +2029,157 @@ def test_scoring_calibration_minimum_uses_deduplicated_feedback(practice_engine)
         )
         assert calibrated.id == current.id
         assert calibrated.evaluation_metrics == {}
+
+
+def test_audit_upgrade_domain_blocklist_and_weighted_scoring() -> None:
+    """Block .gov/.edu/.ac.in, example.*, portals, airlines; score legit clinic >= 50."""
+    for bad in (
+        "https://ana.co.jp/en/jp/",
+        "https://jeeadv.ac.in/",
+        "https://www.fremont.gov/services",
+        "https://example.org/clinic",
+        "https://orthoinfo.aaos.org/en/",
+        "https://orthoinfo.org/topic",
+        "https://www.webmd.com/heart",
+        "https://www.healthline.com/health/cardiology",
+    ):
+        blocked, _ = domain_matcher.is_blocklisted_domain(bad)
+        assert blocked is True, f"Expected blocked: {bad}"
+        sc = domain_matcher.score_website_match(
+            bad, facility_name="Heart Center", phone="312-555-0199", city="Chicago"
+        )
+        assert sc.score == -100
+        assert sc.status == "blocked"
+        assert sc.allow_attach is False
+
+    assert domain_matcher.is_blocklisted_email("info@fremont.gov") is True
+    assert domain_matcher.is_blocklisted_email("test@example.org") is True
+    assert domain_matcher.is_blocklisted_email("care@midwestheartclinic.com") is False
+
+    good = domain_matcher.score_website_match(
+        "https://midwestheartclinic.com",
+        facility_name="Midwest Heart Clinic",
+        phone="(312) 555-0199",
+        city="Chicago",
+        postal_code="60611",
+        page_title="Midwest Heart Clinic - Cardiology Chicago",
+        text_sample="Call our clinic at 312-555-0199 in Chicago, IL 60611 for appointments.",
+        onsite_phones=["312-555-0199"],
+    )
+    assert good.status == "verified_match"
+    assert good.allow_attach is True
+    assert good.score >= 85
+
+    low_conf = domain_matcher.score_website_match(
+        "https://heartinfo-blog.net",
+        facility_name="Midwest Heart Clinic",
+        phone="(312) 555-0199",
+        city="Chicago",
+        page_title="Heart wellness articles",
+        text_sample="General cardiology reading.",
+    )
+    assert low_conf.allow_attach is False
+
+    # Search engine URL relevance must reject blocklisted hosts and loose 4-char prefix hits
+    assert (
+        search_engines._is_relevant_first_party_url("https://ana.co.jp", "Anand Heart Clinic")
+        is False
+    )
+    assert (
+        search_engines._is_relevant_first_party_url("https://jeeadv.ac.in", "Advanced Ortho")
+        is False
+    )
+    assert (
+        search_engines._is_relevant_first_party_url(
+            "https://midwestheart.com", "Midwest Heart Clinic"
+        )
+        is True
+    )
+
+
+def test_audit_upgrade_openapi_dedupe_preview_crm_patch_and_webhook_ssrf(
+    tmp_path, practice_engine
+) -> None:
+    """Verify /api/v1/openapi.json, duplicate preview, CRM fields, and SSRF webhook block."""
+    _app, client, settings, _ = _make_dev_app_and_client(tmp_path, practice_engine)
+    with client:
+        spec_r = client.get("/api/v1/openapi.json")
+        assert spec_r.status_code == 200
+        spec = spec_r.json()
+        assert "/api/v1/research/discover" in spec.get("paths", {})
+        assert "/api/v1/research/webhook-export" in spec.get("paths", {})
+
+        # Save one lead and patch CRM metadata without clobbering status
+        save_r = client.put(
+            "/api/v1/research/saved-leads",
+            json={
+                "items": [
+                    {
+                        "id": "crm_lead_1",
+                        "name": "Lakeview Cardio",
+                        "facility_name": "Lakeview Cardio",
+                        "primary_phone": "312-555-0100",
+                        "address": "100 Main St, Chicago, IL 60611",
+                        "outreach_status": "contacted",
+                    }
+                ]
+            },
+        )
+        assert save_r.status_code == 200
+        patch_r = client.patch(
+            "/api/v1/research/saved-leads/crm_lead_1",
+            json={
+                "crm_notes": "Ask for Dr. Patel after 2pm",
+                "crm_tags": ["Warm"],
+                "follow_up_date": "2026-12-30",
+            },
+        )
+        assert patch_r.status_code == 200
+        body = patch_r.json()
+        assert body["outreach_status"] == "contacted"
+        assert body["crm_tags"] == ["Warm"]
+        assert body["follow_up_date"] == "2026-12-30"
+
+        # Duplicate preview returns pairs without deleting items
+        prev_r = client.post(
+            "/api/v1/research/deduplicate/preview",
+            json={
+                "items": [
+                    {
+                        "id": "dup_a",
+                        "facility_name": "Lakeview Cardiology",
+                        "phone": "312-555-0100",
+                        "address": "100 Main St, Chicago, IL 60611",
+                        "city": "Chicago",
+                        "state": "IL",
+                    },
+                    {
+                        "id": "dup_b",
+                        "facility_name": "Lakeview Cardiology",
+                        "phone": "312-555-0100",
+                        "address": "100 Main St, Chicago, IL 60611",
+                        "city": "Chicago",
+                        "state": "IL",
+                        "npi": "1234567890",
+                    },
+                ]
+            },
+        )
+        assert prev_r.status_code == 200
+        assert prev_r.json()["duplicate_count"] == 1
+
+        # Webhook SSRF guard must reject private/internal/HTTP destinations
+        ssrf_r = client.post(
+            "/api/v1/research/webhook-export",
+            json={"webhook_url": "http://127.0.0.1:8000/secret", "leads": [{"id": "x"}]},
+        )
+        assert ssrf_r.status_code == 422
+
+        ssrf_meta = client.post(
+            "/api/v1/research/webhook-export",
+            json={
+                "webhook_url": "https://169.254.169.254/latest/meta-data/",
+                "leads": [{"id": "x"}],
+            },
+        )
+        assert ssrf_meta.status_code == 422

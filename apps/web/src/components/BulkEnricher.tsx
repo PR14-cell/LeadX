@@ -198,6 +198,13 @@ export const BulkEnricher: React.FC<BulkEnricherProps> = ({
         </div>
       </div>
 
+      <div className="rounded-md border border-zinc-200 bg-zinc-50 px-3.5 py-2 text-[11px] text-zinc-600">
+        <strong className="text-zinc-800">Recommended batch sizes &amp; rate limits:</strong>{" "}
+        Submit <strong>10–50 NPIs</strong> per lookup (max <strong>100 CSV rows</strong> per run).
+        Outbound CMS NPPES and website requests are automatically paced (~2 req/s per API host, 1
+        concurrent per domain) with exponential backoff on HTTP 429/503.
+      </div>
+
       {mode === "npi" ? (
         <div className="rounded-lg border border-zinc-200 bg-white p-5 space-y-3">
           <div className="flex items-center justify-between text-xs">

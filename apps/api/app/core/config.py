@@ -183,6 +183,8 @@ class Settings(BaseSettings):
         if not isinstance(data, dict):
             return data
         updated = dict(data)
+        if "app_environment" in updated and updated["app_environment"] is not None:
+            updated["APP_ENV"] = updated["app_environment"]
         if "standalone_mode" in updated and updated["standalone_mode"] is not None:
             raw_flag = updated["standalone_mode"]
             updated["STANDALONE_MODE"] = raw_flag
@@ -242,7 +244,11 @@ class Settings(BaseSettings):
     def validate_database_role_separation(self) -> "Settings":
         if self.app_environment == "production" and "*" in self.cors_origins:
             raise ValueError("Wildcard '*' in CORS_ORIGINS is disallowed in production")
-        if self.app_environment == "production" and not self.standalone_mode and self.jwt_secret is None:
+        if (
+            self.app_environment == "production"
+            and not self.standalone_mode
+            and self.jwt_secret is None
+        ):
             raise ValueError("JWT_SECRET is required in production when STANDALONE_MODE is false")
         parsed = make_url(self.database_url.get_secret_value())
         if self.standalone_mode:

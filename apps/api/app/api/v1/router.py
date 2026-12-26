@@ -1,4 +1,4 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 
 from app.api.v1.auth import router as auth_router
 from app.api.v1.employees import router as employees_router
@@ -17,7 +17,17 @@ router = APIRouter()
 
 @router.get("/", response_model=APIInfo, tags=["API"])
 def api_root() -> APIInfo:
-    return APIInfo(name="Healthcare Lead Intelligence API", version="v1", status="ok")
+    return APIInfo(name="LeadX Clinical Intelligence API", version="v1", status="ok")
+
+
+@router.get(
+    "/openapi.json",
+    include_in_schema=False,
+    tags=["API"],
+)
+def get_public_openapi_spec(request: Request) -> dict:
+    """Expose OpenAPI 3.x specification for n8n, Postman, and external tooling import."""
+    return request.app.openapi()
 
 
 router.include_router(health_router, prefix="/health", tags=["Health"])

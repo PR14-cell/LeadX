@@ -616,6 +616,7 @@ async def _execute_background_run(
                     and (item.identity_confidence or 0.0) >= 50.0
                 )
                 merged_final_cursor = dict(run.cursor_state or {})
+                merged_final_cursor.pop("partial_leads", None)
                 merged_final_cursor.update(
                     {
                         "stage": "completed",

@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import uuid
 from datetime import UTC, datetime
 from typing import Annotated, Any
@@ -35,11 +36,13 @@ from app.schemas.research import (
     CRMSyncRequest,
     CRMSyncResponse,
     CsvEnrichRequest,
+    DeduplicatePreviewResponse,
     DeduplicateRequest,
     DeduplicateResponse,
     DeepInspectRequest,
     DeepInspectResponse,
     DiscoveryRunRead,
+    DuplicatePairPreview,
     HostHealthItem,
     IntegrationsStatusResponse,
     KeySlotStatus,
@@ -67,6 +70,8 @@ from app.schemas.research import (
     VersionRollbackRequest,
     WarmCacheRequest,
     WarmCacheResponse,
+    WebhookExportRequest,
+    WebhookExportResponse,
     WebsiteIntelligenceRead,
     WebsiteResearchRequest,
 )
@@ -82,12 +87,20 @@ from app.services import (
 from app.services import ai_reasoning as ai_service
 from app.services import dedupe as dedupe_service
 from app.services import discovery as discovery_service
+from app.services import domain_matcher as domain_matcher_service
 from app.services import google_maps as gmaps_service
+from app.services import lead_qualifier as qualifier_service
 from app.services import lead_scoring as scoring_service
 from app.services import npi as npi_service
+from app.services import onsite_scraper as onsite_service
+from app.services import search_engines as search_service
 from app.services import web_research as web_service
 from app.services.lead_scoring import PracticeNotFoundError as ScoringPracticeNotFoundError
-from app.services.outbound import OutboundPolicyError, validate_outbound_url_syntax
+from app.services.outbound import (
+    OutboundPolicyError,
+    validate_https_destination,
+    validate_outbound_url_syntax,
+)
 from app.services.web_research import PracticeNotFoundError as WebPracticeNotFoundError
 from app.services.web_research import WebResearchError
 
@@ -315,6 +328,96 @@ def deduplicate_leads(
         duplicates_removed=removed,
         matched_rules=rules,
         items=kept,
+    )
+
+
+@router.post(
+    "/deduplicate/preview",
+    response_model=DeduplicatePreviewResponse,
+    summary="Preview candidate duplicate pairs for side-by-side manual merge resolution",
+)
+def preview_duplicate_leads(
+    payload: DeduplicateRequest,
+    current_user: Annotated[User, Depends(require_permissions("practices:read"))],
+) -> DeduplicatePreviewResponse:
+    _, _, _, pairs, _ = dedupe_service.deduplicate_records_with_resolution(payload.items)
+    previews: list[DuplicatePairPreview] = []
+    for idx, (primary, duplicate, sigs) in enumerate(pairs):
+        previews.append(
+            DuplicatePairPreview(
+                pair_id=f"dup_{idx}_{str(primary.get('id') or '')[:8]}",
+                primary=primary,
+                duplicate=duplicate,
+                matched_signals=list(sigs),
+            )
+        )
+    return DeduplicatePreviewResponse(
+        total_checked=len(payload.items),
+        duplicate_count=len(previews),
+        pairs=previews,
+    )
+
+
+@router.post(
+    "/webhook-export",
+    response_model=WebhookExportResponse,
+    dependencies=[Depends(rate_limit_expensive)],
+    summary="Send selected or verified leads JSON to an external HTTPS webhook (e.g. n8n, CRM)",
+)
+async def export_leads_to_webhook(
+    payload: WebhookExportRequest,
+    current_user: Annotated[User, Depends(require_permissions("leads:write"))],
+) -> WebhookExportResponse:
+    import httpx
+
+    clean_url = payload.webhook_url.strip()
+    try:
+        validate_outbound_url_syntax(clean_url, allow_http=False)
+        await asyncio.to_thread(validate_https_destination, clean_url)
+    except OutboundPolicyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Webhook URL rejected: {exc}",
+        ) from exc
+
+    body = {
+        "source": "leadx",
+        "exported_at": datetime.now(UTC).isoformat(),
+        "count": len(payload.leads),
+        "leads": payload.leads,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+            resp = await client.post(
+                clean_url,
+                json=body,
+                headers={"Content-Type": "application/json", "User-Agent": "LeadX-Webhook/1.0"},
+            )
+    except httpx.TimeoutException:
+        return WebhookExportResponse(
+            ok=False,
+            status_code=None,
+            sent_count=0,
+            message="Webhook timed out after 10 seconds.",
+        )
+    except Exception as exc:
+        return WebhookExportResponse(
+            ok=False,
+            status_code=None,
+            sent_count=0,
+            message=f"Webhook request failed ({type(exc).__name__}).",
+        )
+
+    ok = 200 <= resp.status_code < 300
+    return WebhookExportResponse(
+        ok=ok,
+        status_code=resp.status_code,
+        sent_count=len(payload.leads) if ok else 0,
+        message=(
+            f"Sent {len(payload.leads)} lead(s) (HTTP {resp.status_code})."
+            if ok
+            else f"Webhook returned HTTP {resp.status_code}."
+        ),
     )
 
 
@@ -858,7 +961,7 @@ def put_saved_leads(
 
 @router.patch(
     "/saved-leads/{lead_id}",
-    summary="Update outreach status on one saved lead",
+    summary="Update outreach status and lightweight CRM notes/tags/follow-up on one saved lead",
 )
 def patch_saved_lead_status(
     lead_id: str,
@@ -866,15 +969,217 @@ def patch_saved_lead_status(
     settings: Annotated[Settings, Depends(get_settings)],
     current_user: Annotated[User, Depends(require_permissions("leads:write"))],
 ) -> dict[str, Any]:
-    ok = local_cache.update_saved_lead_status(
-        settings.discovery_cache_path, lead_id, payload.outreach_status
+    updated = local_cache.update_saved_lead_crm(
+        settings.discovery_cache_path,
+        lead_id,
+        outreach_status=payload.outreach_status,
+        crm_notes=payload.crm_notes,
+        crm_tags=payload.crm_tags,
+        follow_up_date=payload.follow_up_date,
     )
-    if not ok:
+    if updated is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Saved lead '{lead_id}' not found.",
         )
-    return {"id": lead_id, "outreach_status": payload.outreach_status}
+    return {
+        "id": lead_id,
+        "outreach_status": updated.get("outreach_status", "new"),
+        "crm_notes": updated.get("crm_notes"),
+        "crm_tags": updated.get("crm_tags", []),
+        "follow_up_date": updated.get("follow_up_date"),
+    }
+
+
+@router.post(
+    "/saved-leads/{lead_id}/enrich",
+    dependencies=[Depends(rate_limit_expensive)],
+    summary="One-click re-check of email/MX, phone type, LinkedIn/socials & office size on a lead",
+)
+async def enrich_single_saved_lead(
+    lead_id: str,
+    settings: Annotated[Settings, Depends(get_settings)],
+    current_user: Annotated[User, Depends(require_permissions("research:execute"))],
+) -> dict[str, Any]:
+    lead = local_cache.get_saved_lead(settings.discovery_cache_path, lead_id)
+    if not lead:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Saved lead '{lead_id}' not found.",
+        )
+
+    discovery_service._apply_outbound_policy(settings)
+    facility_name = str(lead.get("facility_name") or lead.get("name") or "").strip()
+    city = lead.get("city")
+    state = lead.get("state")
+    country = str(lead.get("country") or "US")
+    phone = lead.get("primary_phone") or lead.get("phone")
+    postal_code = lead.get("postal_code")
+    candidate_url = lead.get("website_url")
+
+    # Drop blocklisted candidate URL immediately before re-checking
+    if candidate_url:
+        blocked, _ = domain_matcher_service.is_blocklisted_domain(candidate_url)
+        if blocked:
+            candidate_url = None
+
+    if not candidate_url and facility_name:
+        try:
+            candidate_url = await asyncio.wait_for(
+                search_service.find_official_website(
+                    facility_name=facility_name,
+                    city=city,
+                    state=state,
+                    country=country,
+                    cache_db_path=settings.discovery_cache_path,
+                    timeout=6.0,
+                ),
+                timeout=8.5,
+            )
+        except (TimeoutError, Exception):
+            candidate_url = None
+
+    onsite: onsite_service.OnsiteIntelligence | None = None
+    if candidate_url:
+        try:
+            onsite = await asyncio.wait_for(
+                onsite_service.scrape_onsite_website(
+                    candidate_url,
+                    timeout=6.0,
+                    cache_db_path=settings.discovery_cache_path,
+                    force_refresh=True,
+                    ttl_hours=settings.discovery_cache_ttl_hours,
+                ),
+                timeout=9.0,
+            )
+        except (TimeoutError, Exception):
+            onsite = onsite_service.OnsiteIntelligence(
+                website_url=candidate_url, reachable=False, site_status="timeout"
+            )
+
+    prof = search_service.PublicProfileMatches()
+    if facility_name:
+        try:
+            prof = await asyncio.wait_for(
+                search_service.verify_public_profiles(
+                    facility_name=facility_name,
+                    city=city,
+                    state=state,
+                    country=country,
+                    cache_db_path=settings.discovery_cache_path,
+                    timeout=6.0,
+                ),
+                timeout=8.5,
+            )
+        except (TimeoutError, Exception):
+            pass
+
+    match = domain_matcher_service.score_website_match(
+        candidate_url,
+        facility_name=facility_name,
+        phone=phone,
+        city=city,
+        postal_code=postal_code,
+        page_title=onsite.page_title if onsite else None,
+        text_sample=onsite.text_sample if onsite else None,
+        onsite_phones=onsite.phones if onsite else None,
+        from_google_maps=bool(
+            lead.get("google_maps_url") and candidate_url == lead.get("website_url")
+        ),
+    )
+
+    updated = dict(lead)
+    updated["website_match_score"] = match.score if candidate_url else None
+    updated["website_match_status"] = match.status if candidate_url else "none"
+    updated["website_match_reasons"] = match.reasons
+
+    if match.status in {"blocked", "rejected"}:
+        updated["website_url"] = None
+        updated["site_status"] = "blocked" if match.status == "blocked" else "no_site"
+        updated["primary_email"] = None
+        updated["email"] = None
+        updated["emails"] = []
+        updated["email_mx_valid"] = None
+    elif candidate_url:
+        updated["website_url"] = candidate_url
+        if onsite:
+            updated["site_status"] = onsite.site_status
+            updated["page_title"] = onsite.page_title or updated.get("page_title")
+            updated["booking_cta_found"] = onsite.booking_cta_found or bool(
+                updated.get("booking_cta_found")
+            )
+            if match.allow_attach and onsite.email:
+                updated["primary_email"] = onsite.email
+                updated["email"] = onsite.email
+                updated["emails"] = onsite.emails
+                updated["email_mx_valid"] = onsite.email_mx_valid
+            elif match.allow_attach and updated.get("primary_email"):
+                updated["email_mx_valid"] = await onsite_service.check_email_mx_valid(
+                    str(updated["primary_email"]),
+                    cache_db_path=settings.discovery_cache_path,
+                    timeout=3.5,
+                )
+            if onsite.estimated_providers_onsite > 0:
+                updated["users_count"] = max(
+                    int(updated.get("users_count") or 1), onsite.estimated_providers_onsite
+                )
+                updated["provider_count"] = updated["users_count"]
+
+    socials = dict(updated.get("social_profiles") or {})
+    if match.allow_attach and onsite:
+        if onsite.linkedin_url:
+            socials["linkedin"] = onsite.linkedin_url
+        if onsite.facebook_url:
+            socials["facebook"] = onsite.facebook_url
+        if onsite.instagram_url:
+            socials["instagram"] = onsite.instagram_url
+    if prof.linkedin_url and not socials.get("linkedin"):
+        socials["linkedin"] = prof.linkedin_url
+    if prof.facebook_url and not socials.get("facebook"):
+        socials["facebook"] = prof.facebook_url
+    if prof.instagram_url and not socials.get("instagram"):
+        socials["instagram"] = prof.instagram_url
+    updated["social_profiles"] = socials
+
+    dirs = dict(updated.get("clinical_directories") or {})
+    if prof.doximity_url and not dirs.get("doximity_url"):
+        dirs["doximity_url"] = prof.doximity_url
+    if prof.healthgrades_url and not dirs.get("healthgrades_url"):
+        dirs["healthgrades_url"] = prof.healthgrades_url
+    if prof.yelp_url and not dirs.get("yelp_url"):
+        dirs["yelp_url"] = prof.yelp_url
+    if dirs:
+        updated["clinical_directories"] = dirs
+
+    # Re-classify phone line using refreshed onsite text & match corroboration
+    if phone:
+        ph10 = re.sub(r"\D", "", str(phone))[-10:]
+        onsite_ph_match = bool(
+            match.allow_attach
+            and onsite
+            and len(ph10) >= 7
+            and any(ph10 in re.sub(r"\D", "", op) for op in onsite.phones)
+        )
+        pcls = qualifier_service.classify_phone_intelligence(
+            str(phone),
+            website_text=(onsite.text_sample if (onsite and match.allow_attach) else ""),
+            users_count=int(updated.get("users_count") or 1),
+            address_provider_density=int(updated.get("address_provider_density") or 1),
+            onsite_phone_matched=onsite_ph_match,
+            sources_corroborated=(
+                (1 if updated.get("google_maps_url") else 0)
+                + (1 if updated.get("npi") and updated.get("npi") != "Unmatched" else 0)
+                + (1 if onsite_ph_match else 0)
+            ),
+            is_chain=bool(updated.get("chain_matched")),
+        )
+        updated["phone_type"] = pcls.phone_type
+        updated["phone_confidence"] = pcls.confidence
+        updated["phone_type_note"] = pcls.note
+
+    updated["updated_at"] = datetime.now(UTC).isoformat()
+    local_cache.upsert_saved_leads(settings.discovery_cache_path, [updated])
+    return updated
 
 
 @router.delete(

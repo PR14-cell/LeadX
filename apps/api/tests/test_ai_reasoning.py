@@ -141,7 +141,7 @@ def test_google_maps_cross_reference_discovery_and_integrations_status(
                 state="IL",
                 postal_code="60611",
                 phone="(312) 555-0199",
-                website_url="https://midwestheart.example.org",
+                website_url="https://midwestheart.org",
                 rating=4.9,
                 reviews_count=187,
                 business_status="OPERATIONAL",

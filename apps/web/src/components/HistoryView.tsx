@@ -1,7 +1,7 @@
 "use client";
 
-import React from "react";
-import { RefreshCw, Trash2, ArrowRight } from "lucide-react";
+import React, { useMemo, useState } from "react";
+import { RefreshCw, Trash2, ArrowRight, Search, Info } from "lucide-react";
 import { SearchHistoryItem } from "../lib/api";
 
 interface HistoryViewProps {
@@ -15,6 +15,16 @@ interface HistoryViewProps {
   onWarmCache?: () => void;
 }
 
+const PAGE_SIZE = 10;
+
+function formatCategories(raw: string): string {
+  return raw
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .join(", ");
+}
+
 export const HistoryView: React.FC<HistoryViewProps> = ({
   items,
   warmingCache = false,
@@ -25,9 +35,41 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   onRefreshList,
   onWarmCache,
 }) => {
+  const [searchTerm, setSearchTerm] = useState("");
+  const [sourceFilter, setSourceFilter] = useState<"all" | "cached" | "fresh" | "revalidated">(
+    "all"
+  );
+  const [page, setPage] = useState(1);
+
+  const filtered = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    return items.filter((item) => {
+      if (sourceFilter === "cached" && (!item.from_cache || item.revalidated)) return false;
+      if (sourceFilter === "revalidated" && !item.revalidated) return false;
+      if (sourceFilter === "fresh" && (item.from_cache || item.revalidated)) return false;
+      if (!q) return true;
+      const haystack = [
+        item.query_summary,
+        item.category,
+        item.city,
+        item.state,
+        item.country,
+        item.postal_code,
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [items, searchTerm, sourceFilter]);
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const pageItems = filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
+
   return (
     <div className="space-y-4 max-w-5xl">
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-zinc-900">Search history</h1>
           <p className="text-xs text-zinc-500 mt-0.5">
@@ -35,16 +77,19 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
           </p>
         </div>
 
-        <div className="flex items-center space-x-2">
+        <div className="flex flex-wrap items-center gap-2">
           {onWarmCache && items.length > 0 && (
             <button
               onClick={onWarmCache}
               disabled={warmingCache}
-              title="Slowly refresh the 3 most recent queries sequentially with extra delay to avoid rate limits"
+              title="Slowly re-scrapes your 3 most recent unique queries sequentially (1+ second pacing between requests) to refresh the cache without triggering API or website rate limits."
               className="inline-flex items-center space-x-1.5 rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
             >
-              <RefreshCw className={`h-3.5 w-3.5 text-zinc-500 ${warmingCache ? "animate-spin" : ""}`} />
+              <RefreshCw
+                className={`h-3.5 w-3.5 text-zinc-500 ${warmingCache ? "animate-spin" : ""}`}
+              />
               <span>{warmingCache ? "Warming cache..." : "Warm cache (slow)"}</span>
+              <Info className="h-3 w-3 text-zinc-400" />
             </button>
           )}
           <button
@@ -52,10 +97,46 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
             disabled={refreshing}
             className="inline-flex items-center space-x-1.5 rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
           >
-            <RefreshCw className={`h-3.5 w-3.5 text-zinc-500 ${refreshing ? "animate-spin" : ""}`} />
+            <RefreshCw
+              className={`h-3.5 w-3.5 text-zinc-500 ${refreshing ? "animate-spin" : ""}`}
+            />
             <span>{refreshing ? "Refreshing..." : "Refresh"}</span>
           </button>
         </div>
+      </div>
+
+      {/* Filter & Search Bar */}
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="relative min-w-[220px] flex-1">
+          <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-zinc-400" />
+          <input
+            type="text"
+            value={searchTerm}
+            onChange={(e) => {
+              setSearchTerm(e.target.value);
+              setPage(1);
+            }}
+            placeholder="Search history by specialty, city, state, or ZIP..."
+            className="w-full rounded-md border border-zinc-200 bg-white py-1.5 pl-8 pr-3 text-xs text-zinc-900 placeholder-zinc-400 focus:border-zinc-900 focus:outline-none"
+          />
+        </div>
+        <select
+          value={sourceFilter}
+          onChange={(e) => {
+            setSourceFilter(e.target.value as any);
+            setPage(1);
+          }}
+          aria-label="Filter history by source"
+          className="rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 focus:border-zinc-900 focus:outline-none"
+        >
+          <option value="all">All runs</option>
+          <option value="cached">Cached</option>
+          <option value="fresh">Fresh</option>
+          <option value="revalidated">Revalidated</option>
+        </select>
+        <span className="text-[11px] text-zinc-500 tabular-nums">
+          {filtered.length} run(s)
+        </span>
       </div>
 
       <div className="overflow-hidden rounded-lg border border-zinc-200 bg-white">
@@ -74,19 +155,23 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-zinc-100">
-              {items.length === 0 ? (
+              {pageItems.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="py-12 text-center text-zinc-400">
-                    No search history yet. Run a search to cache results here.
+                    {items.length === 0
+                      ? "No search history yet. Run a search to cache results here."
+                      : "No history runs match your current filter."}
                   </td>
                 </tr>
               ) : (
-                items.map((item) => (
+                pageItems.map((item) => (
                   <tr key={item.id} className="hover:bg-zinc-50/80">
                     <td className="px-4 py-2.5">
-                      <div className="font-medium text-zinc-900">{item.query_summary}</div>
+                      <div className="font-medium text-zinc-900">
+                        {formatCategories(item.query_summary)}
+                      </div>
                       <div className="text-[11px] text-zinc-400">
-                        {item.category} &middot; {item.office_size}
+                        {formatCategories(item.category)} &middot; {item.office_size}
                       </div>
                     </td>
                     <td className="px-4 py-2.5 text-zinc-600">
@@ -153,6 +238,32 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
             </tbody>
           </table>
         </div>
+
+        {totalPages > 1 && (
+          <div className="flex items-center justify-between border-t border-zinc-200 bg-zinc-50 px-4 py-2 text-xs text-zinc-600">
+            <span className="tabular-nums">
+              Page {safePage} of {totalPages}
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={safePage <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                className="rounded border border-zinc-200 bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-40"
+              >
+                Previous
+              </button>
+              <button
+                type="button"
+                disabled={safePage >= totalPages}
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                className="rounded border border-zinc-200 bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-40"
+              >
+                Next
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

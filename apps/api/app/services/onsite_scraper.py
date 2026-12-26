@@ -10,7 +10,7 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-from app.services import local_cache, outbound_guard
+from app.services import domain_matcher, local_cache, outbound_guard
 from app.services.outbound import OutboundFetchError, SafeOutboundClient
 from app.services.web_research import USER_AGENT, detect_technology_signals
 
@@ -231,7 +231,7 @@ def _extract_emails_from_html(html: str, *, site_url: str | None = None) -> list
             for ext in (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".css", ".js", ".pdf")
         ):
             return
-        if domain_part in _BLOCKED_EMAIL_DOMAINS:
+        if domain_part in _BLOCKED_EMAIL_DOMAINS or domain_matcher.is_blocklisted_email(clean):
             return
         if any(hint in domain_part for hint in _AGENCY_DOMAIN_HINTS):
             return
@@ -862,16 +862,28 @@ async def scrape_onsite_website(
     ttl_hours: int = 168,
 ) -> OnsiteIntelligence:
     """Safely fetch and parse a practice website with domain caching and MX DNS check."""
-    parsed = await asyncio.to_thread(
-        _sync_scrape_site,
-        url,
-        timeout=timeout,
-        cache_db_path=cache_db_path,
-        force_refresh=force_refresh,
-        ttl_hours=ttl_hours,
-    )
+    try:
+        parsed = await asyncio.wait_for(
+            asyncio.to_thread(
+                _sync_scrape_site,
+                url,
+                timeout=min(timeout, 6.0),
+                cache_db_path=cache_db_path,
+                force_refresh=force_refresh,
+                ttl_hours=ttl_hours,
+            ),
+            timeout=max(min(timeout + 3.0, 9.0), 2.0),
+        )
+    except TimeoutError:
+        return OnsiteIntelligence(website_url=url, reachable=False, site_status="timeout")
     if parsed.email and parsed.email_mx_valid is None:
-        mx_valid = await check_email_mx_valid(parsed.email, cache_db_path=cache_db_path)
+        try:
+            mx_valid = await asyncio.wait_for(
+                check_email_mx_valid(parsed.email, cache_db_path=cache_db_path, timeout=3.5),
+                timeout=4.0,
+            )
+        except TimeoutError:
+            mx_valid = None
         parsed.email_mx_valid = mx_valid
         if cache_db_path and mx_valid is not None:
             orig_key = urlsplit(_normalize_https_url(url) or url).hostname or url

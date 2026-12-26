@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import {
   Activity,
   CheckCircle2,
+  Info,
   Play,
   Pause,
   RotateCcw,
@@ -42,6 +43,8 @@ export const IntelligenceDashboard: React.FC<IntelligenceDashboardProps> = ({
   const [telemetry, setTelemetry] = useState<IntelligenceTelemetry | null>(null);
   const [queueItems, setQueueItems] = useState<VerificationQueueItem[]>([]);
   const [queueFilter, setQueueFilter] = useState<string>("pending");
+  const [queuePage, setQueuePage] = useState(1);
+  const QUEUE_PAGE_SIZE = 10;
   const [runs, setRuns] = useState<BackgroundDiscoveryRun[]>([]);
   const [strategies, setStrategies] = useState<StrategyVersion[]>([]);
   const [scoringVersions, setScoringVersions] = useState<ScoringVersion[]>([]);
@@ -164,6 +167,17 @@ export const IntelligenceDashboard: React.FC<IntelligenceDashboardProps> = ({
   };
 
   const pct = (v: number | undefined | null) => `${Math.round((v || 0) * 100)}%`;
+  const formatDuration = (ms: number | undefined | null) => {
+    if (!ms || ms <= 0) return "—";
+    if (ms >= 1000) return `${(ms / 1000).toFixed(1)} s`;
+    return `${Math.round(ms)} ms`;
+  };
+  const queueTotalPages = Math.max(1, Math.ceil(queueItems.length / QUEUE_PAGE_SIZE));
+  const safeQueuePage = Math.min(queuePage, queueTotalPages);
+  const pagedQueueItems = queueItems.slice(
+    (safeQueuePage - 1) * QUEUE_PAGE_SIZE,
+    safeQueuePage * QUEUE_PAGE_SIZE
+  );
 
   return (
     <div className="space-y-6 max-w-6xl">
@@ -172,8 +186,17 @@ export const IntelligenceDashboard: React.FC<IntelligenceDashboardProps> = ({
           <h1 className="text-base font-semibold text-zinc-900">
             Adaptive Intelligence &amp; Verification Telemetry
           </h1>
-          <p className="text-xs text-zinc-500 mt-0.5">
-            Source bandit posteriors, confidence-gated RCM discovery yield, token efficiency, and verification queue.
+          <p className="text-xs text-zinc-500 mt-0.5 inline-flex items-center gap-1 flex-wrap">
+            <span>
+              Source bandit posteriors, confidence-gated RCM discovery yield, token efficiency, and
+              verification queue.
+            </span>
+            <span
+              title="Source bandit posteriors track how reliably each data source (CMS NPPES, Google Maps, clinic sites, search engines) returns verified lead data so LeadX automatically prioritizes the best-performing sources."
+              className="inline-flex cursor-help text-zinc-400 hover:text-zinc-700"
+            >
+              <Info className="h-3.5 w-3.5" />
+            </span>
           </p>
         </div>
         <button
@@ -235,8 +258,14 @@ export const IntelligenceDashboard: React.FC<IntelligenceDashboardProps> = ({
               <div className="mt-1 text-2xl font-semibold text-amber-700 tabular-nums">
                 {telemetry.leads_awaiting_verification}
               </div>
-              <div className="mt-1 text-[11px] text-zinc-500">
-                FP identity rate {pct(telemetry.false_positive_rate)}
+              <div className="mt-1 text-[11px] text-zinc-500 inline-flex items-center gap-1">
+                <span>FP identity rate {pct(telemetry.false_positive_rate)}</span>
+                <span
+                  title="False-positive identity rate: share of operator-reviewed leads marked as the wrong clinic, wrong provider link, or a corporate chain instead of an independent practice."
+                  className="inline-flex cursor-help text-zinc-400 hover:text-zinc-700"
+                >
+                  <Info className="h-3 w-3" />
+                </span>
               </div>
             </div>
           </div>
@@ -266,11 +295,9 @@ export const IntelligenceDashboard: React.FC<IntelligenceDashboardProps> = ({
                   </div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-zinc-500">Avg ms / qualified</div>
+                  <div className="text-[11px] text-zinc-500">Avg time / qualified</div>
                   <div className="font-semibold text-zinc-900 tabular-nums">
-                    {telemetry.average_time_per_qualified_lead_ms > 0
-                      ? `${Math.round(telemetry.average_time_per_qualified_lead_ms)} ms`
-                      : "—"}
+                    {formatDuration(telemetry.average_time_per_qualified_lead_ms)}
                   </div>
                 </div>
               </div>
@@ -300,8 +327,10 @@ export const IntelligenceDashboard: React.FC<IntelligenceDashboardProps> = ({
                 </div>
                 <div>
                   <div className="text-[11px] text-zinc-500">Active models</div>
-                  <div className="font-mono text-[11px] text-zinc-700 truncate">
-                    {telemetry.active_strategy_version} / {telemetry.active_scoring_version}
+                  <div className="font-mono text-[11px] text-zinc-700 break-words leading-snug">
+                    {telemetry.active_strategy_version}
+                    <span className="text-zinc-400"> / </span>
+                    {telemetry.active_scoring_version}
                   </div>
                 </div>
               </div>
@@ -327,7 +356,15 @@ export const IntelligenceDashboard: React.FC<IntelligenceDashboardProps> = ({
                   <tr>
                     <th className="px-4 py-2 font-medium">Source</th>
                     <th className="px-4 py-2 font-medium">Reliability</th>
-                    <th className="px-4 py-2 font-medium">Alpha / Beta</th>
+                    <th className="px-4 py-2 font-medium">
+                      <span
+                        title="Alpha counts verified/useful observations; Beta counts failures or low-yield responses. Reliability = Alpha / (Alpha + Beta)."
+                        className="inline-flex items-center gap-1 cursor-help"
+                      >
+                        <span>Alpha / Beta</span>
+                        <Info className="h-3 w-3 text-zinc-400" />
+                      </span>
+                    </th>
                     <th className="px-4 py-2 font-medium">Avg latency</th>
                     <th className="px-4 py-2 font-medium">Health</th>
                   </tr>
@@ -343,7 +380,7 @@ export const IntelligenceDashboard: React.FC<IntelligenceDashboardProps> = ({
                         {src.alpha_success} / {src.beta_failure}
                       </td>
                       <td className="px-4 py-2 tabular-nums text-zinc-600">
-                        {src.avg_latency_ms > 0 ? `${Math.round(src.avg_latency_ms)} ms` : "—"}
+                        {formatDuration(src.avg_latency_ms)}
                       </td>
                       <td className="px-4 py-2">
                         <span
@@ -461,7 +498,10 @@ export const IntelligenceDashboard: React.FC<IntelligenceDashboardProps> = ({
               <button
                 key={st}
                 type="button"
-                onClick={() => setQueueFilter(st)}
+                onClick={() => {
+                  setQueueFilter(st);
+                  setQueuePage(1);
+                }}
                 className={`rounded px-2 py-1 capitalize border ${
                   queueFilter === st
                     ? "bg-zinc-900 text-white border-zinc-900"
@@ -486,7 +526,7 @@ export const IntelligenceDashboard: React.FC<IntelligenceDashboardProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-zinc-100">
-              {queueItems.map((item) => (
+              {pagedQueueItems.map((item) => (
                 <tr key={item.id} className="hover:bg-zinc-50/70">
                   <td className="px-4 py-2 font-medium text-zinc-900">
                     {item.practice_name || item.subject_id.slice(0, 8)}
@@ -538,6 +578,31 @@ export const IntelligenceDashboard: React.FC<IntelligenceDashboardProps> = ({
             </tbody>
           </table>
         </div>
+        {queueTotalPages > 1 && (
+          <div className="flex items-center justify-between border-t border-zinc-200 bg-zinc-50 px-4 py-2 text-xs text-zinc-600">
+            <span className="tabular-nums">
+              Page {safeQueuePage} of {queueTotalPages} ({queueItems.length} items)
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={safeQueuePage <= 1}
+                onClick={() => setQueuePage((p) => Math.max(1, p - 1))}
+                className="rounded border border-zinc-200 bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-40"
+              >
+                Previous
+              </button>
+              <button
+                type="button"
+                disabled={safeQueuePage >= queueTotalPages}
+                onClick={() => setQueuePage((p) => Math.min(queueTotalPages, p + 1))}
+                className="rounded border border-zinc-200 bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-40"
+              >
+                Next
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Strategy & Scoring Version Control */}

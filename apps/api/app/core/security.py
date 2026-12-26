@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import os
+import secrets
 import threading
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -111,7 +112,9 @@ def get_jwt_secret(settings: Settings) -> str:
     if settings.standalone_mode:
         return _load_or_create_standalone_jwt_secret(settings)
     if settings.app_environment == "production":
-        raise RuntimeError("JWT_SECRET must be configured in production unless standalone mode is enabled.")
+        raise RuntimeError(
+            "JWT_SECRET must be configured in production unless standalone mode is enabled."
+        )
     return "development-secure-jwt-signing-secret-key-32-chars-minimum"
 
 

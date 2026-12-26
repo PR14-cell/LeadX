@@ -28,6 +28,7 @@ import {
   fetchDiscoveryRuns,
   launchBackgroundDiscoveryRun,
   loadHistoryRun,
+  mapPartialLeadPreview,
   streamBackgroundDiscoveryRun,
 } from "../lib/api";
 import { COUNTRIES, getCountryMeta, getRegionsForCountry } from "../lib/regions";
@@ -120,6 +121,7 @@ function setStoredBgRunId(runId: string | null): void {
 function mapRunToCounters(run: BackgroundDiscoveryRun): LiveCounters {
   const c = run.cursor_state || {};
   const rawStage = String(c.stage || run.status || "running");
+  const rawPhase = String((c as Record<string, unknown>).phase || "");
   let stageLabel = "Running background sweep...";
   if (run.status === "queued" || rawStage === "queued") {
     stageLabel = "Queued background job...";
@@ -130,7 +132,15 @@ function mapRunToCounters(run: BackgroundDiscoveryRun): LiveCounters {
   } else if (rawStage === "sources_fetched") {
     stageLabel = "Pulling listings in background";
   } else if (rawStage === "onsite_progress") {
-    stageLabel = "Scraping websites & emails in background";
+    if (rawPhase === "search_websites") {
+      stageLabel = "Finding missing websites in background";
+    } else if (rawPhase === "directories") {
+      stageLabel = "Checking directories & socials in background";
+    } else if (rawPhase === "discovered_sites") {
+      stageLabel = "Scraping discovered websites in background";
+    } else {
+      stageLabel = "Scraping websites & emails in background";
+    }
   } else if (rawStage === "dedupe") {
     stageLabel = "Double-checking duplicates";
   } else if (rawStage === "verify_progress") {
@@ -146,9 +156,27 @@ function mapRunToCounters(run: BackgroundDiscoveryRun): LiveCounters {
     nppesFound: Number(c.nppes_found ?? 0),
     sitesChecked: Number(c.sites_checked ?? 0),
     sitesTotal: Number(c.sites_total ?? 0),
+    sitesFailed: Number(c.sites_failed ?? 0),
     emailsFound: Number(c.emails_found ?? run.result_summary?.emails_found ?? 0),
     socialsFound: Number(c.socials_found ?? 0),
     dupesRemoved: Number(c.duplicates_removed ?? run.duplicates_removed ?? 0),
+    progressPct:
+      run.status === "succeeded"
+        ? 100
+        : rawStage === "finalizing"
+          ? 92
+          : rawStage === "dedupe"
+            ? 84
+            : rawStage === "verify_progress"
+              ? 78
+              : rawStage === "onsite_progress"
+                ? 25 +
+                  Math.round(
+                    (Number(c.sites_checked ?? 0) / Math.max(1, Number(c.sites_total ?? 1))) * 48
+                  )
+                : rawStage === "sources_fetched"
+                  ? 22
+                  : 8,
   };
 }
 
@@ -158,9 +186,11 @@ interface LiveCounters {
   nppesFound: number;
   sitesChecked: number;
   sitesTotal: number;
+  sitesFailed: number;
   emailsFound: number;
   socialsFound: number;
   dupesRemoved: number;
+  progressPct: number;
 }
 
 export const ExtractorForm: React.FC<ExtractorFormProps> = ({
@@ -251,7 +281,10 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
   const batchTargetCount = Math.min(Math.max(batchZipCount, batchCityCount), 6);
 
   const [isExtracting, setIsExtracting] = useState(false);
-  const [backgroundMode, setBackgroundMode] = useState(false);
+  const [backgroundMode, setBackgroundMode] = useState(true);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const extractStartedRef = useRef<number | null>(null);
+  const partialLeadsRef = useRef<Practice[]>([]);
   const [activeBgRun, setActiveBgRun] = useState<BackgroundDiscoveryRun | null>(null);
   const [bgControlBusy, setBgControlBusy] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
@@ -262,11 +295,29 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
     nppesFound: number;
     sitesChecked: number;
     sitesTotal: number;
+    sitesFailed: number;
+    partialCount: number;
   } | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const stoppedByUserRef = useRef(false);
   const onExtractionCompleteRef = useRef(onExtractionComplete);
   onExtractionCompleteRef.current = onExtractionComplete;
+
+  useEffect(() => {
+    if (!isExtracting) {
+      extractStartedRef.current = null;
+      return;
+    }
+    if (extractStartedRef.current === null) {
+      extractStartedRef.current = Date.now();
+    }
+    const timer = setInterval(() => {
+      if (extractStartedRef.current !== null) {
+        setElapsedSec((Date.now() - extractStartedRef.current) / 1000);
+      }
+    }, 500);
+    return () => clearInterval(timer);
+  }, [isExtracting]);
 
   const [completedJob, setCompletedJob] = useState<{
     count: number;
@@ -337,6 +388,11 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
         runId,
         (updated) => {
           if (controller.signal.aborted) return;
+          const cursorPartials = (updated.cursor_state as Record<string, unknown> | null)
+            ?.partial_leads;
+          if (Array.isArray(cursorPartials) && cursorPartials.length > 0) {
+            partialLeadsRef.current = cursorPartials.map(mapPartialLeadPreview);
+          }
           setActiveBgRun(updated);
           setLiveCounters(mapRunToCounters(updated));
         },
@@ -359,6 +415,8 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
           nppesFound: snap.nppesFound,
           sitesChecked: snap.sitesChecked,
           sitesTotal: snap.sitesTotal,
+          sitesFailed: snap.sitesFailed,
+          partialCount: partialLeadsRef.current.length,
         });
       } else {
         setStoredBgRunId(null);
@@ -539,6 +597,8 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
           nppesFound: snap.nppesFound,
           sitesChecked: snap.sitesChecked,
           sitesTotal: snap.sitesTotal,
+          sitesFailed: snap.sitesFailed,
+          partialCount: partialLeadsRef.current.length,
         });
       }
     } catch (err) {
@@ -563,6 +623,22 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
   };
 
   const handleStopSearch = () => {
+    const partials = partialLeadsRef.current;
+    if (partials.length > 0) {
+      setCompletedJob({
+        count: partials.length,
+        title: "Partial results (stopped early)",
+        duration: `${elapsedSec.toFixed(1)}s`,
+        fromCache: false,
+        duplicatesRemoved: liveCounters?.dupesRemoved ?? 0,
+        emailsFound: partials.filter((l) => Boolean(l.primary_email)).length,
+        aiModelUsed: "Partial",
+        warnings: [
+          "Search stopped before all enrichments finished — showing leads already gathered.",
+        ],
+        leads: partials,
+      });
+    }
     if (activeBgRun) {
       void handleBackgroundControl("cancel");
       return;
@@ -579,6 +655,8 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
             nppesFound: liveCounters.nppesFound,
             sitesChecked: liveCounters.sitesChecked,
             sitesTotal: liveCounters.sitesTotal,
+            sitesFailed: liveCounters.sitesFailed,
+            partialCount: partials.length,
           }
         : {
             stage: "Cancelled by user",
@@ -586,6 +664,8 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
             nppesFound: 0,
             sitesChecked: 0,
             sitesTotal: 0,
+            sitesFailed: 0,
+            partialCount: partials.length,
           }
     );
   };
@@ -642,6 +722,9 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
     setSearchError(null);
     setIsCategoryMenuOpen(false);
     setIsLocationMenuOpen(false);
+    partialLeadsRef.current = [];
+    setElapsedSec(0);
+    extractStartedRef.current = Date.now();
 
     if (backgroundMode) {
       stoppedByUserRef.current = false;
@@ -651,9 +734,11 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
         nppesFound: 0,
         sitesChecked: 0,
         sitesTotal: 0,
+        sitesFailed: 0,
         emailsFound: 0,
         socialsFound: 0,
         dupesRemoved: 0,
+        progressPct: 6,
       });
       setIsExtracting(true);
       try {
@@ -690,13 +775,18 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
       nppesFound: 0,
       sitesChecked: 0,
       sitesTotal: 0,
+      sitesFailed: 0,
       emailsFound: 0,
       socialsFound: 0,
       dupesRemoved: 0,
+      progressPct: 8,
     });
 
     const handleProgress = (evt: DiscoveryProgressEvent) => {
       if (controller.signal.aborted) return;
+      if (Array.isArray(evt.partial_leads) && evt.partial_leads.length > 0) {
+        partialLeadsRef.current = evt.partial_leads.map(mapPartialLeadPreview);
+      }
       setLiveCounters((prev) => {
         const base = prev || {
           stage: "Running...",
@@ -704,9 +794,11 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
           nppesFound: 0,
           sitesChecked: 0,
           sitesTotal: 0,
+          sitesFailed: 0,
           emailsFound: 0,
           socialsFound: 0,
           dupesRemoved: 0,
+          progressPct: 10,
         };
         if (evt.stage === "cache_hit") {
           return {
@@ -714,6 +806,7 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
             stage: "Loaded from cache",
             emailsFound: evt.emails_found ?? base.emailsFound,
             dupesRemoved: evt.duplicates_removed ?? base.dupesRemoved,
+            progressPct: 95,
           };
         }
         if (evt.stage === "sources_fetched") {
@@ -722,16 +815,31 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
             stage: "Pulling listings",
             mapsFound: evt.maps_found ?? 0,
             nppesFound: evt.nppes_found ?? 0,
+            progressPct: 24,
           };
         }
         if (evt.stage === "onsite_progress") {
+          const total = Math.max(1, evt.sites_total ?? 1);
+          const done = evt.sites_checked ?? 0;
+          const phaseText =
+            evt.phase === "search_websites"
+              ? "Finding missing websites"
+              : evt.phase === "directories"
+                ? "Checking directories & socials"
+                : evt.phase === "discovered_sites"
+                  ? "Scraping discovered websites"
+                  : "Scraping websites & emails";
+          const pctBase =
+            evt.phase === "directories" ? 64 : evt.phase === "search_websites" ? 48 : 26;
           return {
             ...base,
-            stage: "Scraping websites & emails",
-            sitesChecked: evt.sites_checked ?? 0,
+            stage: phaseText,
+            sitesChecked: done,
             sitesTotal: evt.sites_total ?? 0,
+            sitesFailed: evt.sites_failed ?? base.sitesFailed,
             emailsFound: evt.emails_found ?? 0,
             socialsFound: evt.socials_found ?? 0,
+            progressPct: Math.min(82, pctBase + Math.round((done / total) * 20)),
           };
         }
         if (evt.stage === "dedupe") {
@@ -740,10 +848,11 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
             stage: "Double-checking duplicates",
             dupesRemoved: evt.duplicates_removed ?? 0,
             emailsFound: evt.emails_found ?? base.emailsFound,
+            progressPct: 92,
           };
         }
         if (evt.stage === "verify_progress") {
-          return { ...base, stage: "Verifying matches" };
+          return { ...base, stage: "Verifying matches", progressPct: 86 };
         }
         return base;
       });
@@ -820,7 +929,7 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
         <button
           type="button"
           onClick={onOpenConnections}
-          className="text-xs font-medium text-zinc-600 hover:text-zinc-900 underline decoration-zinc-300 underline-offset-4 self-start sm:self-auto"
+          className="text-xs font-medium text-zinc-600 hover:text-zinc-900 underline decoration-zinc-300 underline-offset-4 self-start sm:self-auto whitespace-nowrap shrink-0"
         >
           Configure Maps &amp; AI keys
         </button>
@@ -1138,9 +1247,7 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
             <label className="block text-xs font-medium text-zinc-700 mb-1">City / cities</label>
             <input
               type="text"
-              placeholder={
-                country === "CA" ? "Toronto or Toronto, Ottawa" : "Chicago or Chicago, Evanston"
-              }
+              placeholder={country === "CA" ? "Toronto, Ottawa" : "Chicago, Evanston"}
               value={city}
               onChange={(e) => setCity(e.target.value)}
               className="w-full rounded-md border border-zinc-300 bg-white py-1.5 px-2.5 text-[13px] text-zinc-900 placeholder-zinc-400 focus:border-zinc-900 focus:outline-none"
@@ -1153,7 +1260,7 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
             </label>
             <input
               type="text"
-              placeholder={country === "US" ? "60611 or 60601, 60611" : "Postal or list"}
+              placeholder={country === "US" ? "60601, 60611" : "Postal codes"}
               maxLength={80}
               value={postalCode}
               onChange={(e) => setPostalCode(e.target.value)}
@@ -1226,7 +1333,7 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
               value={lineFilter}
               onChange={(e) => setLineFilter(e.target.value as any)}
               aria-label="Phone connectivity filter"
-              className="rounded border border-zinc-300 bg-white py-1 px-2 text-xs font-medium text-zinc-700"
+              className="rounded border border-zinc-300 bg-white py-1 px-2 text-xs font-medium text-zinc-700 whitespace-nowrap shrink-0"
             >
               <option value="any">Lines: All</option>
               <option value="verified_direct">Lines: Verified direct only</option>
@@ -1463,59 +1570,56 @@ export const ExtractorForm: React.FC<ExtractorFormProps> = ({
             </div>
           )}
 
-        {/* Live Numbers Counter Strip while scraping */}
+        {/* Live Numbers Counter Strip with progress bar, elapsed timer, and single Stop button */}
         {isExtracting && liveCounters && (
-          <div className="rounded-md border border-zinc-200 bg-zinc-50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="font-medium text-zinc-800">{liveCounters.stage}</span>
-              {activeBgRun && (
-                <span className="rounded bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
-                  Background job &middot; safe to switch or close tab
+          <div className="rounded-md border border-zinc-200 bg-zinc-50 px-3.5 py-2.5 space-y-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-medium text-zinc-800">{liveCounters.stage}</span>
+                <span className="text-[11px] text-zinc-500 tabular-nums">
+                  {elapsedSec.toFixed(1)}s elapsed
                 </span>
-              )}
+                {activeBgRun && (
+                  <span className="rounded bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
+                    Background job &middot; safe to switch or close tab
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-3.5 tabular-nums text-zinc-600">
+                <span>
+                  Maps: <strong className="text-zinc-900">{liveCounters.mapsFound}</strong>
+                </span>
+                <span>
+                  NPPES: <strong className="text-zinc-900">{liveCounters.nppesFound}</strong>
+                </span>
+                <span>
+                  Sites:{" "}
+                  <strong className="text-zinc-900">
+                    {liveCounters.sitesChecked}/{liveCounters.sitesTotal}
+                  </strong>
+                </span>
+                {liveCounters.sitesFailed > 0 && (
+                  <span className="text-amber-700">
+                    Failed: <strong>{liveCounters.sitesFailed}</strong>
+                  </span>
+                )}
+                <span>
+                  Emails: <strong className="text-zinc-900">{liveCounters.emailsFound}</strong>
+                </span>
+                <span>
+                  Socials: <strong className="text-zinc-900">{liveCounters.socialsFound}</strong>
+                </span>
+                <span>
+                  Dupes removed:{" "}
+                  <strong className="text-zinc-900">{liveCounters.dupesRemoved}</strong>
+                </span>
+              </div>
             </div>
-            <div className="flex flex-wrap items-center gap-4 tabular-nums text-zinc-600">
-              <span>
-                Maps: <strong className="text-zinc-900">{liveCounters.mapsFound}</strong>
-              </span>
-              <span>
-                NPPES: <strong className="text-zinc-900">{liveCounters.nppesFound}</strong>
-              </span>
-              <span>
-                Sites:{" "}
-                <strong className="text-zinc-900">
-                  {liveCounters.sitesChecked}/{liveCounters.sitesTotal}
-                </strong>
-              </span>
-              <span>
-                Emails: <strong className="text-zinc-900">{liveCounters.emailsFound}</strong>
-              </span>
-              <span>
-                Socials: <strong className="text-zinc-900">{liveCounters.socialsFound}</strong>
-              </span>
-              <span>
-                Dupes removed: <strong className="text-zinc-900">{liveCounters.dupesRemoved}</strong>
-              </span>
-              {activeBgRun && (
-                <button
-                  type="button"
-                  disabled={bgControlBusy}
-                  onClick={() => void handleBackgroundControl("pause")}
-                  className="inline-flex items-center space-x-1 rounded border border-zinc-300 bg-white px-2 py-0.5 text-[11px] font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-50"
-                >
-                  <Pause className="h-2.5 w-2.5" />
-                  <span>Pause</span>
-                </button>
-              )}
-              <button
-                type="button"
-                disabled={bgControlBusy}
-                onClick={handleStopSearch}
-                className="inline-flex items-center space-x-1 rounded border border-rose-200 bg-white px-2 py-0.5 text-[11px] font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
-              >
-                <Square className="h-2.5 w-2.5 fill-current" />
-                <span>{activeBgRun ? "Cancel" : "Stop"}</span>
-              </button>
+            <div className="h-1.5 w-full rounded-full bg-zinc-200 overflow-hidden">
+              <div
+                className="h-full bg-zinc-900 transition-all duration-300"
+                style={{ width: `${Math.max(4, Math.min(100, liveCounters.progressPct))}%` }}
+              />
             </div>
           </div>
         )}

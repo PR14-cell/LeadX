@@ -253,6 +253,9 @@ class DiscoveredLeadItem(BaseModel):
     email_mx_valid: bool | None = None
     website_url: str | None = None
     website_footprint: Literal["none", "minimal_booking", "full_site"] = "none"
+    website_match_score: int | None = None
+    website_match_status: str | None = None
+    website_match_reasons: list[str] = Field(default_factory=list)
     site_status: str = "no_site"
     page_title: str | None = None
     booking_cta_found: bool = False
@@ -331,6 +334,31 @@ class DeduplicateResponse(BaseModel):
     duplicates_removed: int
     matched_rules: list[str] = Field(default_factory=list)
     items: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class DuplicatePairPreview(BaseModel):
+    pair_id: str
+    primary: dict[str, Any]
+    duplicate: dict[str, Any]
+    matched_signals: list[str] = Field(default_factory=list)
+
+
+class DeduplicatePreviewResponse(BaseModel):
+    total_checked: int
+    duplicate_count: int
+    pairs: list[DuplicatePairPreview] = Field(default_factory=list)
+
+
+class WebhookExportRequest(BaseModel):
+    webhook_url: str = Field(min_length=8, max_length=2048)
+    leads: list[dict[str, Any]] = Field(min_length=1, max_length=500)
+
+
+class WebhookExportResponse(BaseModel):
+    ok: bool
+    status_code: int | None = None
+    sent_count: int = 0
+    message: str
 
 
 class SearchHistoryItem(BaseModel):
@@ -486,7 +514,10 @@ class SavedLeadsUpsertRequest(BaseModel):
 
 
 class SavedLeadStatusPatch(BaseModel):
-    outreach_status: Literal["new", "contacted", "qualified", "archived"]
+    outreach_status: Literal["new", "contacted", "qualified", "archived"] | None = None
+    crm_notes: str | None = Field(default=None, max_length=2000)
+    crm_tags: list[str] | None = None
+    follow_up_date: str | None = Field(default=None, max_length=32)
 
 
 class CsvEnrichRow(BaseModel):

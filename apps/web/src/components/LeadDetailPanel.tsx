@@ -496,6 +496,15 @@ export const LeadDetailPanel: React.FC<LeadDetailPanelProps> = ({
                         : practice.website_footprint === "full_site"
                           ? "Dedicated website"
                           : "No live website"}
+                      {typeof practice.website_match_score === "number" && (
+                        <span className="ml-1.5 text-zinc-500 tabular-nums">
+                          (match {practice.website_match_score}
+                          {practice.website_match_status === "low_confidence_review"
+                            ? " · review"
+                            : ""}
+                          )
+                        </span>
+                      )}
                     </span>
                   </>
                 )}
