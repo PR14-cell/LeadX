@@ -31,7 +31,7 @@ def _get_shared_client() -> httpx.Client:
     """Return a lazily initialized keep-alive httpx.Client shared across LLM calls."""
     global _SHARED_HTTP_CLIENT
     with _CLIENT_LOCK:
-        if _SHARED_HTTP_CLIENT is None or _SHARED_HTTP_CLIENT.is_closed:
+        if _SHARED_HTTP_CLIENT is None or getattr(_SHARED_HTTP_CLIENT, "is_closed", False):
             _SHARED_HTTP_CLIENT = httpx.Client(
                 timeout=20.0,
                 limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
@@ -45,8 +45,10 @@ def close_shared_client() -> None:
     with _CLIENT_LOCK:
         client = _SHARED_HTTP_CLIENT
         _SHARED_HTTP_CLIENT = None
-    if client is not None and not client.is_closed:
-        client.close()
+    if client is not None and not getattr(client, "is_closed", False):
+        closer = getattr(client, "close", None)
+        if callable(closer):
+            closer()
 
 
 def _build_ai_cache_key(

@@ -527,6 +527,8 @@ def test_real_provider_routing_headers_and_verification(
             )
 
     class _FakeSyncClient:
+        is_closed = False
+
         def __init__(self, *args, **kwargs):
             pass
 
@@ -536,7 +538,10 @@ def test_real_provider_routing_headers_and_verification(
         def __exit__(self, *args):
             return False
 
-        def post(self, url, headers=None, json=None):
+        def close(self):
+            self.is_closed = True
+
+        def post(self, url, headers=None, json=None, **_kwargs):
             captured["last_url"] = url
             captured["last_headers"] = headers or {}
             if "generativelanguage.googleapis.com" in url:
@@ -585,8 +590,11 @@ def test_real_provider_routing_headers_and_verification(
                 },
             )
 
+    from app.services import ai_reasoning as _ai_svc
+
     monkeypatch.setattr("app.services.google_maps.httpx.AsyncClient", _FakeAsyncClient)
     monkeypatch.setattr("app.services.ai_reasoning.httpx.Client", _FakeSyncClient)
+    monkeypatch.setattr(_ai_svc, "_SHARED_HTTP_CLIENT", None)
 
     # 1. Google Maps verification surfaces actionable fix without leaking secret key
     gmaps_test = auth_client.post(
