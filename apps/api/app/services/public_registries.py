@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from typing import Any
 
 import httpx
@@ -12,6 +13,8 @@ from app.services import outbound_guard
 from app.services.google_maps import GooglePlaceRecord
 
 logger = logging.getLogger(__name__)
+_CARE_COMPARE_COOLDOWN_UNTIL: float = 0.0
+_CARE_COMPARE_FORBIDDEN_COOLDOWN_SEC: float = 3600.0
 
 _TAXONOMY_ALIASES: dict[str, list[str]] = {
     "primary care": ["Family Medicine", "Internal Medicine"],
@@ -46,7 +49,10 @@ async def fetch_care_compare_group_counts(
     timeout: float = 3.0,
 ) -> dict[str, int]:
     """Query public CMS Care Compare Doctors & Clinicians dataset for group member counts."""
+    global _CARE_COMPARE_COOLDOWN_UNTIL
     if not state or state == "ALL" or len(state) != 2:
+        return {}
+    if time.monotonic() < _CARE_COMPARE_COOLDOWN_UNTIL:
         return {}
 
     url = "https://data.cms.gov/provider-data/api/1/datastore/query/mj5m-pzi6/0"
@@ -66,6 +72,13 @@ async def fetch_care_compare_group_counts(
         resp = await outbound_guard.guarded_async_request(
             client, "GET", url, params=params, timeout=timeout
         )
+        if resp.status_code in {401, 403}:
+            _CARE_COMPARE_COOLDOWN_UNTIL = time.monotonic() + _CARE_COMPARE_FORBIDDEN_COOLDOWN_SEC
+            logger.info(
+                "CMS Care Compare returned HTTP %s; pausing optional lookups for 1h.",
+                resp.status_code,
+            )
+            return {}
         if resp.status_code != 200:
             return {}
         data = resp.json()

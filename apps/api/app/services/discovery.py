@@ -1310,9 +1310,38 @@ async def discover_all_sources(
         "cache_hits": 0,
     }
 
+    # Pre-filter known chains & over-review-cap clinics before scraping sites/socials/RDAP/AI.
+    prefiltered_indices: set[int] = set()
+    for i, (place, rec) in enumerate(target_pairs):
+        if (
+            request.max_reviews is not None
+            and place is not None
+            and place.reviews_count is not None
+            and place.reviews_count > request.max_reviews
+        ):
+            prefiltered_indices.add(i)
+            continue
+        if request.exclude_chains:
+            pf_name = (
+                place.name
+                if place is not None
+                else (rec.organization_name or rec.display_name if rec is not None else "")
+            )
+            pf_legal = rec.organization_name if rec is not None else None
+            pf_web = place.website_url if place is not None else None
+            if qualifier_service.match_corporate_chain(
+                pf_name,
+                legal_name=pf_legal,
+                website_url=pf_web,
+                extra_keywords=request.excluded_brands,
+            ):
+                prefiltered_indices.add(i)
+
     known_sites: list[tuple[int, str]] = []
     if want_onsite:
         for i, (place, _) in enumerate(target_pairs):
+            if i in prefiltered_indices:
+                continue
             if place and place.business_status == "CLOSED_PERMANENTLY":
                 continue
             if place and place.website_url:
@@ -1434,6 +1463,8 @@ async def discover_all_sources(
         prof_candidates: list[tuple[int, str, str | None, str | None, str | None]] = []
 
         for i, (place, rec) in enumerate(target_pairs):
+            if i in prefiltered_indices:
+                continue
             if place and place.business_status == "CLOSED_PERMANENTLY":
                 continue
             fname = place.name if place else (rec.display_name if rec else "")
@@ -2344,11 +2375,64 @@ async def discover_all_sources(
     _sort_by_priority(deduped_dicts, request.priority_mode)
     kept_dicts = deduped_dicts[:effective_limit]
 
-    # 6. Run Adaptive Tiered AI / Rule Cross-Referencing (skips deterministic agreements)
+    # 6. Run Adaptive Tiered AI / Rule Cross-Referencing (cached + batched for routine leads)
     if request.sources.ai_cross_reference and kept_dicts:
         sem = asyncio.Semaphore(4)
+        routine_queue: list[tuple[dict[str, Any], AICrossReferenceRequest]] = []
+        complex_queue: list[tuple[dict[str, Any], AICrossReferenceRequest]] = []
 
-        async def _verify_item(d: dict[str, Any]) -> None:
+        def _build_ai_req(d: dict[str, Any], complexity: str) -> AICrossReferenceRequest:
+            has_rec = bool(d.get("_has_rec"))
+            return AICrossReferenceRequest(
+                npi=d["npi"] if has_rec else None,
+                practice_name=d["facility_name"],
+                city=d["city"],
+                state=d["state"],
+                phone=d.get("phone"),
+                website_url=d.get("website_url"),
+                website_text_sample=d.get("_sample_text"),
+                npi_official_name=d.get("legal_name") if has_rec else None,
+                npi_official_address=d.get("address"),
+                npi_taxonomy=d.get("specialty"),
+                task_complexity="complex" if complexity == "complex" else "routine",
+            )
+
+        def _apply_ai_result(
+            d: dict[str, Any], ai_res: Any, tier: str, *, cache_hit: bool = False
+        ) -> None:
+            if cache_hit:
+                planner_stats["cache_hits"] = int(planner_stats["cache_hits"]) + 1
+            elif tier == "complex":
+                planner_stats["ai_calls_complex"] = int(planner_stats["ai_calls_complex"]) + 1
+            else:
+                planner_stats["ai_calls_routine"] = int(planner_stats["ai_calls_routine"]) + 1
+            planner_stats["prompt_tokens"] = (
+                int(planner_stats["prompt_tokens"]) + ai_res.prompt_tokens
+            )
+            planner_stats["completion_tokens"] = (
+                int(planner_stats["completion_tokens"]) + ai_res.completion_tokens
+            )
+            planner_stats["estimated_cost_usd"] = round(
+                float(planner_stats["estimated_cost_usd"] or 0.0) + ai_res.estimated_cost_usd,
+                6,
+            )
+            d["verification_confidence"] = ai_res.verification_confidence
+            d["match_status"] = ai_res.match_status
+            d["discrepancies_count"] = max(
+                int(d.get("discrepancies_count", 0)),
+                len(ai_res.discrepancies),
+            )
+            d["ai_reasoning"] = ai_res.ai_reasoning
+            existing_ehr = list(d.get("detected_ehr") or [])
+            for tech in ai_res.detected_ehr_tech:
+                if tech not in existing_ehr:
+                    existing_ehr.append(tech)
+            d["detected_ehr"] = existing_ehr
+            d["detected_portal"] = d.get("detected_portal") or ai_res.detected_patient_portal
+            d["b2b_sales_angle"] = ai_res.b2b_sales_angle
+            d["_ai_model_used"] = ai_res.llm_model_used
+
+        for d in kept_dicts:
             tier, tier_reason = planner_service.classify_ai_task_complexity(
                 identity_confidence=float(d.get("identity_confidence") or 50.0),
                 contact_confidence=float(d.get("contact_accuracy_confidence") or 50.0),
@@ -2365,72 +2449,55 @@ async def discover_all_sources(
             if tier == "skip":
                 planner_stats["ai_calls_skipped"] = int(planner_stats["ai_calls_skipped"]) + 1
                 d["ai_reasoning"] = f"{d.get('ai_reasoning', '')} ({tier_reason})".strip()
-                return
+                continue
+            ai_req = _build_ai_req(d, tier)
+            if tier == "complex":
+                complex_queue.append((d, ai_req))
+            else:
+                routine_queue.append((d, ai_req))
 
-            async with sem:
-                has_rec = bool(d.get("_has_rec"))
-                ai_req = AICrossReferenceRequest(
-                    npi=d["npi"] if has_rec else None,
-                    practice_name=d["facility_name"],
-                    city=d["city"],
-                    state=d["state"],
-                    phone=d.get("phone"),
-                    website_url=d.get("website_url"),
-                    website_text_sample=d.get("_sample_text"),
-                    npi_official_name=d.get("legal_name") if has_rec else None,
-                    npi_official_address=d.get("address"),
-                    npi_taxonomy=d.get("specialty"),
-                    task_complexity="complex" if tier == "complex" else "routine",
-                )
-                ai_res = await asyncio.to_thread(
-                    ai_service.execute_ai_cross_reference,
-                    ai_req,
+        async def _run_routine_batch() -> None:
+            if not routine_queue:
+                return
+            try:
+                batch_results = await asyncio.to_thread(
+                    ai_service.execute_ai_cross_reference_batch,
+                    [req for _, req in routine_queue],
                     settings,
                     override_provider=ai_overrides.ai_provider if ai_overrides else None,
                     override_api_key=ai_overrides.ai_api_key if ai_overrides else None,
                     override_model=ai_overrides.ai_model if ai_overrides else None,
+                    cache_db_path=cache_path,
+                    use_cache=not request.force_refresh,
                 )
-                if tier == "complex":
-                    planner_stats["ai_calls_complex"] = (
-                        int(planner_stats["ai_calls_complex"]) + 1
-                    )
-                else:
-                    planner_stats["ai_calls_routine"] = (
-                        int(planner_stats["ai_calls_routine"]) + 1
-                    )
-                planner_stats["prompt_tokens"] = (
-                    int(planner_stats["prompt_tokens"]) + ai_res.prompt_tokens
-                )
-                planner_stats["completion_tokens"] = (
-                    int(planner_stats["completion_tokens"]) + ai_res.completion_tokens
-                )
-                planner_stats["estimated_cost_usd"] = round(
-                    float(planner_stats["estimated_cost_usd"] or 0.0) + ai_res.estimated_cost_usd,
-                    6,
-                )
-                d["verification_confidence"] = ai_res.verification_confidence
-                d["match_status"] = ai_res.match_status
-                d["discrepancies_count"] = max(
-                    int(d.get("discrepancies_count", 0)),
-                    len(ai_res.discrepancies),
-                )
-                d["ai_reasoning"] = ai_res.ai_reasoning
-                existing_ehr = list(d.get("detected_ehr") or [])
-                for tech in ai_res.detected_ehr_tech:
-                    if tech not in existing_ehr:
-                        existing_ehr.append(tech)
-                d["detected_ehr"] = existing_ehr
-                d["detected_portal"] = d.get("detected_portal") or ai_res.detected_patient_portal
-                d["b2b_sales_angle"] = ai_res.b2b_sales_angle
-                d["_ai_model_used"] = ai_res.llm_model_used
-
-        async def _safe_verify_item(d: dict[str, Any]) -> None:
-            try:
-                await _verify_item(d)
+                for (d, _), (ai_res, is_hit) in zip(
+                    routine_queue, batch_results, strict=False
+                ):
+                    _apply_ai_result(d, ai_res, "routine", cache_hit=is_hit)
             except Exception as ai_exc:
-                logger.warning("AI verification skipped for lead (%s).", type(ai_exc).__name__)
+                logger.warning("AI routine batch skipped (%s).", type(ai_exc).__name__)
 
-        await asyncio.gather(*[_safe_verify_item(d) for d in kept_dicts])
+        async def _run_complex_item(d: dict[str, Any], ai_req: AICrossReferenceRequest) -> None:
+            async with sem:
+                try:
+                    ai_res = await asyncio.to_thread(
+                        ai_service.execute_ai_cross_reference,
+                        ai_req,
+                        settings,
+                        override_provider=ai_overrides.ai_provider if ai_overrides else None,
+                        override_api_key=ai_overrides.ai_api_key if ai_overrides else None,
+                        override_model=ai_overrides.ai_model if ai_overrides else None,
+                        cache_db_path=cache_path,
+                        use_cache=not request.force_refresh,
+                    )
+                    _apply_ai_result(d, ai_res, "complex")
+                except Exception as ai_exc:
+                    logger.warning("AI verification skipped for lead (%s).", type(ai_exc).__name__)
+
+        await asyncio.gather(
+            _run_routine_batch(),
+            *[_run_complex_item(d, req) for d, req in complex_queue],
+        )
 
     for d in kept_dicts:
         d.pop("_has_rec", None)

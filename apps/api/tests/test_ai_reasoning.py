@@ -1751,3 +1751,220 @@ def test_ai_parser_resilience_no_npi_cap_and_escalation_fallback(tmp_path, monke
     assert res.llm_model_used == "gemini-2.5-flash"
     assert res.verification_confidence == 88.0
 
+
+def test_ai_cache_batching_care_compare_cooldown_and_prefilter(
+    tmp_path, auth_client: TestClient, monkeypatch
+) -> None:
+    """Verify AI caching, routine batching, Care Compare 403 cooldown, and pre-enrichment filter."""
+    import asyncio as _asyncio
+    import json as _json
+
+    import httpx as _httpx
+
+    from app.core.config import Settings
+    from app.schemas.research import AICrossReferenceRequest
+    from app.services import ai_reasoning, google_maps, onsite_scraper, public_registries
+    from app.services import secrets_vault as _vault
+
+    cache_db = str(tmp_path / "eff-cache.sqlite")
+    llm_calls = {"count": 0}
+
+    def _mock_sync(_client, method, url, **kwargs):
+        llm_calls["count"] += 1
+        body_text = _json.dumps(kwargs.get("json") or {})
+        if "Practices JSON" in body_text:
+            payload = {
+                "results": [
+                    {
+                        "index": i,
+                        "verification_confidence": 82.0 + i,
+                        "match_status": "VERIFIED_HIGH_CONFIDENCE",
+                        "ai_reasoning": f"Batched clinic {i}",
+                        "discrepancies": [],
+                        "detected_ehr_tech": [],
+                        "b2b_sales_angle": "Independent clinic",
+                    }
+                    for i in range(3)
+                ]
+            }
+        else:
+            payload = {
+                "verification_confidence": 90.0,
+                "match_status": "VERIFIED_EXACT",
+                "ai_reasoning": "Single cached check",
+                "discrepancies": [],
+                "detected_ehr_tech": [],
+                "b2b_sales_angle": "RCM fit",
+            }
+        return _httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": _json.dumps(payload)}]}}],
+                "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 45},
+            },
+        )
+
+    monkeypatch.setattr("app.services.outbound_guard.guarded_sync_request", _mock_sync)
+    settings = Settings(
+        app_environment="development",
+        standalone_mode=True,
+        discovery_cache_path=cache_db,
+        gemini_api_key="AIzaSyFakeEffKey_001",
+    )
+    _vault.save_vault(
+        settings,
+        _vault.VaultPayload(
+            ai_provider="gemini",
+            gemini_api_key="AIzaSyFakeEffKey_001",
+            gemini_model="gemini-2.5-flash",
+        ),
+    )
+
+    single_req = AICrossReferenceRequest(
+        npi="1901110001",
+        practice_name="Cache Test Clinic",
+        city="Chicago",
+        state="IL",
+    )
+    r1 = ai_reasoning.execute_ai_cross_reference(single_req, settings, cache_db_path=cache_db)
+    r2 = ai_reasoning.execute_ai_cross_reference(single_req, settings, cache_db_path=cache_db)
+    assert llm_calls["count"] == 1
+    assert r1.prompt_tokens == 120
+    assert r2.prompt_tokens == 0 and r2.estimated_cost_usd == 0.0
+
+    # Batch 3 routine leads -> 1 LLM call, then 0 LLM calls on repeat cache hit
+    batch_reqs = [
+        AICrossReferenceRequest(
+            npi=f"190222000{i}",
+            practice_name=f"Routine Clinic {i}",
+            city="Chicago",
+            state="IL",
+            task_complexity="routine",
+        )
+        for i in range(3)
+    ]
+    llm_calls["count"] = 0
+    b1 = ai_reasoning.execute_ai_cross_reference_batch(
+        batch_reqs, settings, cache_db_path=cache_db
+    )
+    assert llm_calls["count"] == 1
+    assert all(not hit for _, hit in b1)
+    assert [r.verification_confidence for r, _ in b1] == [82.0, 83.0, 84.0]
+    b2 = ai_reasoning.execute_ai_cross_reference_batch(
+        batch_reqs, settings, cache_db_path=cache_db
+    )
+    assert llm_calls["count"] == 1
+    assert all(hit for _, hit in b2)
+
+    # Care Compare 403 cooldown skips repeated HTTP requests
+    cc_calls = {"count": 0}
+
+    async def _mock_cc_403(_client, method, url, **_kw):
+        cc_calls["count"] += 1
+        return _httpx.Response(403, request=_httpx.Request(method, url))
+
+    monkeypatch.setattr("app.services.outbound_guard.guarded_async_request", _mock_cc_403)
+    public_registries._CARE_COMPARE_COOLDOWN_UNTIL = 0.0
+
+    async def _run_cc() -> None:
+        async with _httpx.AsyncClient() as cl:
+            await public_registries.fetch_care_compare_group_counts(
+                state="IL", city="Chicago", client=cl
+            )
+            await public_registries.fetch_care_compare_group_counts(
+                state="IL", city="Chicago", client=cl
+            )
+
+    try:
+        _asyncio.run(_run_cc())
+        assert cc_calls["count"] == 1
+    finally:
+        public_registries._CARE_COMPARE_COOLDOWN_UNTIL = 0.0
+
+    # Pre-enrichment filter skips scraping excluded chains & clinics over max_reviews
+    scraped_urls: list[str] = []
+
+    async def _mock_places(*_a, **_kw):
+        return [
+            google_maps.GooglePlaceRecord(
+                place_id="chain-1",
+                name="Concentra Urgent Care",
+                formatted_address="1 Main St, Chicago, IL 60601",
+                city="Chicago",
+                state="IL",
+                postal_code="60601",
+                phone="312-555-0101",
+                website_url="https://concentra.com",
+                reviews_count=5,
+                business_status="OPERATIONAL",
+            ),
+            google_maps.GooglePlaceRecord(
+                place_id="busy-1",
+                name="Busy Established Clinic",
+                formatted_address="2 Main St, Chicago, IL 60601",
+                city="Chicago",
+                state="IL",
+                postal_code="60601",
+                phone="312-555-0102",
+                website_url="https://busyclinic.org",
+                reviews_count=90,
+                business_status="OPERATIONAL",
+            ),
+            google_maps.GooglePlaceRecord(
+                place_id="new-1",
+                name="Fresh Solo Clinic",
+                formatted_address="3 Main St, Chicago, IL 60601",
+                city="Chicago",
+                state="IL",
+                postal_code="60601",
+                phone="312-555-0103",
+                website_url="https://freshsolo.org",
+                reviews_count=4,
+                business_status="OPERATIONAL",
+            ),
+        ]
+
+    async def _mock_cms(*_a, **_kw):
+        return {"result_count": 0, "results": []}
+
+    async def _mock_onsite(url, **_kw):
+        scraped_urls.append(url)
+        return onsite_scraper.OnsiteIntelligence(website_url=url, reachable=True, site_status="ok")
+
+    async def _mock_rdap(*_a, **_kw):
+        return None, None
+
+    monkeypatch.setattr("app.services.google_maps.search_google_places", _mock_places)
+    monkeypatch.setattr("app.services.npi.query_cms_registry", _mock_cms)
+    monkeypatch.setattr("app.services.onsite_scraper.scrape_onsite_website", _mock_onsite)
+    monkeypatch.setattr("app.services.onsite_scraper.check_domain_age_rdap", _mock_rdap)
+
+    resp = auth_client.post(
+        "/api/v1/research/discover",
+        json={
+            "category": "Urgent Care",
+            "country": "US",
+            "state": "IL",
+            "city": "Chicago",
+            "limit": 10,
+            "max_reviews": 20,
+            "exclude_chains": True,
+            "force_refresh": True,
+            "sources": {
+                "npi": True,
+                "google_maps": True,
+                "websites": True,
+                "search_engines": False,
+                "social_media": False,
+                "doximity": False,
+                "ai_cross_reference": False,
+            },
+            "api_overrides": {"google_maps_api_key": "AIzaSyTestMapsKey_999"},
+        },
+    )
+    assert resp.status_code == 200
+    assert scraped_urls == ["https://freshsolo.org"]
+    names = [it["facility_name"] for it in resp.json()["items"]]
+    assert names == ["Fresh Solo Clinic"]
+
+

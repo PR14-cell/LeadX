@@ -1,6 +1,8 @@
+import hashlib
 import json
 import logging
 import re
+import threading
 import time
 from datetime import UTC, datetime
 from typing import Any
@@ -13,12 +15,80 @@ from app.schemas.research import (
     AICrossReferenceResponse,
     DiscrepancyItem,
 )
-from app.services import adaptive_planner, outbound_guard, secrets_vault
+from app.services import adaptive_planner, local_cache, outbound_guard, secrets_vault
 from app.services.outbound import OutboundPolicyError, validate_outbound_url_syntax
 
 logger = logging.getLogger(__name__)
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+_AI_CACHE_TTL_HOURS = 336  # 14 days
+_AI_BATCH_MAX_ITEMS = 8
+_CLIENT_LOCK = threading.Lock()
+_SHARED_HTTP_CLIENT: httpx.Client | None = None
+
+
+def _get_shared_client() -> httpx.Client:
+    """Return a lazily initialized keep-alive httpx.Client shared across LLM calls."""
+    global _SHARED_HTTP_CLIENT
+    with _CLIENT_LOCK:
+        if _SHARED_HTTP_CLIENT is None or _SHARED_HTTP_CLIENT.is_closed:
+            _SHARED_HTTP_CLIENT = httpx.Client(
+                timeout=20.0,
+                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+            )
+        return _SHARED_HTTP_CLIENT
+
+
+def _build_ai_cache_key(
+    payload: AICrossReferenceRequest, *, provider: str, model: str
+) -> str:
+    sample_digest = hashlib.sha256(
+        (payload.website_text_sample or "")[:1200].encode("utf-8")
+    ).hexdigest()[:16]
+    key_obj = {
+        "p": provider,
+        "m": model,
+        "c": payload.task_complexity,
+        "npi": (payload.npi or "").strip(),
+        "name": (payload.practice_name or "").strip().lower(),
+        "cms_name": (payload.npi_official_name or "").strip().lower(),
+        "city": (payload.city or "").strip().lower(),
+        "state": (payload.state or "").strip().upper(),
+        "phone": re.sub(r"\D", "", payload.phone or "")[-10:],
+        "url": (payload.website_url or "").strip().lower(),
+        "txt": sample_digest,
+    }
+    raw = json.dumps(key_obj, sort_keys=True, separators=(",", ":"))
+    return f"ai_rev:{hashlib.sha256(raw.encode('utf-8')).hexdigest()}"
+
+
+def _read_cached_ai(
+    cache_db_path: str | None, cache_key: str
+) -> AICrossReferenceResponse | None:
+    if not cache_db_path:
+        return None
+    try:
+        cached = local_cache.get_cached_onsite(cache_db_path, cache_key)
+        if not isinstance(cached, dict):
+            return None
+        return AICrossReferenceResponse.model_validate(cached)
+    except Exception as exc:
+        logger.debug("AI cache read skipped (%s).", type(exc).__name__)
+        return None
+
+
+def _write_cached_ai(
+    cache_db_path: str | None, cache_key: str, res: AICrossReferenceResponse
+) -> None:
+    if not cache_db_path or _is_llm_fallback(res):
+        return
+    try:
+        payload = res.model_dump(mode="json")
+        local_cache.set_cached_onsite(
+            cache_db_path, cache_key, payload, ttl_hours=_AI_CACHE_TTL_HOURS
+        )
+    except Exception as exc:
+        logger.debug("AI cache write skipped (%s).", type(exc).__name__)
 
 _VALID_MATCH_STATUSES = {
     "VERIFIED_EXACT",
@@ -356,10 +426,9 @@ def verify_gemini_key(api_key: str, model_name: str = "gemini-2.5-flash") -> tup
         },
     }
     try:
-        with httpx.Client(timeout=12.0) as client:
-            resp = outbound_guard.guarded_sync_request(
-                client, "POST", url, headers=headers, json=body
-            )
+        resp = outbound_guard.guarded_sync_request(
+            _get_shared_client(), "POST", url, headers=headers, json=body, timeout=12.0
+        )
         if resp.status_code == 200:
             return True, f"Gemini API verified ({model})."
         err_msg = _extract_provider_error(resp, clean_key)
@@ -391,10 +460,9 @@ def verify_openai_key(
         "messages": [{"role": "user", "content": "Reply with OK"}],
     }
     try:
-        with httpx.Client(timeout=12.0) as client:
-            resp = outbound_guard.guarded_sync_request(
-                client, "POST", endpoint, headers=headers, json=body
-            )
+        resp = outbound_guard.guarded_sync_request(
+            _get_shared_client(), "POST", endpoint, headers=headers, json=body, timeout=12.0
+        )
         if resp.status_code == 200:
             return True, f"OpenAI API verified ({model})."
         err_msg = _extract_provider_error(resp, clean_key)
@@ -423,41 +491,45 @@ def cross_reference_with_gemini(
 
     try:
         t0 = time.perf_counter()
-        with httpx.Client(timeout=20.0) as client:
-            resp = outbound_guard.guarded_sync_request(
-                client, "POST", url, headers=headers, json=request_body
+        resp = outbound_guard.guarded_sync_request(
+            _get_shared_client(),
+            "POST",
+            url,
+            headers=headers,
+            json=request_body,
+            timeout=20.0,
+        )
+        if resp.status_code != 200:
+            logger.warning("Gemini API returned status %s. Falling back.", resp.status_code)
+            return heuristic_cross_reference(
+                payload, model_tag=f"Gemini-Fallback (HTTP {resp.status_code})"
             )
-            if resp.status_code != 200:
-                logger.warning("Gemini API returned status %s. Falling back.", resp.status_code)
-                return heuristic_cross_reference(
-                    payload, model_tag=f"Gemini-Fallback (HTTP {resp.status_code})"
-                )
 
-            data = resp.json()
-            candidates = data.get("candidates", [])
-            parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
-            if not parts:
-                return heuristic_cross_reference(payload, model_tag="Gemini-EmptyResponse")
+        data = resp.json()
+        candidates = data.get("candidates", [])
+        parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
+        if not parts:
+            return heuristic_cross_reference(payload, model_tag="Gemini-EmptyResponse")
 
-            text_val = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict))
-            res = _parse_llm_json_response(
-                text_val or "{}",
-                payload,
-                model_label=clean_model,
+        text_val = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict))
+        res = _parse_llm_json_response(
+            text_val or "{}",
+            payload,
+            model_label=clean_model,
+        )
+        usage = data.get("usageMetadata", {}) if isinstance(data, dict) else {}
+        if isinstance(usage, dict):
+            p_tok = int(usage.get("promptTokenCount") or 0)
+            c_tok = int(usage.get("candidatesTokenCount") or 0) + int(
+                usage.get("thoughtsTokenCount") or 0
             )
-            usage = data.get("usageMetadata", {}) if isinstance(data, dict) else {}
-            if isinstance(usage, dict):
-                p_tok = int(usage.get("promptTokenCount") or 0)
-                c_tok = int(usage.get("candidatesTokenCount") or 0) + int(
-                    usage.get("thoughtsTokenCount") or 0
-                )
-                res.prompt_tokens = p_tok
-                res.completion_tokens = c_tok
-                res.estimated_cost_usd = adaptive_planner.estimate_token_cost_usd(
-                    clean_model, p_tok, c_tok
-                )
-            res.latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
-            return res
+            res.prompt_tokens = p_tok
+            res.completion_tokens = c_tok
+            res.estimated_cost_usd = adaptive_planner.estimate_token_cost_usd(
+                clean_model, p_tok, c_tok
+            )
+        res.latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+        return res
     except Exception as exc:
         logger.error("Exception while calling Gemini API: %s", type(exc).__name__)
         return heuristic_cross_reference(
@@ -491,48 +563,57 @@ def cross_reference_with_openai(
 
     try:
         t0 = time.perf_counter()
-        with httpx.Client(timeout=20.0) as client:
-            resp = outbound_guard.guarded_sync_request(
-                client, "POST", endpoint, headers=headers, json=body
-            )
-            # Retry without json_object/temperature only when model rejects those parameters
-            if resp.status_code == 400:
-                err_low = _extract_provider_error(resp, api_key.strip()).lower()
-                if any(
-                    tok in err_low
-                    for tok in ("response_format", "json_object", "temperature", "unsupported")
-                ):
-                    fallback_body = {"model": model_name, "messages": messages}
-                    resp = outbound_guard.guarded_sync_request(
-                        client, "POST", endpoint, headers=headers, json=fallback_body
-                    )
-
-            if resp.status_code != 200:
-                logger.warning("OpenAI API returned status %s. Falling back.", resp.status_code)
-                return heuristic_cross_reference(
-                    payload, model_tag=f"OpenAI-Fallback (HTTP {resp.status_code})"
+        resp = outbound_guard.guarded_sync_request(
+            _get_shared_client(),
+            "POST",
+            endpoint,
+            headers=headers,
+            json=body,
+            timeout=20.0,
+        )
+        # Retry without json_object/temperature only when model rejects those parameters
+        if resp.status_code == 400:
+            err_low = _extract_provider_error(resp, api_key.strip()).lower()
+            if any(
+                tok in err_low
+                for tok in ("response_format", "json_object", "temperature", "unsupported")
+            ):
+                fallback_body = {"model": model_name, "messages": messages}
+                resp = outbound_guard.guarded_sync_request(
+                    _get_shared_client(),
+                    "POST",
+                    endpoint,
+                    headers=headers,
+                    json=fallback_body,
+                    timeout=20.0,
                 )
 
-            data = resp.json()
-            choices = data.get("choices", [])
-            content = choices[0].get("message", {}).get("content") if choices else None
-            if not content:
-                return heuristic_cross_reference(payload, model_tag="OpenAI-EmptyResponse")
-
-            res = _parse_llm_json_response(
-                content, payload, model_label=model_name
+        if resp.status_code != 200:
+            logger.warning("OpenAI API returned status %s. Falling back.", resp.status_code)
+            return heuristic_cross_reference(
+                payload, model_tag=f"OpenAI-Fallback (HTTP {resp.status_code})"
             )
-            usage = data.get("usage", {}) if isinstance(data, dict) else {}
-            if isinstance(usage, dict):
-                p_tok = int(usage.get("prompt_tokens") or 0)
-                c_tok = int(usage.get("completion_tokens") or 0)
-                res.prompt_tokens = p_tok
-                res.completion_tokens = c_tok
-                res.estimated_cost_usd = adaptive_planner.estimate_token_cost_usd(
-                    model_name, p_tok, c_tok
-                )
-            res.latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
-            return res
+
+        data = resp.json()
+        choices = data.get("choices", [])
+        content = choices[0].get("message", {}).get("content") if choices else None
+        if not content:
+            return heuristic_cross_reference(payload, model_tag="OpenAI-EmptyResponse")
+
+        res = _parse_llm_json_response(
+            content, payload, model_label=model_name
+        )
+        usage = data.get("usage", {}) if isinstance(data, dict) else {}
+        if isinstance(usage, dict):
+            p_tok = int(usage.get("prompt_tokens") or 0)
+            c_tok = int(usage.get("completion_tokens") or 0)
+            res.prompt_tokens = p_tok
+            res.completion_tokens = c_tok
+            res.estimated_cost_usd = adaptive_planner.estimate_token_cost_usd(
+                model_name, p_tok, c_tok
+            )
+        res.latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+        return res
     except Exception as exc:
         logger.error("Exception while calling OpenAI API: %s", type(exc).__name__)
         return heuristic_cross_reference(
@@ -549,6 +630,162 @@ def _is_llm_fallback(res: AICrossReferenceResponse) -> bool:
     )
 
 
+def _build_batch_user_prompt(payloads: list[AICrossReferenceRequest]) -> str:
+    entries = []
+    for idx, p in enumerate(payloads):
+        entries.append(
+            {
+                "index": idx,
+                "npi": p.npi or "Unknown",
+                "npi_official_name": p.npi_official_name or "N/A",
+                "npi_official_address": p.npi_official_address or "N/A",
+                "npi_taxonomy": p.npi_taxonomy or "N/A",
+                "practice_name": p.practice_name,
+                "city": p.city or "N/A",
+                "state": p.state or "N/A",
+                "phone": p.phone or "N/A",
+                "website_url": p.website_url or "N/A",
+                "website_text_sample": (p.website_text_sample or "")[:650],
+            }
+        )
+    return (
+        "Cross-reference each healthcare practice below against its CMS NPPES record. "
+        "Return strict JSON with a single top-level key 'results' containing one object per "
+        "input item with keys: index (int), verification_confidence (0-100), "
+        "match_status (VERIFIED_EXACT|VERIFIED_HIGH_CONFIDENCE|PARTIAL_DISCREPANCY|"
+        "MISMATCH_ALERT), ai_reasoning (string), discrepancies (list of {field, cms_value, "
+        "scraped_value, explanation}), detected_ehr_tech (list of strings), "
+        "detected_patient_portal (string or null), b2b_sales_angle (string).\n\n"
+        f"Practices JSON:\n{json.dumps(entries, ensure_ascii=False)}"
+    )
+
+
+def _parse_batch_llm_response(
+    raw_json_str: str,
+    payloads: list[AICrossReferenceRequest],
+    *,
+    model_label: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    latency_ms: int,
+) -> dict[int, AICrossReferenceResponse]:
+    parsed = json.loads(_strip_json_fences(raw_json_str))
+    rows = parsed.get("results") if isinstance(parsed, dict) else (
+        parsed if isinstance(parsed, list) else None
+    )
+    if not isinstance(rows, list):
+        return {}
+    count = max(1, len(payloads))
+    base_p, rem_p = divmod(max(0, prompt_tokens), count)
+    base_c, rem_c = divmod(max(0, completion_tokens), count)
+    total_cost = adaptive_planner.estimate_token_cost_usd(
+        model_label, prompt_tokens, completion_tokens
+    )
+    per_cost = round(total_cost / count, 6)
+    out: dict[int, AICrossReferenceResponse] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            idx = int(row.get("index"))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+        if idx < 0 or idx >= len(payloads) or idx in out:
+            continue
+        item_res = _parse_llm_json_response(
+            json.dumps(row), payloads[idx], model_label=model_label
+        )
+        item_res.prompt_tokens = base_p + (rem_p if idx == 0 else 0)
+        item_res.completion_tokens = base_c + (rem_c if idx == 0 else 0)
+        item_res.estimated_cost_usd = per_cost
+        item_res.latency_ms = max(1, latency_ms)
+        out[idx] = item_res
+    return out
+
+
+def _cross_reference_batch_llm(
+    payloads: list[AICrossReferenceRequest],
+    *,
+    provider: str,
+    api_key: str,
+    model_name: str,
+    base_url: str,
+) -> dict[int, AICrossReferenceResponse]:
+    prompt_txt = _build_batch_user_prompt(payloads)
+    t0 = time.perf_counter()
+    try:
+        if provider == "gemini":
+            clean_model = (model_name or "gemini-2.5-flash").strip()
+            if not re.fullmatch(r"[A-Za-z0-9._-]+", clean_model):
+                return {}
+            url = f"{GEMINI_API_BASE}/{clean_model}:generateContent"
+            headers = {"Content-Type": "application/json", "x-goog-api-key": api_key.strip()}
+            body: dict[str, Any] = {
+                "system_instruction": {"parts": [{"text": _SYSTEM_INSTRUCTION}]},
+                "contents": [{"parts": [{"text": prompt_txt}]}],
+                "generationConfig": {"response_mime_type": "application/json", "temperature": 0.2},
+            }
+            resp = outbound_guard.guarded_sync_request(
+                _get_shared_client(), "POST", url, headers=headers, json=body, timeout=25.0
+            )
+            if resp.status_code != 200:
+                return {}
+            data = resp.json()
+            candidates = data.get("candidates", [])
+            parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
+            text_val = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict))
+            usage = data.get("usageMetadata", {}) if isinstance(data, dict) else {}
+            p_tok = int(usage.get("promptTokenCount") or 0) if isinstance(usage, dict) else 0
+            c_tok = (
+                int(usage.get("candidatesTokenCount") or 0)
+                + int(usage.get("thoughtsTokenCount") or 0)
+                if isinstance(usage, dict)
+                else 0
+            )
+            return _parse_batch_llm_response(
+                text_val or "{}",
+                payloads,
+                model_label=clean_model,
+                prompt_tokens=p_tok,
+                completion_tokens=c_tok,
+                latency_ms=int((time.perf_counter() - t0) * 1000),
+            )
+        endpoint = f"{base_url.rstrip('/')}/chat/completions"
+        validate_outbound_url_syntax(endpoint, allow_http=False)
+        headers = {"Authorization": f"Bearer {api_key.strip()}", "Content-Type": "application/json"}
+        body = {
+            "model": model_name,
+            "temperature": 0.2,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": _SYSTEM_INSTRUCTION},
+                {"role": "user", "content": prompt_txt},
+            ],
+        }
+        resp = outbound_guard.guarded_sync_request(
+            _get_shared_client(), "POST", endpoint, headers=headers, json=body, timeout=25.0
+        )
+        if resp.status_code != 200:
+            return {}
+        data = resp.json()
+        choices = data.get("choices", [])
+        content = choices[0].get("message", {}).get("content") if choices else None
+        usage = data.get("usage", {}) if isinstance(data, dict) else {}
+        p_tok = int(usage.get("prompt_tokens") or 0) if isinstance(usage, dict) else 0
+        c_tok = int(usage.get("completion_tokens") or 0) if isinstance(usage, dict) else 0
+        return _parse_batch_llm_response(
+            content or "{}",
+            payloads,
+            model_label=model_name,
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            latency_ms=int((time.perf_counter() - t0) * 1000),
+        )
+    except Exception as exc:
+        logger.debug("AI batch call fell back to per-lead calls (%s).", type(exc).__name__)
+        return {}
+
+
 def execute_ai_cross_reference(
     payload: AICrossReferenceRequest,
     settings: Settings,
@@ -556,8 +793,10 @@ def execute_ai_cross_reference(
     override_provider: str | None = None,
     override_api_key: str | None = None,
     override_model: str | None = None,
+    cache_db_path: str | None = None,
+    use_cache: bool = True,
 ) -> AICrossReferenceResponse:
-    """Dispatch cross-referencing task using task complexity routing to save tokens."""
+    """Dispatch cross-referencing task using cache + task complexity routing to save tokens."""
     effective = secrets_vault.resolve_effective_secrets(settings)
     provider = (override_provider or effective.ai_provider or "auto").lower().strip()
 
@@ -589,8 +828,18 @@ def execute_ai_cross_reference(
         else effective.openai_model
     )
 
+    clean_override_key = (override_api_key or "").strip()
+    cache_active = bool(cache_db_path and use_cache and not clean_override_key)
+
     def _run_gemini(key: str) -> AICrossReferenceResponse:
         chosen = override_model or gemini_target
+        ckey = _build_ai_cache_key(compact_payload, provider="gemini", model=chosen)
+        if cache_active:
+            hit = _read_cached_ai(cache_db_path, ckey)
+            if hit is not None:
+                return hit.model_copy(
+                    update={"prompt_tokens": 0, "completion_tokens": 0, "estimated_cost_usd": 0.0}
+                )
         res = cross_reference_with_gemini(compact_payload, api_key=key, model_name=chosen)
         if (
             _is_llm_fallback(res)
@@ -599,13 +848,22 @@ def execute_ai_cross_reference(
             and effective.gemini_model
             and effective.gemini_model != chosen
         ):
-            return cross_reference_with_gemini(
+            res = cross_reference_with_gemini(
                 compact_payload, api_key=key, model_name=effective.gemini_model
             )
+        if cache_active:
+            _write_cached_ai(cache_db_path, ckey, res)
         return res
 
     def _run_openai(key: str) -> AICrossReferenceResponse:
         chosen = override_model or openai_target
+        ckey = _build_ai_cache_key(compact_payload, provider="openai", model=chosen)
+        if cache_active:
+            hit = _read_cached_ai(cache_db_path, ckey)
+            if hit is not None:
+                return hit.model_copy(
+                    update={"prompt_tokens": 0, "completion_tokens": 0, "estimated_cost_usd": 0.0}
+                )
         res = cross_reference_with_openai(
             compact_payload,
             api_key=key,
@@ -619,15 +877,16 @@ def execute_ai_cross_reference(
             and effective.openai_model
             and effective.openai_model != chosen
         ):
-            return cross_reference_with_openai(
+            res = cross_reference_with_openai(
                 compact_payload,
                 api_key=key,
                 model_name=effective.openai_model,
                 base_url=effective.openai_base_url,
             )
+        if cache_active:
+            _write_cached_ai(cache_db_path, ckey, res)
         return res
 
-    clean_override_key = (override_api_key or "").strip()
     if clean_override_key:
         resolved_provider = (
             _infer_provider_from_key(clean_override_key) if provider == "auto" else provider
@@ -649,3 +908,132 @@ def execute_ai_cross_reference(
         payload,
         model_tag="Rule-based check (no API key)",
     )
+
+
+def execute_ai_cross_reference_batch(
+    payloads: list[AICrossReferenceRequest],
+    settings: Settings,
+    *,
+    override_provider: str | None = None,
+    override_api_key: str | None = None,
+    override_model: str | None = None,
+    cache_db_path: str | None = None,
+    use_cache: bool = True,
+) -> list[tuple[AICrossReferenceResponse, bool]]:
+    """Review multiple routine leads using AI cache + batched prompts to cut tokens & 429s."""
+    if not payloads:
+        return []
+    effective = secrets_vault.resolve_effective_secrets(settings)
+    provider = (override_provider or effective.ai_provider or "auto").lower().strip()
+    clean_override_key = (override_api_key or "").strip()
+
+    chosen_provider: str | None = None
+    chosen_key: str | None = None
+    chosen_model: str | None = None
+    if clean_override_key:
+        chosen_provider = (
+            _infer_provider_from_key(clean_override_key) if provider == "auto" else provider
+        )
+        chosen_key = clean_override_key
+        chosen_model = override_model or (
+            effective.openai_model if chosen_provider == "openai" else effective.gemini_model
+        )
+    elif provider in {"auto", "gemini"} and effective.gemini_api_key:
+        chosen_provider = "gemini"
+        chosen_key = effective.gemini_api_key
+        chosen_model = override_model or effective.gemini_model
+    elif provider in {"auto", "openai"} and effective.openai_api_key:
+        chosen_provider = "openai"
+        chosen_key = effective.openai_api_key
+        chosen_model = override_model or effective.openai_model
+
+    if provider == "heuristic" or not chosen_provider or not chosen_key or not chosen_model:
+        return [
+            (
+                execute_ai_cross_reference(
+                    p,
+                    settings,
+                    override_provider=override_provider,
+                    override_api_key=override_api_key,
+                    override_model=override_model,
+                    cache_db_path=cache_db_path,
+                    use_cache=use_cache,
+                ),
+                False,
+            )
+            for p in payloads
+        ]
+
+    cache_active = bool(cache_db_path and use_cache and not clean_override_key)
+    results: list[tuple[AICrossReferenceResponse, bool] | None] = [None] * len(payloads)
+    pending: list[tuple[int, AICrossReferenceRequest, str]] = []
+
+    for idx, p in enumerate(payloads):
+        compact_p = (
+            p.model_copy(update={"website_text_sample": p.website_text_sample[:650]})
+            if p.website_text_sample and len(p.website_text_sample) > 650
+            else p
+        )
+        ckey = _build_ai_cache_key(compact_p, provider=chosen_provider, model=chosen_model)
+        if cache_active:
+            hit = _read_cached_ai(cache_db_path, ckey)
+            if hit is not None:
+                results[idx] = (
+                    hit.model_copy(
+                        update={
+                            "prompt_tokens": 0,
+                            "completion_tokens": 0,
+                            "estimated_cost_usd": 0.0,
+                        }
+                    ),
+                    True,
+                )
+                continue
+        pending.append((idx, compact_p, ckey))
+
+    for start in range(0, len(pending), _AI_BATCH_MAX_ITEMS):
+        chunk = pending[start : start + _AI_BATCH_MAX_ITEMS]
+        if len(chunk) >= 2:
+            batch_out = _cross_reference_batch_llm(
+                [p for _, p, _ in chunk],
+                provider=chosen_provider,
+                api_key=chosen_key,
+                model_name=chosen_model,
+                base_url=effective.openai_base_url,
+            )
+            for local_i, (orig_i, p_item, ckey) in enumerate(chunk):
+                res = batch_out.get(local_i)
+                if res is not None:
+                    if cache_active:
+                        _write_cached_ai(cache_db_path, ckey, res)
+                    results[orig_i] = (res, False)
+                else:
+                    single = execute_ai_cross_reference(
+                        p_item,
+                        settings,
+                        override_provider=override_provider,
+                        override_api_key=override_api_key,
+                        override_model=override_model,
+                        cache_db_path=cache_db_path,
+                        use_cache=use_cache,
+                    )
+                    results[orig_i] = (single, False)
+        else:
+            orig_i, p_item, _ckey = chunk[0]
+            single = execute_ai_cross_reference(
+                p_item,
+                settings,
+                override_provider=override_provider,
+                override_api_key=override_api_key,
+                override_model=override_model,
+                cache_db_path=cache_db_path,
+                use_cache=use_cache,
+            )
+            results[orig_i] = (single, False)
+
+    return [
+        r
+        if r is not None
+        else (heuristic_cross_reference(payloads[i]), False)
+        for i, r in enumerate(results)
+    ]
