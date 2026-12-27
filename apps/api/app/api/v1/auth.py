@@ -1,3 +1,4 @@
+import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -156,8 +157,10 @@ def logout(
             token_id = payload.get("jti")
             if token_id:
                 auth_service.logout_user(session, token_id=token_id, user_id=current_user.id)
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.getLogger(__name__).debug(
+                "Token revocation skipped during logout (%s).", type(exc).__name__
+            )
     out = Response(status_code=status.HTTP_204_NO_CONTENT)
     out.delete_cookie(key=settings.auth_cookie_name, path="/api")
     return out

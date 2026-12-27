@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Generator
 from pathlib import Path
 
@@ -12,8 +13,10 @@ def create_database_engine(settings: Settings) -> Engine:
     url = settings.database_url.get_secret_value()
     if url.startswith("sqlite"):
         if url.startswith("sqlite:///") and ":memory:" not in url:
-            db_file = Path(url.removeprefix("sqlite:///"))
-            db_file.parent.mkdir(parents=True, exist_ok=True)
+            raw_path = url.removeprefix("sqlite:///").split("?", 1)[0]
+            if raw_path:
+                db_file = Path(raw_path)
+                db_file.parent.mkdir(parents=True, exist_ok=True)
         engine = create_engine(
             url,
             connect_args={"check_same_thread": False, "timeout": 15.0},
@@ -26,8 +29,10 @@ def create_database_engine(settings: Settings) -> Engine:
             cursor.execute("PRAGMA busy_timeout=15000")
             try:
                 cursor.execute("PRAGMA journal_mode=WAL")
-            except Exception:
-                pass
+            except Exception as exc:
+                logging.getLogger(__name__).debug(
+                    "SQLite WAL pragma unavailable (%s).", type(exc).__name__
+                )
             cursor.close()
 
         return engine

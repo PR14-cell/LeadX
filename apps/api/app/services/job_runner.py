@@ -1047,14 +1047,6 @@ def recover_orphaned_discovery_runs(session: Session) -> int:
     return recovered
 
 
-def shutdown_background_tasks() -> None:
-    """Cancel any active in-process DiscoveryRun tasks cleanly on shutdown."""
-    for task in list(_ACTIVE_RUN_TASKS.values()):
-        if not task.done():
-            with contextlib.suppress(Exception):
-                task.cancel()
-
-
 async def shutdown_background_tasks_async(timeout_sec: float = 5.0) -> None:
     """Cancel and await active background tasks so DB sessions close before engine.dispose()."""
     active = [t for t in list(_ACTIVE_RUN_TASKS.values()) if not t.done()]

@@ -1,7 +1,7 @@
 name: leadx-standalone
 
 # Lightweight 2-service Compose stack (FastAPI API + Next.js Web UI) using built-in
-# SQLite cache/history/saved-leads and encrypted key vault on /data (zero PostgreSQL/Redis needed).
+# SQLite cache/history/saved-leads and private key store on /data (zero PostgreSQL/Redis needed).
 # Ideal for Docker Compose or Dockge when PostgreSQL and Redis are not required.
 
 services:
@@ -23,6 +23,16 @@ services:
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      OUTBOUND_API_MAX_CONCURRENCY: ${OUTBOUND_API_MAX_CONCURRENCY:-2}
+      OUTBOUND_WEB_MAX_CONCURRENCY: ${OUTBOUND_WEB_MAX_CONCURRENCY:-1}
+      OUTBOUND_MIN_DELAY_MS: ${OUTBOUND_MIN_DELAY_MS:-350}
+      OUTBOUND_JITTER_MS: ${OUTBOUND_JITTER_MS:-250}
+      OUTBOUND_MAX_RETRIES: ${OUTBOUND_MAX_RETRIES:-2}
+      OUTBOUND_CIRCUIT_FAILURES: ${OUTBOUND_CIRCUIT_FAILURES:-3}
+      OUTBOUND_CIRCUIT_COOLDOWN_SEC: ${OUTBOUND_CIRCUIT_COOLDOWN_SEC:-120}
+      ENABLE_BROWSER_ENRICHMENT: ${ENABLE_BROWSER_ENRICHMENT:-false}
+      BROWSER_WS_ENDPOINT: ${BROWSER_WS_ENDPOINT:-}
+      BROWSER_INSPECT_TIMEOUT_SEC: ${BROWSER_INSPECT_TIMEOUT_SEC:-10}
       GOOGLE_PLACES_DAILY_QUOTA: ${GOOGLE_PLACES_DAILY_QUOTA:-500}
       RDAP_LOOKUP_ENABLED: ${RDAP_LOOKUP_ENABLED:-true}
     ports:

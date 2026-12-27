@@ -3,6 +3,7 @@
 import React, { useEffect, useState } from "react";
 import { X, KeyRound, Copy, Check, Download } from "lucide-react";
 import { fetchRecoveryCodesStatus, regenerateRecoveryCodes } from "../lib/api";
+import { copyTextWithFallback, downloadRecoveryCodesFile } from "../lib/recoveryCodes";
 
 interface RecoveryCodesModalProps {
   isOpen: boolean;
@@ -63,48 +64,14 @@ export const RecoveryCodesModal: React.FC<RecoveryCodesModalProps> = ({
 
   const handleCopy = () => {
     if (!generatedCodes) return;
-    const text = generatedCodes.join("\n");
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(text).catch(() => {});
-    } else if (typeof document !== "undefined") {
-      const ta = document.createElement("textarea");
-      ta.value = text;
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      try {
-        document.execCommand("copy");
-      } catch {
-        // Ignore unsupported clipboard
-      }
-      document.body.removeChild(ta);
-    }
+    copyTextWithFallback(generatedCodes.join("\n"));
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
   };
 
   const handleDownload = () => {
     if (!generatedCodes) return;
-    const content = [
-      "LeadX Account Recovery Codes",
-      `Account: ${userEmail}`,
-      `Generated: ${new Date().toISOString()}`,
-      "",
-      "Each code can be used ONCE to reset a forgotten password:",
-      "",
-      ...generatedCodes,
-      "",
-    ].join("\n");
-    const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "leadx-recovery-codes.txt";
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    downloadRecoveryCodesFile(userEmail, generatedCodes);
   };
 
   return (

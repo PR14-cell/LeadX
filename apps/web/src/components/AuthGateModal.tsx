@@ -8,52 +8,12 @@ import {
   loginUser,
   resetPasswordWithRecoveryCode,
 } from "../lib/api";
+import { copyTextWithFallback, downloadRecoveryCodesFile } from "../lib/recoveryCodes";
 
 interface AuthGateModalProps {
   initialized: boolean;
   standaloneMode: boolean;
   onAuthenticated: (user: AuthUser) => void;
-}
-
-function downloadCodesFile(email: string, codes: string[]) {
-  const content = [
-    "LeadX Account Recovery Codes",
-    `Account: ${email}`,
-    `Generated: ${new Date().toISOString()}`,
-    "",
-    "Each code can be used ONCE to reset a forgotten password:",
-    "",
-    ...codes,
-    "",
-  ].join("\n");
-  const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = "leadx-recovery-codes.txt";
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
-}
-
-function copyTextFallback(text: string) {
-  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-    navigator.clipboard.writeText(text).catch(() => {});
-  } else if (typeof document !== "undefined") {
-    const ta = document.createElement("textarea");
-    ta.value = text;
-    ta.style.position = "fixed";
-    ta.style.opacity = "0";
-    document.body.appendChild(ta);
-    ta.select();
-    try {
-      document.execCommand("copy");
-    } catch {
-      // Ignore unsupported clipboard
-    }
-    document.body.removeChild(ta);
-  }
 }
 
 export const AuthGateModal: React.FC<AuthGateModalProps> = ({
@@ -163,7 +123,7 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  copyTextFallback(issuedCodes.join("\n"));
+                  copyTextWithFallback(issuedCodes.join("\n"));
                   setCopiedCodes(true);
                   setTimeout(() => setCopiedCodes(false), 1800);
                 }}
@@ -183,7 +143,7 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => downloadCodesFile(pendingUser.email, issuedCodes)}
+                onClick={() => downloadRecoveryCodesFile(pendingUser.email, issuedCodes)}
                 className="flex-1 inline-flex items-center justify-center space-x-1.5 rounded-md border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
               >
                 <Download className="h-3.5 w-3.5" />
@@ -232,7 +192,7 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
               {view === "forgot"
                 ? "Use one of your single-use recovery codes to set a new password."
                 : initialized
-                  ? "JWT authentication and RBAC protect saved leads, searches, and API secrets."
+                  ? "Sign in to access saved leads, searches, and settings."
                   : standaloneMode
                     ? "First-run standalone setup. Creates your local admin account."
                     : "One-time setup to create the initial administrator account."}

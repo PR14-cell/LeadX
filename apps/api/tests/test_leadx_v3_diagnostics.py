@@ -2187,3 +2187,92 @@ def test_audit_upgrade_openapi_dedupe_preview_crm_patch_and_webhook_ssrf(
             },
         )
         assert ssrf_meta.status_code == 422
+
+
+def test_audit_fixes_dedupe_crm_cache_naive_ts_and_ai_provider(
+    tmp_path, practice_engine, monkeypatch
+) -> None:
+    """Regression checks for CRM merge preservation, cache resilience, and active_ai_model."""
+    from app.services import dedupe as dedupe_svc
+    from app.services import discovery as discovery_svc
+
+    merged = dedupe_svc._merge_lead_dicts(
+        {"id": "a", "facility_name": "Oak GI", "outreach_status": "new", "crm_tags": ["Warm"]},
+        {
+            "id": "b",
+            "facility_name": "Oak GI",
+            "outreach_status": "contacted",
+            "crm_notes": "Spoke with Dr. Lee",
+            "crm_tags": ["Warm", "High Value"],
+            "follow_up_date": "2026-12-30",
+        },
+    )
+    assert merged["outreach_status"] == "contacted"
+    assert merged["crm_notes"] == "Spoke with Dr. Lee"
+    assert merged["follow_up_date"] == "2026-12-30"
+    assert merged["crm_tags"] == ["Warm", "High Value"]
+
+    # Naive ISO timestamp must not raise TypeError in local_cache._is_expired
+    assert local_cache._is_expired("2020-01-01T00:00:00") is True
+    assert local_cache._is_expired("2099-01-01T00:00:00") is False
+
+    # Truncated 0-byte SQLite cache file must re-initialize cleanly
+    db_file = tmp_path / "truncated-cache.sqlite"
+    local_cache.set_cached_onsite(str(db_file), "seed.org", {"ok": True}, ttl_hours=1)
+    db_file.write_bytes(b"")
+    assert local_cache.get_cached_onsite(str(db_file), "seed.org") is None
+
+    # Explicit ai_provider='gemini' without a Gemini key must not report OpenAI as active
+    settings = Settings(
+        app_environment="development",
+        standalone_mode=True,
+        discovery_cache_path=str(tmp_path / "ai-status.sqlite"),
+        gemini_api_key=None,
+        openai_api_key="sk-test-openai-only",
+    )
+    secrets_vault.save_vault(
+        settings,
+        secrets_vault.VaultPayload(ai_provider="gemini", openai_api_key="sk-test-openai-only"),
+    )
+    status = discovery_svc.get_integrations_status(settings)
+    assert status.active_ai_model == "Rule-based check"
+
+    # Single-lead enrich must not wipe saved email/website on unreachable site rejection
+    _app, client, _dev_settings, _ = _make_dev_app_and_client(tmp_path, practice_engine)
+
+    async def _unreachable_onsite(url, **_kw):
+        return onsite_scraper.OnsiteIntelligence(
+            website_url=url, reachable=False, site_status="timeout"
+        )
+
+    async def _empty_profiles(**_kw):
+        return PublicProfileMatches()
+
+    monkeypatch.setattr("app.services.onsite_scraper.scrape_onsite_website", _unreachable_onsite)
+    monkeypatch.setattr("app.services.search_engines.verify_public_profiles", _empty_profiles)
+    with client:
+        assert (
+            client.put(
+                "/api/v1/research/saved-leads",
+                json={
+                    "items": [
+                        {
+                            "id": "enrich_keep_1",
+                            "name": "Riverbend Heart",
+                            "facility_name": "Riverbend Heart",
+                            "primary_phone": "312-555-0199",
+                            "primary_email": "info@riverbendheart.org",
+                            "email": "info@riverbendheart.org",
+                            "emails": ["info@riverbendheart.org"],
+                            "website_url": "https://unrelated-temp-redirect.org",
+                        }
+                    ]
+                },
+            ).status_code
+            == 200
+        )
+        enr = client.post("/api/v1/research/saved-leads/enrich_keep_1/enrich")
+        assert enr.status_code == 200, enr.text
+        body = enr.json()
+        assert body["website_url"] == "https://unrelated-temp-redirect.org"
+        assert body["primary_email"] == "info@riverbendheart.org"

@@ -73,7 +73,7 @@ export const ApiConnectionsModal: React.FC<ApiConnectionsModalProps> = ({
     try {
       const res = await exportVaultRecovery(recoveryPassphrase.trim());
       setExportedBundle(JSON.stringify(res.bundle, null, 2));
-      setRecoveryStatus(`Exported backup bundle for key ${res.key_id}. Store it offline safely.`);
+      setRecoveryStatus("Backup bundle created. Store it offline safely.");
       setRecoveryPassphrase("");
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Failed to export recovery key.");
@@ -105,8 +105,8 @@ export const ApiConnectionsModal: React.FC<ApiConnectionsModalProps> = ({
     setErrorBanner(null);
     setRecoveryStatus(null);
     try {
-      const res = await restoreVaultRecovery(parsedBundle, trimmedPass);
-      setRecoveryStatus(`Restored vault key ${res.key_id}.`);
+      await restoreVaultRecovery(parsedBundle, trimmedPass);
+      setRecoveryStatus("Backup restored.");
       setRecoveryBundleInput("");
       setRecoveryPassphrase("");
       await loadStatus();
@@ -247,7 +247,7 @@ export const ApiConnectionsModal: React.FC<ApiConnectionsModalProps> = ({
       });
       onSaved(updated);
     } catch {
-      setErrorBanner("Failed to remove configuration from private vault.");
+      setErrorBanner("Failed to remove saved configuration.");
     }
   };
 
@@ -287,7 +287,7 @@ export const ApiConnectionsModal: React.FC<ApiConnectionsModalProps> = ({
       onSaved(updated);
       onClose();
     } catch {
-      setErrorBanner("Failed to save keys into private server vault.");
+      setErrorBanner("Failed to save API keys on server.");
     } finally {
       setSaving(false);
     }
@@ -966,7 +966,7 @@ export const ApiConnectionsModal: React.FC<ApiConnectionsModalProps> = ({
             {showRecovery && (
               <div className="space-y-2.5 pt-1 border-t border-zinc-100">
                 <p className="text-[11px] text-zinc-500">
-                  Back up or restore your server key using a passphrase-protected backup bundle.
+                  Back up or restore your saved API keys using a backup bundle and passphrase.
                 </p>
                 <div className="flex items-center gap-2">
                   <input

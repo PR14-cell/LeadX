@@ -213,7 +213,9 @@ export default function App() {
   };
 
   const handleScoreUpdated = (updatedPractice: Practice) => {
-    const next = practicesRef.current.map((p) =>
+    const prevList = practicesRef.current;
+    const prevSelected = selectedPractice;
+    const next = prevList.map((p) =>
       p.id === updatedPractice.id ? { ...p, ...updatedPractice } : p
     );
     practicesRef.current = next;
@@ -221,17 +223,30 @@ export default function App() {
     if (selectedPractice && selectedPractice.id === updatedPractice.id) {
       setSelectedPractice(updatedPractice);
     }
-    upsertSavedLeads([updatedPractice], false).catch(() => {});
-    showToast(`Updated score for ${updatedPractice.name}`);
+    upsertSavedLeads([updatedPractice], false)
+      .then(() => {
+        showToast(`Updated score for ${updatedPractice.name}`);
+      })
+      .catch((err) => {
+        practicesRef.current = prevList;
+        setPractices(prevList);
+        if (prevSelected && prevSelected.id === updatedPractice.id) {
+          setSelectedPractice(prevSelected);
+        }
+        showToast(err instanceof Error ? err.message : "Could not save updated score");
+      });
   };
 
   const handleUpdateOutreachStatus = (id: string, status: Practice["outreach_status"]) => {
-    const next = practicesRef.current.map((p) =>
+    const prevList = practicesRef.current;
+    const next = prevList.map((p) =>
       p.id === id ? { ...p, outreach_status: status } : p
     );
     practicesRef.current = next;
     setPractices(next);
     updateSavedLeadStatus(id, status).catch((err) => {
+      practicesRef.current = prevList;
+      setPractices(prevList);
       showToast(err instanceof Error ? err.message : "Could not update lead status");
     });
   };
@@ -245,7 +260,9 @@ export default function App() {
       follow_up_date?: string;
     }
   ) => {
-    const next = practicesRef.current.map((p) =>
+    const prevList = practicesRef.current;
+    const prevSelected = selectedPractice;
+    const next = prevList.map((p) =>
       p.id === id ? { ...p, ...patch } : p
     );
     practicesRef.current = next;
@@ -257,6 +274,11 @@ export default function App() {
       await updateSavedLeadCrm(id, patch);
       showToast("Saved lead notes & CRM fields");
     } catch (err) {
+      practicesRef.current = prevList;
+      setPractices(prevList);
+      if (prevSelected?.id === id) {
+        setSelectedPractice(prevSelected);
+      }
       showToast(err instanceof Error ? err.message : "Could not save CRM fields");
     }
   };
@@ -279,19 +301,23 @@ export default function App() {
   };
 
   const handleReplaceLeadsAfterMerge = async (mergedList: Practice[], removedCount: number) => {
+    const prevList = practicesRef.current;
     try {
       practicesRef.current = mergedList;
       setPractices(mergedList);
       await upsertSavedLeads(mergedList, true);
       showToast(`Merged ${removedCount} duplicate lead(s)`);
     } catch (err) {
+      practicesRef.current = prevList;
+      setPractices(prevList);
       showToast(err instanceof Error ? err.message : "Could not persist merged leads");
     }
   };
 
   const handleDeduplicate = async () => {
+    const prevList = practicesRef.current;
     try {
-      const res = await deduplicateLeadsDoubleCheck(practicesRef.current);
+      const res = await deduplicateLeadsDoubleCheck(prevList);
       practicesRef.current = res.items;
       setPractices(res.items);
       await upsertSavedLeads(res.items, true);
@@ -303,17 +329,22 @@ export default function App() {
         showToast("No duplicates found (double-validation passed)");
       }
     } catch (err) {
+      practicesRef.current = prevList;
+      setPractices(prevList);
       showToast(err instanceof Error ? err.message : "Deduplication failed");
     }
   };
 
   const handleClearSavedLeads = async () => {
+    const prevList = practicesRef.current;
     try {
       await clearSavedLeadsApi();
       practicesRef.current = [];
       setPractices([]);
       showToast("Cleared saved leads");
     } catch (err) {
+      practicesRef.current = prevList;
+      setPractices(prevList);
       showToast(err instanceof Error ? err.message : "Could not clear saved leads");
     }
   };

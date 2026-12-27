@@ -1,3 +1,4 @@
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -43,8 +44,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 with session_factory() as recovery_session:
                     job_runner.recover_orphaned_discovery_runs(recovery_session)
                     recovery_session.commit()
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "Could not recover orphaned discovery runs on startup (%s).",
+                type(exc).__name__,
+            )
         application.state.settings = application_settings
         application.state.db_engine = engine
         application.state.session_factory = session_factory

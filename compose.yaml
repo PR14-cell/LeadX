@@ -1,7 +1,7 @@
 name: leadx
 
 # Single-App Auto-Updating Stack for Docker Compose & Dockge:
-#   - Runs ONE LeadX application container (UI + API + encrypted key vault + SQLite cache in /data).
+#   - Runs ONE LeadX application container (UI + API + private key store + SQLite cache in /data).
 #   - Pulls the prebuilt image published by GitHub Actions on every push to `main`:
 #       ghcr.io/pr14-cell/leadx:latest
 #   - Runs Watchtower so Dockge / self-hosted servers automatically pull & restart whenever GitHub pushes updates.

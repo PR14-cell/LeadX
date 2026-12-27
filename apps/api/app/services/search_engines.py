@@ -134,8 +134,8 @@ def _unwrap_search_href(raw_href: str) -> str:
                 )
                 if decoded.startswith(("http://", "https://")):
                     href = decoded
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Bing redirect decode skipped (%s).", type(exc).__name__)
     elif href.startswith("//"):
         href = "https:" + href
     return href
@@ -159,11 +159,9 @@ def _is_relevant_first_party_url(candidate_url: str, facility_name: str) -> bool
         return False
     compact_host = re.sub(r"[^a-z0-9]", "", host)
     exact_hits = [tok for tok in name_tokens[:4] if len(tok) >= 4 and tok in compact_host]
-    if len(exact_hits) >= 2:
-        return True
-    if len(exact_hits) == 1 and (len(name_tokens) == 1 or len(exact_hits[0]) >= 6):
-        return True
-    return False
+    return len(exact_hits) >= 2 or (
+        len(exact_hits) == 1 and (len(name_tokens) == 1 or len(exact_hits[0]) >= 6)
+    )
 
 
 def extract_candidate_website_from_html(html: str, facility_name: str) -> str | None:
@@ -335,7 +333,12 @@ async def find_official_website(
                             break
                 except outbound_guard.CircuitOpenError:
                     continue
-                except Exception:
+                except Exception as exc:
+                    logger.debug(
+                        "Search engine request failed (%s): %s",
+                        urlsplit(search_url).hostname or "search",
+                        type(exc).__name__,
+                    )
                     continue
     except Exception as exc:
         logger.debug("Open web search skipped for %s: %s", clean_name, type(exc).__name__)
@@ -406,7 +409,12 @@ async def verify_public_profiles(
                             break
                 except outbound_guard.CircuitOpenError:
                     continue
-                except Exception:
+                except Exception as exc:
+                    logger.debug(
+                        "Search engine request failed (%s): %s",
+                        urlsplit(search_url).hostname or "search",
+                        type(exc).__name__,
+                    )
                     continue
     except Exception as exc:
         logger.debug(

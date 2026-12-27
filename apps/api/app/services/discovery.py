@@ -50,10 +50,6 @@ _COUNTRY_DEFAULTS = {
 }
 
 
-def _slugify(value: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-") or "clinic"
-
-
 def _compact_slug(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", value.lower()) or "clinic"
 
@@ -116,16 +112,15 @@ def get_integrations_status(settings: Settings) -> IntegrationsStatusResponse:
     openai_ok = bool(effective.openai_api_key)
 
     active_ai = "Rule-based check"
-    if effective.ai_provider == "heuristic":
-        active_ai = "Rule-based check"
-    elif effective.ai_provider == "openai" and openai_ok:
-        active_ai = effective.openai_model
-    elif effective.ai_provider == "gemini" and gemini_ok:
-        active_ai = effective.gemini_model
-    elif gemini_ok:
-        active_ai = effective.gemini_model
-    elif openai_ok:
-        active_ai = effective.openai_model
+    if effective.ai_provider == "openai":
+        active_ai = effective.openai_model if openai_ok else "Rule-based check"
+    elif effective.ai_provider == "gemini":
+        active_ai = effective.gemini_model if gemini_ok else "Rule-based check"
+    elif effective.ai_provider == "auto":
+        if gemini_ok:
+            active_ai = effective.gemini_model
+        elif openai_ok:
+            active_ai = effective.openai_model
 
     npi_status = (
         "live"

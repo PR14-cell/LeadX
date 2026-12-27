@@ -298,9 +298,7 @@ def evaluate_place_npi_match(
             break
         if sig and not best_addr_match:
             best_addr_match = sig
-        if conf and conf != "state_mismatch" and not best_addr_conflict:
-            best_addr_conflict = conf
-        elif conf == "state_mismatch" and not best_addr_conflict:
+        if conf and not best_addr_conflict:
             best_addr_conflict = conf
 
     if place_addr.state and rec_parts and not any_state_match:

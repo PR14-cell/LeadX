@@ -1071,8 +1071,11 @@ async def enrich_single_saved_lead(
                 ),
                 timeout=8.5,
             )
-        except (TimeoutError, Exception):
-            pass
+        except (TimeoutError, Exception) as exc:
+            logger.debug(
+                "Public profile verification skipped during enrich: %s",
+                type(exc).__name__,
+            )
 
     match = domain_matcher_service.score_website_match(
         candidate_url,
@@ -1093,7 +1096,9 @@ async def enrich_single_saved_lead(
     updated["website_match_status"] = match.status if candidate_url else "none"
     updated["website_match_reasons"] = match.reasons
 
-    if match.status in {"blocked", "rejected"}:
+    if match.status == "blocked" or (
+        match.status == "rejected" and onsite is not None and onsite.reachable
+    ):
         updated["website_url"] = None
         updated["site_status"] = "blocked" if match.status == "blocked" else "no_site"
         updated["primary_email"] = None

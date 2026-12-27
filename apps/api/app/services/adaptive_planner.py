@@ -1,5 +1,6 @@
 """Adaptive discovery planner: contextual bandit source selection, token tiering, and strategies."""
 
+import logging
 import math
 import re
 from dataclasses import dataclass, field
@@ -194,8 +195,11 @@ def load_source_stats(session: Session | None) -> dict[str, dict[str, float]]:
                 "cost_usd": float(row.avg_cost_usd or 0.0),
                 "latency_ms": float(row.avg_latency_ms or 500.0),
             }
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "Failed to load persisted source stats; using priors (%s).",
+            type(exc).__name__,
+        )
     return stats
 
 

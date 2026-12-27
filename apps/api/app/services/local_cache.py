@@ -14,18 +14,26 @@ _INITIALIZED_PATHS: set[str] = set()
 _MAX_HISTORY_ROWS = 250
 
 
+def _is_expired(expires_at_iso: str) -> bool:
+    expires_at = datetime.fromisoformat(expires_at_iso)
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=UTC)
+    return expires_at <= datetime.now(UTC)
+
+
 @contextmanager
 def _ensure_db(db_path: str) -> Iterator[sqlite3.Connection]:
     path = Path(db_path)
     resolved_key = str(path.resolve())
     exists_before = path.exists()
+    empty_file = exists_before and path.stat().st_size == 0
     if not exists_before:
         path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=15.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=15000;")
 
-    needs_init = not exists_before
+    needs_init = not exists_before or empty_file
     if not needs_init:
         with _INIT_LOCK:
             needs_init = resolved_key not in _INITIALIZED_PATHS
@@ -122,8 +130,7 @@ def get_cached_query(db_path: str, cache_key: str) -> tuple[dict[str, Any], str]
         ).fetchone()
         if not row:
             return None
-        expires_at = datetime.fromisoformat(row["expires_at"])
-        if expires_at <= datetime.now(UTC):
+        if _is_expired(row["expires_at"]):
             return None
         return json.loads(row["response_json"]), row["created_at"]
 
@@ -174,7 +181,7 @@ def get_cached_onsite(db_path: str, domain: str) -> dict[str, Any] | None:
         ).fetchone()
         if not row:
             return None
-        if datetime.fromisoformat(row["expires_at"]) <= datetime.now(UTC):
+        if _is_expired(row["expires_at"]):
             return None
         return json.loads(row["payload_json"])
 
@@ -435,12 +442,6 @@ def update_saved_lead_crm(
         )
         conn.commit()
         return payload
-
-
-def update_saved_lead_status(db_path: str, lead_id: str, outreach_status: str) -> bool:
-    """Update outreach_status for a saved lead in SQLite."""
-    updated = update_saved_lead_crm(db_path, lead_id, outreach_status=outreach_status)
-    return updated is not None
 
 
 def replace_saved_leads(db_path: str, items: list[dict[str, Any]]) -> int:

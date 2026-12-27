@@ -1,79 +1,7 @@
 import re
 from typing import Any
-from urllib.parse import urlsplit
 
 from app.services import entity_resolution
-
-_CORE_STOP_WORDS = {
-    "clinic",
-    "medical",
-    "center",
-    "practice",
-    "health",
-    "healthcare",
-    "care",
-    "group",
-    "associates",
-    "partners",
-    "institute",
-    "llc",
-    "inc",
-    "pc",
-    "pllc",
-    "corp",
-    "ltd",
-    "md",
-    "do",
-    "pharmd",
-}
-
-
-def _normalize_phone_digits(phone: str | None) -> str:
-    digits = re.sub(r"\D", "", phone or "")
-    return digits[-10:] if len(digits) >= 7 else ""
-
-
-def _normalize_core_name(name: str | None) -> str:
-    raw_tokens = re.findall(r"[a-z0-9]+", (name or "").lower())
-    tokens = [t for t in raw_tokens if t not in _CORE_STOP_WORDS]
-    return " ".join(tokens or raw_tokens)
-
-
-def _normalize_address_key(address: str | None, city: str | None, postal: str | None) -> str:
-    street = (address or "").split(",")[0].lower().strip()
-    street_tokens = re.findall(r"[a-z0-9]+", street)
-    street_prefix = " ".join(street_tokens[:3])
-    zip_part = re.sub(r"[^a-z0-9]", "", (postal or "").lower())[:5]
-    city_part = re.sub(r"[^a-z0-9]", "", (city or "").lower())
-    if not street_prefix:
-        return ""
-    return f"{street_prefix}|{zip_part or city_part}"
-
-
-def _normalize_domain(url: str | None) -> str:
-    if not url:
-        return ""
-    try:
-        host = (urlsplit(url).hostname or "").lower()
-        if host.startswith("www."):
-            host = host[4:]
-        if host.endswith((".example.org", ".example.com")):
-            return ""
-        return host
-    except Exception:
-        return ""
-
-
-def matched_duplicate_signals(a: dict[str, Any], b: dict[str, Any]) -> list[str]:
-    """Return independent matching signals only when pair passes conflict-safe resolution.
-
-    Double validation requires >= 2 independent signals with no fatal identity conflicts
-    (such as suite mismatch, state mismatch, or distinct owned website domains).
-    """
-    decision = entity_resolution.evaluate_lead_pair(a, b)
-    if decision.disposition != "merge":
-        return []
-    return list(decision.matched_signals)
 
 
 def _merge_lead_dicts(primary: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
@@ -100,10 +28,23 @@ def _merge_lead_dicts(primary: dict[str, Any], incoming: dict[str, Any]) -> dict
         "postal_code",
         "phone",
         "primary_phone",
+        "crm_notes",
+        "follow_up_date",
     )
     for field in fill_fields:
         if not merged.get(field) and incoming.get(field):
             merged[field] = incoming[field]
+    if (
+        (not merged.get("outreach_status") or merged.get("outreach_status") == "new")
+        and incoming.get("outreach_status")
+        and incoming.get("outreach_status") != "new"
+    ):
+        merged["outreach_status"] = incoming["outreach_status"]
+    merged_tags = list(
+        dict.fromkeys([*(merged.get("crm_tags") or []), *(incoming.get("crm_tags") or [])])
+    )
+    if merged_tags:
+        merged["crm_tags"] = merged_tags
     if (
         (not merged.get("npi") or merged.get("npi") == "Unmatched")
         and incoming.get("npi")

@@ -131,8 +131,9 @@ class _CdpWebSocket:
             status_line = raw_hdr.split(b"\r\n", 1)[0].decode("latin1", errors="ignore")
             if " 101 " not in status_line:
                 raise RuntimeError(f"CDP WebSocket handshake rejected: {status_line[:80]}")
+            # RFC 6455 Sec-WebSocket-Accept requires SHA-1 by specification.
             expected_accept = base64.b64encode(
-                hashlib.sha1(
+                hashlib.sha1(  # noqa: S324
                     f"{ws_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11".encode("ascii")
                 ).digest()
             ).decode("ascii")

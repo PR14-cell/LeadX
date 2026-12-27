@@ -155,7 +155,6 @@ def _dpapi_protect(plaintext: bytes) -> bytes | None:
         in_buf = (ctypes.c_ubyte * len(plaintext)).from_buffer_copy(plaintext)
         in_blob = _DataBlob(len(plaintext), in_buf)
         out_blob = _DataBlob()
-        # CRYPTPROTECT_UI_FORBIDDEN = 0x01
         ok = crypt32.CryptProtectData(
             ctypes.byref(in_blob),
             None,
@@ -219,7 +218,10 @@ def _parse_configured_master_key(settings: Settings) -> bytes | None:
         if len(decoded) == 32:
             return decoded
     except Exception:
-        pass
+        logger.warning(
+            "VAULT_MASTER_KEY is neither 64-char hex nor valid 32-byte base64; "
+            "deriving key via SHA-256."
+        )
     return hashlib.sha256(raw_secret.encode("utf-8")).digest()
 
 

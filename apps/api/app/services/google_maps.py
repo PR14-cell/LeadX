@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -256,41 +255,3 @@ async def verify_google_maps_key(api_key: str, *, timeout: float = 8.0) -> tuple
         return False, f"Google Maps error (HTTP {resp.status_code}): {err_note}"
     except Exception as exc:
         return False, f"Network error reaching Google Places API: {type(exc).__name__}"
-
-
-def _digits(phone: str | None) -> str:
-    return re.sub(r"\D", "", phone or "")[-10:]
-
-
-def _name_tokens(value: str | None) -> set[str]:
-    stop = {"clinic", "medical", "center", "health", "healthcare", "care", "llc", "inc", "pc", "md"}
-    tokens = set(re.findall(r"[a-z0-9]+", (value or "").lower())) - stop
-    return tokens or set(re.findall(r"[a-z0-9]+", (value or "").lower()))
-
-
-def match_place_to_npi(
-    places: list[GooglePlaceRecord],
-    *,
-    name: str,
-    phone: str | None = None,
-) -> GooglePlaceRecord | None:
-    """Match a Google Place record against an NPPES record using phone or name token overlap."""
-    target_digits = _digits(phone)
-    target_tokens = _name_tokens(name)
-
-    best_place: GooglePlaceRecord | None = None
-    best_score = 0
-
-    for place in places:
-        score = 0
-        place_digits = _digits(place.phone)
-        if target_digits and place_digits and target_digits == place_digits:
-            score += 5
-        overlap = len(target_tokens & _name_tokens(place.name))
-        score += overlap * 2
-        same_phone = bool(target_digits and target_digits == place_digits)
-        if score > best_score and (overlap >= 1 or same_phone):
-            best_score = score
-            best_place = place
-
-    return best_place
