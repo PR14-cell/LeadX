@@ -2490,7 +2490,15 @@ async def discover_all_sources(
                         cache_db_path=cache_path,
                         use_cache=not request.force_refresh,
                     )
-                    _apply_ai_result(d, ai_res, "complex")
+                    is_cache_hit = bool(
+                        not request.force_refresh
+                        and ai_res.prompt_tokens == 0
+                        and ai_res.completion_tokens == 0
+                        and ai_res.estimated_cost_usd == 0.0
+                        and not ai_service._is_llm_fallback(ai_res)
+                        and "Rule-based" not in (ai_res.llm_model_used or "")
+                    )
+                    _apply_ai_result(d, ai_res, "complex", cache_hit=is_cache_hit)
                 except Exception as ai_exc:
                     logger.warning("AI verification skipped for lead (%s).", type(ai_exc).__name__)
 

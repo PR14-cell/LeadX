@@ -39,6 +39,16 @@ def _get_shared_client() -> httpx.Client:
         return _SHARED_HTTP_CLIENT
 
 
+def close_shared_client() -> None:
+    """Close the shared keep-alive httpx.Client cleanly on application shutdown."""
+    global _SHARED_HTTP_CLIENT
+    with _CLIENT_LOCK:
+        client = _SHARED_HTTP_CLIENT
+        _SHARED_HTTP_CLIENT = None
+    if client is not None and not client.is_closed:
+        client.close()
+
+
 def _build_ai_cache_key(
     payload: AICrossReferenceRequest, *, provider: str, model: str
 ) -> str:
@@ -686,8 +696,11 @@ def _parse_batch_llm_response(
     for row in rows:
         if not isinstance(row, dict):
             continue
+        raw_idx = row.get("index")
+        if raw_idx is None or isinstance(raw_idx, bool):
+            continue
         try:
-            idx = int(row.get("index"))  # type: ignore[arg-type]
+            idx = int(raw_idx)
         except (TypeError, ValueError):
             continue
         if idx < 0 or idx >= len(payloads) or idx in out:
@@ -1001,17 +1014,42 @@ def execute_ai_cross_reference_batch(
                 model_name=chosen_model,
                 base_url=effective.openai_base_url,
             )
+            fallback_provider_override: str | None = override_provider
+            if (
+                not batch_out
+                and not clean_override_key
+                and provider == "auto"
+                and chosen_provider == "gemini"
+                and effective.openai_api_key
+            ):
+                fallback_provider_override = "openai"
+                batch_out = _cross_reference_batch_llm(
+                    [p for _, p, _ in chunk],
+                    provider="openai",
+                    api_key=effective.openai_api_key,
+                    model_name=override_model or effective.openai_model,
+                    base_url=effective.openai_base_url,
+                )
             for local_i, (orig_i, p_item, ckey) in enumerate(chunk):
                 res = batch_out.get(local_i)
                 if res is not None:
                     if cache_active:
-                        _write_cached_ai(cache_db_path, ckey, res)
+                        res_key = (
+                            _build_ai_cache_key(
+                                p_item,
+                                provider=fallback_provider_override or chosen_provider,
+                                model=res.llm_model_used,
+                            )
+                            if fallback_provider_override == "openai"
+                            else ckey
+                        )
+                        _write_cached_ai(cache_db_path, res_key, res)
                     results[orig_i] = (res, False)
                 else:
                     single = execute_ai_cross_reference(
                         p_item,
                         settings,
-                        override_provider=override_provider,
+                        override_provider=fallback_provider_override,
                         override_api_key=override_api_key,
                         override_model=override_model,
                         cache_db_path=cache_db_path,

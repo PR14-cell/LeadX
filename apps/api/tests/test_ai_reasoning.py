@@ -1967,4 +1967,29 @@ def test_ai_cache_batching_care_compare_cooldown_and_prefilter(
     names = [it["facility_name"] for it in resp.json()["items"]]
     assert names == ["Fresh Solo Clinic"]
 
+    # Boolean index in batch response must be ignored (not coerced to 0/1)
+    bad_idx_out = ai_reasoning._parse_batch_llm_response(
+        _json.dumps(
+            {
+                "results": [
+                    {"index": False, "verification_confidence": 99.0},
+                    {"index": True, "verification_confidence": 99.0},
+                    {"index": 2, "verification_confidence": 77.0},
+                ]
+            }
+        ),
+        batch_reqs,
+        model_label="gemini-2.5-flash",
+        prompt_tokens=30,
+        completion_tokens=15,
+        latency_ms=10,
+    )
+    assert list(bad_idx_out.keys()) == [2]
+    assert bad_idx_out[2].verification_confidence == 77.0
+
+    # Shared client closes cleanly without error
+    _ = ai_reasoning._get_shared_client()
+    ai_reasoning.close_shared_client()
+    assert ai_reasoning._SHARED_HTTP_CLIENT is None
+
 

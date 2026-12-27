@@ -14,7 +14,7 @@ from app.core.logging import configure_logging
 from app.db.base import Base
 from app.db.session import create_database_engine, create_session_factory
 from app.schemas.health import APIInfo
-from app.services import job_runner
+from app.services import ai_reasoning, job_runner
 from app.services.redis_client import RedisClient
 
 
@@ -57,6 +57,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             yield
         finally:
             await job_runner.shutdown_background_tasks_async()
+            ai_reasoning.close_shared_client()
             try:
                 redis_client.close()
             finally:
