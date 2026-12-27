@@ -1645,7 +1645,109 @@ def test_security_ssrf_exfiltration_formula_injection_and_prod_hardening(
         outbound_guard.reset_all_guards()
 
 
+def test_ai_parser_resilience_no_npi_cap_and_escalation_fallback(tmp_path, monkeypatch) -> None:
+    """AI parser handles null/percent fields, no-NPI stays unverified, and 429 falls back."""
+    import json as _json
 
+    import httpx as _httpx
 
+    from app.core.config import Settings
+    from app.schemas.research import AICrossReferenceRequest
+    from app.services import ai_reasoning, secrets_vault
 
+    req_no_npi = AICrossReferenceRequest(
+        npi=None, practice_name="Mystery Clinic", city="Chicago", state="IL"
+    )
+    h = ai_reasoning.heuristic_cross_reference(req_no_npi)
+    assert h.verification_confidence < 70.0
+    assert h.match_status != "VERIFIED_EXACT"
+    assert "No CMS NPI matched" in h.ai_reasoning
+
+    parsed_null = ai_reasoning._parse_llm_json_response(
+        _json.dumps(
+            {
+                "verification_confidence": None,
+                "match_status": None,
+                "discrepancies": None,
+                "detected_ehr_tech": None,
+                "detected_patient_portal": "",
+                "ai_reasoning": None,
+            }
+        ),
+        req_no_npi,
+        model_label="gemini-2.5-flash",
+    )
+    assert parsed_null.verification_confidence == 85.0
+    assert parsed_null.discrepancies == []
+    assert parsed_null.detected_patient_portal is None
+
+    parsed_pct = ai_reasoning._parse_llm_json_response(
+        '{"verification_confidence": "92.5%", "match_status": "VERIFIED_EXACT"}',
+        req_no_npi,
+        model_label="gemini-2.5-flash",
+    )
+    assert parsed_pct.verification_confidence == 92.5
+
+    # Complex lead: gemini-2.5-pro returns 429 -> must retry once with primary gemini-2.5-flash
+    seen_urls: list[str] = []
+
+    def _mock_sync(_client, method, url, **_kw):
+        seen_urls.append(url)
+        if "gemini-2.5-pro" in url:
+            return _httpx.Response(429, json={"error": {"message": "Quota exceeded"}})
+        return _httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": _json.dumps(
+                                        {
+                                            "verification_confidence": 88.0,
+                                            "match_status": "VERIFIED_HIGH_CONFIDENCE",
+                                            "ai_reasoning": "Fallback model reviewed lead.",
+                                            "discrepancies": [],
+                                            "detected_ehr_tech": [],
+                                            "b2b_sales_angle": "Independent clinic.",
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ],
+                "usageMetadata": {"promptTokenCount": 90, "candidatesTokenCount": 30},
+            },
+        )
+
+    monkeypatch.setattr("app.services.outbound_guard.guarded_sync_request", _mock_sync)
+    settings = Settings(
+        app_environment="development",
+        standalone_mode=True,
+        discovery_cache_path=str(tmp_path / "ai-fallback.sqlite"),
+        gemini_api_key="AIzaSyFakeFallbackKey_001",
+    )
+    secrets_vault.save_vault(
+        settings,
+        secrets_vault.VaultPayload(
+            ai_provider="gemini",
+            gemini_api_key="AIzaSyFakeFallbackKey_001",
+            gemini_model="gemini-2.5-flash",
+        ),
+    )
+    complex_req = AICrossReferenceRequest(
+        npi="1901111111",
+        practice_name="Oak Street GI",
+        npi_official_name="Oak Street GI LLC",
+        city="Chicago",
+        state="IL",
+        task_complexity="complex",
+    )
+    res = ai_reasoning.execute_ai_cross_reference(complex_req, settings)
+    assert any("gemini-2.5-pro" in u for u in seen_urls)
+    assert any("gemini-2.5-flash" in u for u in seen_urls)
+    assert res.llm_model_used == "gemini-2.5-flash"
+    assert res.verification_confidence == 88.0
 

@@ -111,6 +111,20 @@ Generate JSON response with these exact keys:
 """
 
 
+def _coerce_confidence(value: Any, default: float = 85.0) -> float:
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int | float):
+        raw = float(value)
+    else:
+        cleaned = str(value).strip().rstrip("%").strip()
+        try:
+            raw = float(cleaned)
+        except ValueError:
+            return default
+    return max(0.0, min(100.0, round(raw, 1)))
+
+
 def _parse_llm_json_response(
     raw_json_str: str,
     payload: AICrossReferenceRequest,
@@ -118,36 +132,44 @@ def _parse_llm_json_response(
     model_label: str,
 ) -> AICrossReferenceResponse:
     parsed = json.loads(_strip_json_fences(raw_json_str))
-    raw_confidence = float(parsed.get("verification_confidence", 85.0))
-    confidence = max(0.0, min(100.0, round(raw_confidence, 1)))
+    if not isinstance(parsed, dict):
+        raise ValueError("LLM response JSON must be an object.")
+    confidence = _coerce_confidence(parsed.get("verification_confidence"), default=85.0)
 
-    raw_status = str(parsed.get("match_status", "VERIFIED_HIGH_CONFIDENCE")).upper()
+    raw_status = str(parsed.get("match_status") or "VERIFIED_HIGH_CONFIDENCE").upper()
     match_status = raw_status if raw_status in _VALID_MATCH_STATUSES else "VERIFIED_HIGH_CONFIDENCE"
 
+    raw_discs = parsed.get("discrepancies")
     discrepancies = [
         DiscrepancyItem(
-            field=str(d.get("field", "unknown")),
+            field=str(d.get("field") or "unknown"),
             cms_value=d.get("cms_value"),
             scraped_value=d.get("scraped_value"),
-            explanation=str(d.get("explanation", "")),
+            explanation=str(d.get("explanation") or ""),
         )
-        for d in parsed.get("discrepancies", [])
+        for d in (raw_discs if isinstance(raw_discs, list) else [])
         if isinstance(d, dict)
     ]
 
-    raw_ehr = parsed.get("detected_ehr_tech", [])
+    raw_ehr = parsed.get("detected_ehr_tech")
     detected_ehr = [str(item) for item in raw_ehr] if isinstance(raw_ehr, list) else []
+    raw_portal = parsed.get("detected_patient_portal")
+    detected_portal = (
+        str(raw_portal).strip() or None
+        if isinstance(raw_portal, str)
+        else None
+    )
     default_pitch = "Contact leadership with customized clinical value proposition."
 
     return AICrossReferenceResponse(
         verification_confidence=confidence,
         match_status=match_status,
         ai_reasoning=str(
-            parsed.get("ai_reasoning", f"Verified with {model_label}.")
+            parsed.get("ai_reasoning") or f"Verified with {model_label}."
         ),
         discrepancies=discrepancies,
         detected_ehr_tech=detected_ehr,
-        detected_patient_portal=parsed.get("detected_patient_portal"),
+        detected_patient_portal=detected_portal,
         b2b_sales_angle=str(parsed.get("b2b_sales_angle") or default_pitch),
         llm_model_used=model_label,
         computed_at=datetime.now(UTC),
@@ -159,7 +181,8 @@ def heuristic_cross_reference(
 ) -> AICrossReferenceResponse:
     """Heuristic fallback cross-referencing engine when no LLM API key is configured."""
     discrepancies: list[DiscrepancyItem] = []
-    confidence = 85.0
+    has_npi = bool(payload.npi and payload.npi.strip() and payload.npi.strip() != "Unmatched")
+    confidence = 85.0 if has_npi else 50.0
     detected_ehr: list[str] = []
     detected_portal: str | None = None
 
@@ -210,7 +233,7 @@ def heuristic_cross_reference(
                     ),
                 )
             )
-        else:
+        elif state_present:
             confidence += 5.0
 
     text_corpus = (
@@ -271,8 +294,11 @@ def heuristic_cross_reference(
     )
 
     reasoning = (
-        f"Matched NPI #{payload.npi or 'N/A'} against {payload.practice_name} "
+        f"Matched NPI #{payload.npi} against {payload.practice_name} "
         f"({confidence:.0f}% match). Tech found: {tech_str}."
+        if has_npi
+        else f"No CMS NPI matched for {payload.practice_name} ({confidence:.0f}% unverified). "
+        f"Tech found: {tech_str}."
     )
 
     return AICrossReferenceResponse(
@@ -417,7 +443,7 @@ def cross_reference_with_gemini(
             res = _parse_llm_json_response(
                 text_val or "{}",
                 payload,
-                model_label=model_name,
+                model_label=clean_model,
             )
             usage = data.get("usageMetadata", {}) if isinstance(data, dict) else {}
             if isinstance(usage, dict):
@@ -514,6 +540,15 @@ def cross_reference_with_openai(
         )
 
 
+def _is_llm_fallback(res: AICrossReferenceResponse) -> bool:
+    tag = res.llm_model_used or ""
+    return (
+        "Fallback" in tag
+        or "EmptyResponse" in tag
+        or "InvalidModel" in tag
+    )
+
+
 def execute_ai_cross_reference(
     payload: AICrossReferenceRequest,
     settings: Settings,
@@ -554,38 +589,61 @@ def execute_ai_cross_reference(
         else effective.openai_model
     )
 
+    def _run_gemini(key: str) -> AICrossReferenceResponse:
+        chosen = override_model or gemini_target
+        res = cross_reference_with_gemini(compact_payload, api_key=key, model_name=chosen)
+        if (
+            _is_llm_fallback(res)
+            and is_complex
+            and not override_model
+            and effective.gemini_model
+            and effective.gemini_model != chosen
+        ):
+            return cross_reference_with_gemini(
+                compact_payload, api_key=key, model_name=effective.gemini_model
+            )
+        return res
+
+    def _run_openai(key: str) -> AICrossReferenceResponse:
+        chosen = override_model or openai_target
+        res = cross_reference_with_openai(
+            compact_payload,
+            api_key=key,
+            model_name=chosen,
+            base_url=effective.openai_base_url,
+        )
+        if (
+            _is_llm_fallback(res)
+            and is_complex
+            and not override_model
+            and effective.openai_model
+            and effective.openai_model != chosen
+        ):
+            return cross_reference_with_openai(
+                compact_payload,
+                api_key=key,
+                model_name=effective.openai_model,
+                base_url=effective.openai_base_url,
+            )
+        return res
+
     clean_override_key = (override_api_key or "").strip()
     if clean_override_key:
         resolved_provider = (
             _infer_provider_from_key(clean_override_key) if provider == "auto" else provider
         )
         if resolved_provider == "openai":
-            return cross_reference_with_openai(
-                compact_payload,
-                api_key=clean_override_key,
-                model_name=override_model or openai_target,
-                base_url=effective.openai_base_url,
-            )
-        return cross_reference_with_gemini(
-            compact_payload,
-            api_key=clean_override_key,
-            model_name=override_model or gemini_target,
-        )
+            return _run_openai(clean_override_key)
+        return _run_gemini(clean_override_key)
 
     if provider in {"auto", "gemini"} and effective.gemini_api_key:
-        return cross_reference_with_gemini(
-            compact_payload,
-            api_key=effective.gemini_api_key,
-            model_name=override_model or gemini_target,
-        )
+        res = _run_gemini(effective.gemini_api_key)
+        if _is_llm_fallback(res) and provider == "auto" and effective.openai_api_key:
+            return _run_openai(effective.openai_api_key)
+        return res
 
     if provider in {"auto", "openai"} and effective.openai_api_key:
-        return cross_reference_with_openai(
-            compact_payload,
-            api_key=effective.openai_api_key,
-            model_name=override_model or openai_target,
-            base_url=effective.openai_base_url,
-        )
+        return _run_openai(effective.openai_api_key)
 
     return heuristic_cross_reference(
         payload,
