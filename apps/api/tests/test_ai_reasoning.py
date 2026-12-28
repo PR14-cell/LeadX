@@ -2001,3 +2001,43 @@ def test_ai_cache_batching_care_compare_cooldown_and_prefilter(
     assert ai_reasoning._SHARED_HTTP_CLIENT is None
 
 
+def test_integrations_status_reflects_live_nppes_circuit_health(tmp_path) -> None:
+    """Integrations status must surface degraded/paused/recovered CMS NPPES circuit health."""
+    from app.core.config import Settings
+    from app.services import discovery as _disc
+    from app.services import outbound_guard as _og
+    from app.services import secrets_vault as _sv
+
+    _og.reset_all_guards()
+    settings = Settings(
+        app_environment="development",
+        standalone_mode=True,
+        discovery_cache_path=str(tmp_path / "health-cache.sqlite"),
+        npi_registry_url="https://npiregistry.cms.hhs.gov/api/",
+    )
+    _sv.save_vault(settings, _sv.VaultPayload(cms_npi_enabled=True))
+    pol = _og.HostGuardPolicy(circuit_failures=2, circuit_cooldown_sec=90)
+    try:
+        st_ok = _disc.get_integrations_status(settings)
+        assert st_ok.cms_npi_health == "healthy"
+        assert st_ok.cms_npi_cooldown_sec == 0.0
+
+        _og.record_host_failure("npiregistry.cms.hhs.gov", policy=pol, reason="ConnectTimeout")
+        st_deg = _disc.get_integrations_status(settings)
+        assert st_deg.cms_npi_health == "degraded"
+        assert "ConnectTimeout" in (st_deg.cms_npi_health_message or "")
+
+        _og.record_host_failure("npiregistry.cms.hhs.gov", policy=pol, reason="ConnectTimeout")
+        st_open = _disc.get_integrations_status(settings)
+        assert st_open.cms_npi_health == "paused"
+        assert st_open.cms_npi_cooldown_sec > 0
+        assert "cooldown" in (st_open.cms_npi_health_message or "").lower()
+
+        _og.reset_host_circuit("npiregistry.cms.hhs.gov")
+        st_rec = _disc.get_integrations_status(settings)
+        assert st_rec.cms_npi_health == "healthy"
+        assert st_rec.cms_npi_cooldown_sec == 0.0
+    finally:
+        _og.reset_all_guards()
+
+

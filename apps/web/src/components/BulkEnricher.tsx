@@ -13,6 +13,7 @@ import {
 interface BulkEnricherProps {
   onAddLeadsToGrid: (leads: Practice[]) => void;
   onViewGrid: () => void;
+  onStatusChanged?: () => void;
 }
 
 const SAMPLE_NPIS = ["1098765432", "1184759302", "1928374650", "1483920194", "1678901234"];
@@ -87,6 +88,7 @@ function parseCsvText(raw: string): CsvEnrichRowInput[] {
 export const BulkEnricher: React.FC<BulkEnricherProps> = ({
   onAddLeadsToGrid,
   onViewGrid,
+  onStatusChanged,
 }) => {
   const [mode, setMode] = useState<"npi" | "csv">("npi");
   const [rawInput, setRawInput] = useState("");
@@ -124,7 +126,9 @@ export const BulkEnricher: React.FC<BulkEnricherProps> = ({
       if (saveable.length > 0) {
         onAddLeadsToGrid(saveable);
       }
+      onStatusChanged?.();
     } catch (err) {
+      onStatusChanged?.();
       alert(err instanceof Error ? err.message : "Batch lookup failed.");
     } finally {
       setIsProcessing(false);
@@ -288,11 +292,35 @@ export const BulkEnricher: React.FC<BulkEnricherProps> = ({
         </div>
       )}
 
-      {enrichedResults.length > 0 && (
+      {enrichedResults.length > 0 && (() => {
+        const failedCount = enrichedResults.filter(
+          (r) => r.enrichment_status === "lookup_failed"
+        ).length;
+        const notFoundCount = enrichedResults.filter(
+          (r) => r.enrichment_status === "not_found"
+        ).length;
+        const savedCount = enrichedResults.length - failedCount - notFoundCount;
+        const bannerParts: string[] = [];
+        if (savedCount > 0 || (failedCount === 0 && notFoundCount === 0)) {
+          bannerParts.push(
+            `${savedCount} ${savedCount === 1 ? "record" : "records"} loaded & saved`
+          );
+        } else {
+          bannerParts.push("0 saved");
+        }
+        if (notFoundCount > 0) bannerParts.push(`${notFoundCount} not found`);
+        if (failedCount > 0) bannerParts.push(`${failedCount} failed`);
+        const bannerClass =
+          savedCount === 0 && failedCount > 0
+            ? "bg-rose-50 text-rose-800 border-rose-200"
+            : failedCount > 0 || notFoundCount > 0
+              ? "bg-amber-50 text-amber-900 border-amber-200"
+              : "bg-zinc-50 text-zinc-900 border-zinc-200";
+        return (
         <div className="rounded-lg border border-zinc-200 bg-white overflow-hidden">
-          <div className="flex items-center justify-between border-b border-zinc-200 bg-zinc-50 px-4 py-2.5 text-xs">
-            <span className="font-medium text-zinc-900">
-              {enrichedResults.length} records loaded &amp; saved
+          <div className={`flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5 text-xs ${bannerClass}`}>
+            <span className="font-medium">
+              {bannerParts.join(", ")}
             </span>
             <div className="flex items-center space-x-2">
               <button
@@ -335,7 +363,7 @@ export const BulkEnricher: React.FC<BulkEnricherProps> = ({
                       )}
                     </td>
                     <td className="px-4 py-2.5 font-mono text-zinc-500">{lead.npi || "—"}</td>
-                    <td className="px-4 py-2.5 text-zinc-700">
+                    <td className="px-4 py-2.5 text-zinc-700 min-w-[240px] max-w-md align-top">
                       {lead.enrichment_status && (
                         <span
                           className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-medium mr-1.5 ${
@@ -352,9 +380,16 @@ export const BulkEnricher: React.FC<BulkEnricherProps> = ({
                         </span>
                       )}
                       {lead.enrichment_error ? (
-                        <span className="text-[11px] text-rose-700">{lead.enrichment_error}</span>
+                        <span
+                          title={lead.enrichment_error}
+                          className="block mt-1 text-[11px] leading-snug text-rose-700 whitespace-normal break-words"
+                        >
+                          {lead.enrichment_error}
+                        </span>
                       ) : (
-                        lead.primary_email || lead.website_url || "—"
+                        <span className="break-all">
+                          {lead.primary_email || lead.website_url || "—"}
+                        </span>
                       )}
                     </td>
                     <td className="px-4 py-2.5 text-zinc-600">
@@ -382,7 +417,8 @@ export const BulkEnricher: React.FC<BulkEnricherProps> = ({
             </table>
           </div>
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 };

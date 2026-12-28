@@ -12,6 +12,9 @@ interface SidebarProps {
   totalLeadsCount: number;
   historyCount: number;
   cmsNpiActive: boolean;
+  cmsNpiHealth?: "healthy" | "degraded" | "paused" | "unconfigured";
+  cmsNpiCooldownSec?: number;
+  cmsNpiHealthMessage?: string | null;
   googleMapsActive: boolean;
   aiBrainActive: boolean;
   onOpenConnections: () => void;
@@ -27,6 +30,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   totalLeadsCount,
   historyCount,
   cmsNpiActive,
+  cmsNpiHealth,
+  cmsNpiCooldownSec = 0,
+  cmsNpiHealthMessage,
   googleMapsActive,
   aiBrainActive,
   onOpenConnections,
@@ -120,11 +126,32 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
 
           <div className="space-y-1 text-[11px] text-zinc-600">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <span>NPPES</span>
-              <span className={cmsNpiActive ? "text-emerald-700 font-medium" : "text-zinc-400"}>
-                {cmsNpiActive ? "Ready" : "Not set"}
-              </span>
+              {!cmsNpiActive ? (
+                <span className="text-zinc-400">Not set</span>
+              ) : cmsNpiHealth === "paused" ? (
+                <span
+                  title={
+                    cmsNpiHealthMessage ||
+                    `CMS NPPES requests paused (${Math.ceil(cmsNpiCooldownSec)}s cooldown)`
+                  }
+                  className="text-rose-700 font-medium"
+                >
+                  {cmsNpiCooldownSec > 0
+                    ? `Paused (${Math.ceil(cmsNpiCooldownSec)}s)`
+                    : "Paused"}
+                </span>
+              ) : cmsNpiHealth === "degraded" ? (
+                <span
+                  title={cmsNpiHealthMessage || "Recent CMS NPPES request errors"}
+                  className="text-amber-700 font-medium"
+                >
+                  Degraded
+                </span>
+              ) : (
+                <span className="text-emerald-700 font-medium">Ready</span>
+              )}
             </div>
             <div className="flex items-center justify-between">
               <span>Google Maps</span>

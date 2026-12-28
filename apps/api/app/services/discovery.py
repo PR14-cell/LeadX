@@ -6,7 +6,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlsplit
 
 import httpx
 from sqlalchemy.orm import Session
@@ -127,10 +127,33 @@ def get_integrations_status(settings: Settings) -> IntegrationsStatusResponse:
         if (cms_ok or settings.app_environment == "test")
         else "unconfigured"
     )
+    cms_health: str = "unconfigured"
+    cms_cooldown_sec = 0.0
+    cms_health_msg: str | None = None
+    if cms_ok:
+        cms_health = "healthy"
+        cms_host = (urlsplit(effective.cms_npi_url).hostname or "npiregistry.cms.hhs.gov").lower()
+        for row in outbound_guard.get_host_health_report():
+            if row.get("host") == cms_host:
+                state = row.get("state")
+                reason = row.get("last_reason") or "upstream error"
+                if state == "open":
+                    cms_health = "paused"
+                    cms_cooldown_sec = float(row.get("cooldown_remaining_sec") or 0.0)
+                    cms_health_msg = (
+                        f"Paused ({cms_cooldown_sec:.0f}s cooldown): {reason} on {cms_host}"
+                    )
+                elif state == "degraded":
+                    cms_health = "degraded"
+                    cms_health_msg = f"Degraded: recent {reason} on {cms_host}"
+                break
     return IntegrationsStatusResponse(
         npi_registry_status=npi_status,  # type: ignore[arg-type]
         npi_registry_url=effective.cms_npi_url,
         cms_npi_configured=cms_ok,
+        cms_npi_health=cms_health,  # type: ignore[arg-type]
+        cms_npi_cooldown_sec=cms_cooldown_sec,
+        cms_npi_health_message=cms_health_msg,
         google_maps_configured=gmaps_ok,
         gemini_configured=gemini_ok,
         openai_configured=openai_ok,
@@ -164,19 +187,25 @@ async def batch_enrich_npi_items(
             data = await npi_service.query_cms_registry(
                 {"number": npi_num, "limit": "1"},
                 client=client,
-                timeout=3.5,
+                timeout=8.0,
                 base_url=effective.cms_npi_url,
                 api_key=effective.cms_npi_api_key,
             )
         except Exception as exc:
+            raw_msg = str(exc) or type(exc).__name__
             safe_msg = secrets_vault.sanitize_error_message(
-                str(exc) or type(exc).__name__, effective.cms_npi_api_key
+                raw_msg, effective.cms_npi_api_key
+            )
+            detail_msg = (
+                safe_msg
+                if safe_msg.startswith("CMS NPI Registry API request failed:")
+                else f"CMS NPPES lookup failed: {safe_msg}"
             )
             logger.debug("Batch CMS lookup failed for NPI %s: %s", npi_num, safe_msg)
             return BatchNPIItem(
                 npi=npi_num,
                 enrichment_status="lookup_failed",
-                error_detail=f"CMS NPPES lookup failed: {safe_msg}",
+                error_detail=detail_msg,
             )
 
         results = data.get("results", [])

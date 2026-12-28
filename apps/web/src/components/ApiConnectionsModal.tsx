@@ -589,28 +589,32 @@ export const ApiConnectionsModal: React.FC<ApiConnectionsModalProps> = ({
                 </ol>
               )}
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                <div className="sm:col-span-2 flex items-center gap-1.5">
+              <div className="space-y-2">
+                <input
+                  type="password"
+                  autoComplete="off"
+                  placeholder={
+                    status?.gemini.configured
+                      ? `Saved (${status.gemini.masked_hint}) — paste to replace`
+                      : "AIza... (Gemini API key)"
+                  }
+                  value={geminiInput}
+                  onChange={(e) => setGeminiInput(e.target.value)}
+                  className="w-full rounded-md border border-zinc-300 bg-white px-2.5 py-1.5 font-mono text-xs text-zinc-900 focus:border-zinc-900 focus:outline-none"
+                />
+                <div className="flex items-center gap-2">
+                  <label className="text-[11px] text-zinc-500 shrink-0" htmlFor="gemini-model-input">
+                    Model
+                  </label>
                   <input
-                    type="password"
-                    autoComplete="off"
-                    placeholder={
-                      status?.gemini.configured
-                        ? `Saved (${status.gemini.masked_hint}) — paste to replace`
-                        : "AIza... (Gemini API key)"
-                    }
-                    value={geminiInput}
-                    onChange={(e) => setGeminiInput(e.target.value)}
-                    className="w-full rounded-md border border-zinc-300 bg-white px-2.5 py-1.5 font-mono text-xs text-zinc-900 focus:border-zinc-900 focus:outline-none"
+                    id="gemini-model-input"
+                    type="text"
+                    placeholder="gemini-2.5-flash"
+                    value={geminiModel}
+                    onChange={(e) => setGeminiModel(e.target.value)}
+                    className="w-full min-w-[220px] rounded-md border border-zinc-300 bg-white px-2.5 py-1.5 font-mono text-xs text-zinc-900 focus:border-zinc-900 focus:outline-none"
                   />
                 </div>
-                <input
-                  type="text"
-                  placeholder="gemini-2.5-flash"
-                  value={geminiModel}
-                  onChange={(e) => setGeminiModel(e.target.value)}
-                  className="rounded-md border border-zinc-300 bg-white px-2.5 py-1.5 font-mono text-xs text-zinc-900 focus:border-zinc-900 focus:outline-none"
-                />
               </div>
 
               <div className="flex items-center justify-between pt-0.5">
@@ -686,7 +690,7 @@ export const ApiConnectionsModal: React.FC<ApiConnectionsModalProps> = ({
                 </ol>
               )}
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <div className="space-y-2">
                 <input
                   type="password"
                   autoComplete="off"
@@ -697,15 +701,21 @@ export const ApiConnectionsModal: React.FC<ApiConnectionsModalProps> = ({
                   }
                   value={openaiInput}
                   onChange={(e) => setOpenaiInput(e.target.value)}
-                  className="sm:col-span-2 rounded-md border border-zinc-300 bg-white px-2.5 py-1.5 font-mono text-xs text-zinc-900 focus:border-zinc-900 focus:outline-none"
+                  className="w-full rounded-md border border-zinc-300 bg-white px-2.5 py-1.5 font-mono text-xs text-zinc-900 focus:border-zinc-900 focus:outline-none"
                 />
-                <input
-                  type="text"
-                  placeholder="gpt-4o-mini"
-                  value={openaiModel}
-                  onChange={(e) => setOpenaiModel(e.target.value)}
-                  className="rounded-md border border-zinc-300 bg-white px-2.5 py-1.5 font-mono text-xs text-zinc-900 focus:border-zinc-900 focus:outline-none"
-                />
+                <div className="flex items-center gap-2">
+                  <label className="text-[11px] text-zinc-500 shrink-0" htmlFor="openai-model-input">
+                    Model
+                  </label>
+                  <input
+                    id="openai-model-input"
+                    type="text"
+                    placeholder="gpt-4o-mini"
+                    value={openaiModel}
+                    onChange={(e) => setOpenaiModel(e.target.value)}
+                    className="w-full min-w-[220px] rounded-md border border-zinc-300 bg-white px-2.5 py-1.5 font-mono text-xs text-zinc-900 focus:border-zinc-900 focus:outline-none"
+                  />
+                </div>
               </div>
 
               <input

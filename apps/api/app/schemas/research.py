@@ -384,6 +384,9 @@ class IntegrationsStatusResponse(BaseModel):
     npi_registry_status: Literal["live", "unconfigured"] = "unconfigured"
     npi_registry_url: str
     cms_npi_configured: bool = False
+    cms_npi_health: Literal["healthy", "degraded", "paused", "unconfigured"] = "unconfigured"
+    cms_npi_cooldown_sec: float = 0.0
+    cms_npi_health_message: str | None = None
     google_maps_configured: bool
     gemini_configured: bool
     openai_configured: bool

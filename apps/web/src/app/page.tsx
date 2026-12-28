@@ -85,6 +85,12 @@ export default function App() {
       .finally(() => setRefreshingHistory(false));
   };
 
+  const refreshIntegrationsStatus = () => {
+    fetchIntegrationsStatus()
+      .then(setIntegrationsStatus)
+      .catch(() => {});
+  };
+
   const loadWorkspaceData = () => {
     const savedPromise = fetchSavedLeads()
       .then((saved) => {
@@ -95,9 +101,7 @@ export default function App() {
         // Keep ref intact on transient fetch errors
       });
     initialSavedLoadRef.current = savedPromise;
-    fetchIntegrationsStatus()
-      .then(setIntegrationsStatus)
-      .catch(() => {});
+    refreshIntegrationsStatus();
     refreshHistory();
   };
 
@@ -141,7 +145,18 @@ export default function App() {
     if (currentUser && currentTab === "history") {
       refreshHistory();
     }
+    if (currentUser && (currentTab === "bulk" || currentTab === "extractor")) {
+      refreshIntegrationsStatus();
+    }
   }, [currentTab, currentUser]);
+
+  useEffect(() => {
+    if (!currentUser || integrationsStatus?.cms_npi_health !== "paused") return;
+    const timer = setInterval(() => {
+      refreshIntegrationsStatus();
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [currentUser, integrationsStatus?.cms_npi_health]);
 
   const handleSignOut = async () => {
     try {
@@ -208,6 +223,7 @@ export default function App() {
   const handleExtractionComplete = (result: DiscoveryResult) => {
     void mergeIntoSavedLeads(result.items);
     refreshHistory();
+    refreshIntegrationsStatus();
     const cacheNote = result.from_cache ? " (from cache)" : "";
     showToast(`Loaded ${result.items.length} leads${cacheNote}`);
   };
@@ -479,6 +495,9 @@ export default function App() {
         totalLeadsCount={practices.length}
         historyCount={historyItems.length}
         cmsNpiActive={cmsNpiActive}
+        cmsNpiHealth={integrationsStatus?.cms_npi_health}
+        cmsNpiCooldownSec={integrationsStatus?.cms_npi_cooldown_sec}
+        cmsNpiHealthMessage={integrationsStatus?.cms_npi_health_message}
         googleMapsActive={googleMapsActive}
         aiBrainActive={aiBrainActive}
         onOpenConnections={() => setIsConnectionsOpen(true)}
@@ -571,9 +590,12 @@ export default function App() {
             <BulkEnricher
               onAddLeadsToGrid={(newLeads) => {
                 mergeIntoSavedLeads(newLeads);
-                showToast(`Saved ${newLeads.length} leads`);
+                if (newLeads.length > 0) {
+                  showToast(`Saved ${newLeads.length} leads`);
+                }
               }}
               onViewGrid={() => setCurrentTab("leads")}
+              onStatusChanged={refreshIntegrationsStatus}
             />
           )}
 
@@ -596,6 +618,7 @@ export default function App() {
             openai_configured: nextStatus.openai.configured,
             active_ai_model: nextStatus.active_ai_model,
           });
+          refreshIntegrationsStatus();
           showToast("API settings saved privately on server");
         }}
       />

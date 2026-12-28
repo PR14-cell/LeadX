@@ -380,7 +380,16 @@ export const IntelligenceDashboard: React.FC<IntelligenceDashboardProps> = ({
                         {src.alpha_success} / {src.beta_failure}
                       </td>
                       <td className="px-4 py-2 tabular-nums text-zinc-600">
-                        {formatDuration(src.avg_latency_ms)}
+                        {src.avg_latency_ms && src.avg_latency_ms > 0 ? (
+                          formatDuration(src.avg_latency_ms)
+                        ) : (
+                          <span
+                            title="Latency is populated automatically after live discovery runs record timing for this source."
+                            className="text-zinc-400 cursor-help"
+                          >
+                            Pending
+                          </span>
+                        )}
                       </td>
                       <td className="px-4 py-2">
                         <span
@@ -538,8 +547,13 @@ export const IntelligenceDashboard: React.FC<IntelligenceDashboardProps> = ({
                   <td className="px-4 py-2 tabular-nums font-semibold text-zinc-900">
                     {Math.round(item.priority_score)}
                   </td>
-                  <td className="px-4 py-2 text-zinc-600 max-w-xs truncate">
-                    {item.resolution_note || item.recommended_action}
+                  <td
+                    title={item.resolution_note || item.recommended_action || undefined}
+                    className="px-4 py-2 text-zinc-600 min-w-[200px] max-w-sm whitespace-normal break-words leading-snug align-top"
+                  >
+                    <div className="line-clamp-2">
+                      {item.resolution_note || item.recommended_action}
+                    </div>
                   </td>
                   <td className="px-4 py-2 capitalize text-zinc-700">{item.status}</td>
                   <td className="px-4 py-2 text-right space-x-1.5 whitespace-nowrap">

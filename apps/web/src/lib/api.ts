@@ -644,6 +644,9 @@ export interface IntegrationsStatus {
   npi_registry_status: "live" | "unconfigured";
   npi_registry_url: string;
   cms_npi_configured: boolean;
+  cms_npi_health?: "healthy" | "degraded" | "paused" | "unconfigured";
+  cms_npi_cooldown_sec?: number;
+  cms_npi_health_message?: string | null;
   google_maps_configured: boolean;
   gemini_configured: boolean;
   openai_configured: boolean;
