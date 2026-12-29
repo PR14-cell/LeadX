@@ -136,6 +136,9 @@ class Settings(BaseSettings):
     auth_cookie_secure: bool | None = Field(
         default=None, validation_alias="AUTH_COOKIE_SECURE"
     )
+    trust_proxy_headers: bool = Field(
+        default=False, validation_alias="TRUST_PROXY_HEADERS"
+    )
     rate_limit_auth_per_minute: int = Field(
         default=15, ge=1, le=500, validation_alias="RATE_LIMIT_AUTH_PER_MINUTE"
     )

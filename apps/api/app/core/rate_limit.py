@@ -17,18 +17,24 @@ logger = logging.getLogger(__name__)
 
 _MEM_LOCK = threading.Lock()
 _MEM_BUCKETS: dict[str, deque[float]] = defaultdict(deque)
+_REDIS_DOWN_UNTIL: float = 0.0
+_REDIS_RETRY_COOLDOWN_SEC: float = 10.0
 
 
 def reset_rate_limits() -> None:
     """Clear in-memory rate-limit buckets cleanly (intended for test isolation)."""
+    global _REDIS_DOWN_UNTIL
     with _MEM_LOCK:
         _MEM_BUCKETS.clear()
+        _REDIS_DOWN_UNTIL = 0.0
 
 
 def _client_identifier(request: Request) -> str:
-    forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-    if forwarded:
-        return forwarded
+    settings: Settings | None = getattr(request.app.state, "settings", None)
+    if settings and settings.trust_proxy_headers:
+        forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        if forwarded:
+            return forwarded
     if request.client and request.client.host:
         return request.client.host
     return "unknown"
@@ -60,8 +66,11 @@ def _consume_memory_bucket(bucket_key: str, *, limit: int, window_sec: int) -> t
 def _consume_redis_bucket(
     request: Request, bucket_key: str, *, limit: int, window_sec: int
 ) -> tuple[bool, int] | None:
+    global _REDIS_DOWN_UNTIL
     settings: Settings | None = getattr(request.app.state, "settings", None)
     if settings and settings.standalone_mode:
+        return None
+    if time.monotonic() < _REDIS_DOWN_UNTIL:
         return None
     redis_client = getattr(request.app.state, "redis_client", None)
     if redis_client is None:
@@ -88,10 +97,12 @@ def _consume_redis_bucket(
             if int(ttl) < 0:
                 raw_client.expire(key, window_sec)
                 ttl = window_sec
+        _REDIS_DOWN_UNTIL = 0.0
         if int(count) > limit:
             return False, max(1, int(ttl))
         return True, 0
     except Exception as exc:
+        _REDIS_DOWN_UNTIL = time.monotonic() + _REDIS_RETRY_COOLDOWN_SEC
         logger.debug("Redis rate-limit fallback to memory (%s).", type(exc).__name__)
         return None
 
@@ -102,11 +113,12 @@ def enforce_rate_limit(
     scope: str,
     limit_per_minute: int,
     key_hint: str | None = None,
+    ignore_client_ip: bool = False,
 ) -> None:
     """Enforce per-minute request quota cleanly, raising HTTP 429 when exceeded."""
     if limit_per_minute <= 0:
         return
-    client_id = _client_identifier(request)
+    client_id = "global" if ignore_client_ip else _client_identifier(request)
     raw_key = f"{scope}:{client_id}:{key_hint or ''}"
     bucket_key = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:32]
     res = _consume_redis_bucket(request, bucket_key, limit=limit_per_minute, window_sec=60)

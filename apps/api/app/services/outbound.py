@@ -1,5 +1,6 @@
 import http.client
 import ipaddress
+import json
 import re
 import socket
 import ssl
@@ -338,3 +339,45 @@ class SafeOutboundClient:
                 raise OutboundPolicyError("Redirect limit exceeded")
             current_url = urljoin(current_url, location)
         raise OutboundPolicyError("Redirect limit exceeded")
+
+
+def post_json_https_pinned(
+    url: str,
+    payload: dict[str, object],
+    *,
+    headers: Mapping[str, str] | None = None,
+    timeout_seconds: float = 10.0,
+    max_response_bytes: int = 65_536,
+    resolver: Resolver = _resolve_addresses,
+    connection_factory: ConnectionFactory = _default_connection_factory,
+) -> int:
+    """POST JSON strictly to a validated, IP-pinned public HTTPS host with redirects disabled."""
+    clean_url = validate_outbound_url_syntax(url, allow_http=False)
+    host, port, pinned_address = validate_https_destination(clean_url, resolver)
+    parsed = urlsplit(clean_url)
+    target = parsed.path or "/"
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
+
+    body_bytes = json.dumps(payload).encode("utf-8")
+    req_headers: dict[str, str] = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "LeadX-Webhook/1.0",
+        "Content-Length": str(len(body_bytes)),
+    }
+    for name, value in (headers or {}).items():
+        if "\r" in name or "\n" in name or "\r" in value or "\n" in value:
+            raise OutboundPolicyError("Request header contains invalid characters")
+        req_headers[name] = value
+
+    ssl_context = ssl.create_default_context()
+    connection = connection_factory(host, port, pinned_address, timeout_seconds, ssl_context)
+    try:
+        connection.request("POST", target, body=body_bytes, headers=req_headers)
+        response = connection.getresponse()
+        # Drain bounded body without following redirects to internal hosts.
+        response.read(max_response_bytes)
+        return int(response.status)
+    finally:
+        connection.close()

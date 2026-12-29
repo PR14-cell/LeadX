@@ -6,7 +6,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
-from app.core.rate_limit import rate_limit_auth
+from app.core.rate_limit import enforce_rate_limit, rate_limit_auth
 from app.core.security import (
     decode_access_token,
     extract_bearer_or_cookie_token,
@@ -114,6 +114,13 @@ def login(
     session: Annotated[Session, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> TokenResponse:
+    enforce_rate_limit(
+        request,
+        scope="auth_account",
+        limit_per_minute=settings.rate_limit_auth_per_minute,
+        key_hint=payload.email.strip().lower(),
+        ignore_client_ip=True,
+    )
     user_agent = request.headers.get("user-agent")
     try:
         token_resp = auth_service.authenticate_user(
@@ -226,8 +233,17 @@ def regenerate_recovery_codes(
 )
 def forgot_password_reset(
     payload: ForgotPasswordResetRequest,
+    request: Request,
     session: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> ForgotPasswordResetResponse:
+    enforce_rate_limit(
+        request,
+        scope="auth_account",
+        limit_per_minute=settings.rate_limit_auth_per_minute,
+        key_hint=payload.email.strip().lower(),
+        ignore_client_ip=True,
+    )
     try:
         remaining = auth_service.reset_password_with_recovery_code(
             session,

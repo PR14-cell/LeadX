@@ -98,7 +98,7 @@ from app.services import web_research as web_service
 from app.services.lead_scoring import PracticeNotFoundError as ScoringPracticeNotFoundError
 from app.services.outbound import (
     OutboundPolicyError,
-    validate_https_destination,
+    post_json_https_pinned,
     validate_outbound_url_syntax,
 )
 from app.services.web_research import PracticeNotFoundError as WebPracticeNotFoundError
@@ -368,32 +368,26 @@ async def export_leads_to_webhook(
     payload: WebhookExportRequest,
     current_user: Annotated[User, Depends(require_permissions("leads:write"))],
 ) -> WebhookExportResponse:
-    import httpx
-
     clean_url = payload.webhook_url.strip()
-    try:
-        validate_outbound_url_syntax(clean_url, allow_http=False)
-        await asyncio.to_thread(validate_https_destination, clean_url)
-    except OutboundPolicyError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Webhook URL rejected: {exc}",
-        ) from exc
-
-    body = {
+    body: dict[str, object] = {
         "source": "leadx",
         "exported_at": datetime.now(UTC).isoformat(),
         "count": len(payload.leads),
         "leads": payload.leads,
     }
     try:
-        async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
-            resp = await client.post(
-                clean_url,
-                json=body,
-                headers={"Content-Type": "application/json", "User-Agent": "LeadX-Webhook/1.0"},
-            )
-    except httpx.TimeoutException:
+        status_code = await asyncio.to_thread(
+            post_json_https_pinned,
+            clean_url,
+            body,
+            timeout_seconds=10.0,
+        )
+    except OutboundPolicyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Webhook URL rejected: {exc}",
+        ) from exc
+    except TimeoutError:
         return WebhookExportResponse(
             ok=False,
             status_code=None,
@@ -408,15 +402,15 @@ async def export_leads_to_webhook(
             message=f"Webhook request failed ({type(exc).__name__}).",
         )
 
-    ok = 200 <= resp.status_code < 300
+    ok = 200 <= status_code < 300
     return WebhookExportResponse(
         ok=ok,
-        status_code=resp.status_code,
+        status_code=status_code,
         sent_count=len(payload.leads) if ok else 0,
         message=(
-            f"Sent {len(payload.leads)} lead(s) (HTTP {resp.status_code})."
+            f"Sent {len(payload.leads)} lead(s) (HTTP {status_code})."
             if ok
-            else f"Webhook returned HTTP {resp.status_code}."
+            else f"Webhook returned HTTP {status_code}."
         ),
     )
 

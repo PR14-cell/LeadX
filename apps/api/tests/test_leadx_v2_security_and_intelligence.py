@@ -793,3 +793,86 @@ def test_standalone_sqlite_lifespan_boot_and_session_persistence(tmp_path) -> No
         assert login.status_code == 200
         saved = c2.get("/api/v1/research/saved-leads").json()
         assert [row["id"] for row in saved] == ["standalone-1"]
+
+
+def test_security_pinned_webhook_proxy_header_guard_account_rl_and_headers(
+    tmp_path,
+) -> None:
+    """Verify IP-pinned webhook POST, TRUST_PROXY_HEADERS guard, per-email RL, and CSP/HSTS."""
+    from app.core.rate_limit import reset_rate_limits
+    from app.services.outbound import OutboundPolicyError, post_json_https_pinned
+
+    captured_conn: dict[str, object] = {}
+
+    class _FakeResp:
+        status = 302
+
+        def read(self, *_a):
+            return b""
+
+    class _FakeConn:
+        def __init__(self, host, port, address, timeout, ctx):
+            captured_conn["host"] = host
+            captured_conn["address"] = address
+
+        def request(self, method, target, body=None, headers=None):
+            captured_conn["method"] = method
+            captured_conn["target"] = target
+
+        def getresponse(self):
+            return _FakeResp()
+
+        def close(self):
+            pass
+
+    status_code = post_json_https_pinned(
+        "https://hooks.example.com/leadx",
+        {"count": 1},
+        resolver=lambda _h, _p: ["93.184.216.34"],
+        connection_factory=_FakeConn,
+    )
+    assert status_code == 302  # Returned directly without following redirects
+    assert captured_conn["host"] == "hooks.example.com"
+    assert captured_conn["address"] == "93.184.216.34"
+    assert captured_conn["method"] == "POST"
+
+    with pytest.raises(OutboundPolicyError):
+        post_json_https_pinned(
+            "https://rebind.example.com/hook",
+            {"count": 1},
+            resolver=lambda _h, _p: ["127.0.0.1"],
+            connection_factory=_FakeConn,
+        )
+
+    # TRUST_PROXY_HEADERS=False ignores spoofed X-Forwarded-For & applies per-email throttle
+    reset_rate_limits()
+    cache_path = str(tmp_path / "sec-proto.sqlite")
+    app = create_app(
+        Settings(
+            app_environment="development",
+            standalone_mode=True,
+            discovery_cache_path=cache_path,
+            rate_limit_auth_per_minute=2,
+            trust_proxy_headers=False,
+        )
+    )
+    with TestClient(app) as c:
+        h_resp = c.get("/api/v1/health", headers={"X-Forwarded-Proto": "https"})
+        assert h_resp.status_code == 200
+        assert "default-src 'none'" in h_resp.headers.get("Content-Security-Policy", "")
+        assert "max-age=" in h_resp.headers.get("Strict-Transport-Security", "")
+
+        for idx in range(2):
+            r = c.post(
+                "/api/v1/auth/login",
+                json={"email": "victim@clinic.org", "password": "wrong-password-1"},
+                headers={"X-Forwarded-For": f"203.0.113.{idx + 1}"},
+            )
+            assert r.status_code == 401
+        r_blocked = c.post(
+            "/api/v1/auth/login",
+            json={"email": "victim@clinic.org", "password": "wrong-password-1"},
+            headers={"X-Forwarded-For": "203.0.113.99"},
+        )
+        assert r_blocked.status_code == 429
+    reset_rate_limits()
